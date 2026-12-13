@@ -1,0 +1,30 @@
+.otx 1
+.arch sm_35
+.entry oc_vadd
+.param A u64
+.param B u64
+.param C u64
+.param n u32
+.reg i u32
+.reg off u64
+.reg pa u64
+.reg pb u64
+.reg pc u64
+.reg x f32
+.reg y f32
+.reg z f32
+.pred p
+---
+tid.x -> i
+cmp.ge i, n -> p
+branch.if p, D
+mul.wide i, 4 -> off
+add.ptr A, off -> pa
+add.ptr B, off -> pb
+add.ptr C, off -> pc
+load.f32 pa -> x
+load.f32 pb -> y
+add.f32 x, y -> z
+store.f32 pc, z
+label D
+ret

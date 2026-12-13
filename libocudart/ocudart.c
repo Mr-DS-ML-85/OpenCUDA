@@ -4,6 +4,7 @@
 // bookkeeping. Nothing from NVIDIA's user-space is linked; ocrt itself reaches only
 // libcuda.so.1 for the 17 driver entry points spec/oc-0012 §6 measured.
 #include "ocudart.h"
+#include "ocudart_int.h"
 #include "ocrt.h"
 
 #include <stdlib.h>
@@ -105,7 +106,11 @@ cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, int kind) {
     }
 }
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, int kind, cudaStream_t s) {
-    (void)s;   // execution is synchronous; the handle does not change ordering
+    // Execution is synchronous, so the stream handle changes no ordering. Under
+    // capture it decides whether the copy is recorded or performed.
+    int c = oc_capture_copy(s, dst, src, bytes, kind);
+    if (c < 0) return fail(cudaErrorNotSupported);
+    if (c > 0) return good();
     return cudaMemcpy(dst, src, bytes, kind);
 }
 cudaError_t cudaMemset(void *dst, int value, size_t bytes) {
@@ -113,12 +118,15 @@ cudaError_t cudaMemset(void *dst, int value, size_t bytes) {
     return oc_memset((oc_devptr)(uintptr_t)dst, value, bytes) ? fail(cudaErrorInvalidValue) : good();
 }
 cudaError_t cudaMemsetAsync(void *dst, int value, size_t bytes, cudaStream_t s) {
-    (void)s; return cudaMemset(dst, value, bytes);
+    int c = oc_capture_memset(s, dst, value, bytes);
+    if (c < 0) return fail(cudaErrorNotSupported);
+    if (c > 0) return good();
+    return cudaMemset(dst, value, bytes);
 }
 
 // ---- streams ------------------------------------------------------------
-struct oc_stream { uint32_t magic; unsigned flags; };
-#define STR_MAGIC 0x4f435354u
+// struct oc_stream lives in ocudart_int.h so capture state is visible to
+// ocudart_graph.c without exposing it to callers.
 
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags) {
     if (!s) return fail(cudaErrorInvalidValue);
@@ -200,9 +208,13 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b) {
 cudaError_t cudaLaunchKernel(const void *func, unsigned gx, unsigned gy, unsigned gz,
                              unsigned bx, unsigned by, unsigned bz,
                              void **args, size_t shared, cudaStream_t s) {
-    (void)s;
     if (!func) return fail(cudaErrorInvalidValue);
     if (!gx || !bx) return fail(cudaErrorInvalidValue);
+    {
+        int c = oc_capture_kernel(s, func, gx, gy, gz, bx, by, bz, args, shared);
+        if (c < 0) return fail(cudaErrorNotSupported);   // arg list not copyable
+        if (c > 0) return good();
+    }
     // ocrt launches by name-less function pointer through our own module handle, so
     // the caller passes the pointer oc_module_fn returned.
     int rc = oc_run3((void *)func, gx, gy ? gy : 1, gz ? gz : 1, bx, by ? by : 1, bz ? bz : 1,

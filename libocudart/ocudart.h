@@ -18,6 +18,15 @@
 typedef int cudaError_t;
 typedef void *cudaStream_t;
 typedef void *cudaEvent_t;
+typedef struct oc_graph *cudaGraph_t;
+typedef struct oc_graph *cudaGraphExec_t;
+typedef void *cudaGraphNode_t;
+
+#define cudaStreamCaptureStatusNone 0
+#define cudaStreamCaptureStatusActive 1
+#define cudaStreamCaptureModeGlobal 0
+#define cudaStreamCaptureModeThreadLocal 1
+#define cudaStreamCaptureModeRelaxed 2
 
 #define cudaSuccess 0
 #define cudaErrorInvalidValue 1
@@ -90,5 +99,17 @@ cudaError_t cudaLaunchKernel(const void *func, unsigned gx, unsigned gy, unsigne
 cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *n, const void *func,
                                                           int block, size_t dyn_shared);
 cudaError_t cudaRuntimeGetVersion(int *v);
+
+// graph capture, instantiation and replay (oc-0013 §2: on the measured path)
+cudaError_t cudaStreamBeginCapture(cudaStream_t s, int mode);
+cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t *g);
+cudaError_t cudaStreamIsCapturing(cudaStream_t s, int *status);
+cudaError_t cudaGraphDestroy(cudaGraph_t g);
+cudaError_t cudaGraphGetNodes(cudaGraph_t g, cudaGraphNode_t *nodes, size_t *n);
+cudaError_t cudaGraphInstantiate(cudaGraphExec_t *exec, cudaGraph_t g,
+                                 cudaGraphNode_t *err_node, char *log, size_t log_bytes);
+cudaError_t cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t g, int *result);
+cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s);
+cudaError_t cudaGraphExecDestroy(cudaGraphExec_t exec);
 
 #endif
