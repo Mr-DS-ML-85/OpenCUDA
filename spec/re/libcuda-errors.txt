@@ -1,0 +1,109 @@
+# libcuda.so.620.73.04 error code table, recovered from .data.rel.ro @0x5ec3340
+# 105 records x 24 bytes: <u32 code> <u32 pad> <ptr name> <ptr description> <u32 ord>
+# lookup: binary search at 0x3683a0, key = error code, array base 0x5ec3340, 24-byte stride
+# format: 0x<code> <dec> <NAME> | <description>
+0x0000   0 CUDA_SUCCESS | no error
+0x0001   1 CUDA_ERROR_INVALID_VALUE | invalid argument
+0x0002   2 CUDA_ERROR_OUT_OF_MEMORY | out of memory
+0x0003   3 CUDA_ERROR_NOT_INITIALIZED | initialization error
+0x0004   4 CUDA_ERROR_DEINITIALIZED | driver shutting down
+0x0005   5 CUDA_ERROR_PROFILER_DISABLED | profiler disabled while using external profiling tool
+0x0006   6 CUDA_ERROR_PROFILER_NOT_INITIALIZED | profiler not initialized: call cudaProfilerInitialize()
+0x0007   7 CUDA_ERROR_PROFILER_ALREADY_STARTED | profiler already started
+0x0008   8 CUDA_ERROR_PROFILER_ALREADY_STOPPED | profiler already stopped
+0x0022  34 CUDA_ERROR_STUB_LIBRARY | CUDA driver is a stub library
+0x0024  36 CUDA_ERROR_CALL_REQUIRES_NEWER_DRIVER | API call is not supported in the installed CUDA driver
+0x002e  46 CUDA_ERROR_DEVICE_UNAVAILABLE | CUDA-capable device(s) is/are busy or unavailable
+0x002f  47 CUDA_ERROR_MULTICAST_RESOURCE_FULL | resource required to bind memory to a multicast object is unavailable
+0x0064 100 CUDA_ERROR_NO_DEVICE | no CUDA-capable device is detected
+0x0065 101 CUDA_ERROR_INVALID_DEVICE | invalid device ordinal
+0x0066 102 CUDA_ERROR_DEVICE_NOT_LICENSED | device doesn't have valid Grid license
+0x00c8 200 CUDA_ERROR_INVALID_IMAGE | device kernel image is invalid
+0x00c9 201 CUDA_ERROR_INVALID_CONTEXT | invalid device context
+0x00ca 202 CUDA_ERROR_CONTEXT_ALREADY_CURRENT | context already current
+0x00cd 205 CUDA_ERROR_MAP_FAILED | mapping of buffer object failed
+0x00ce 206 CUDA_ERROR_UNMAP_FAILED | unmapping of buffer object failed
+0x00cf 207 CUDA_ERROR_ARRAY_IS_MAPPED | array is mapped
+0x00d0 208 CUDA_ERROR_ALREADY_MAPPED | resource already mapped
+0x00d1 209 CUDA_ERROR_NO_BINARY_FOR_GPU | no kernel image is available for execution on the device
+0x00d2 210 CUDA_ERROR_ALREADY_ACQUIRED | resource already acquired
+0x00d3 211 CUDA_ERROR_NOT_MAPPED | resource not mapped
+0x00d4 212 CUDA_ERROR_NOT_MAPPED_AS_ARRAY | resource not mapped as array
+0x00d5 213 CUDA_ERROR_NOT_MAPPED_AS_POINTER | resource not mapped as pointer
+0x00d6 214 CUDA_ERROR_ECC_UNCORRECTABLE | uncorrectable ECC error encountered
+0x00d7 215 CUDA_ERROR_UNSUPPORTED_LIMIT | limit is not supported on this architecture
+0x00d8 216 CUDA_ERROR_CONTEXT_ALREADY_IN_USE | exclusive-thread device already in use by a different thread
+0x00d9 217 CUDA_ERROR_PEER_ACCESS_UNSUPPORTED | peer access is not supported between these two devices
+0x00da 218 CUDA_ERROR_INVALID_PTX | a PTX JIT compilation failed
+0x00db 219 CUDA_ERROR_INVALID_GRAPHICS_CONTEXT | invalid OpenGL or DirectX context
+0x00dc 220 CUDA_ERROR_NVLINK_UNCORRECTABLE | uncorrectable NVLink error detected during the execution
+0x00dd 221 CUDA_ERROR_JIT_COMPILER_NOT_FOUND | PTX JIT compiler library not found
+0x00de 222 CUDA_ERROR_UNSUPPORTED_PTX_VERSION | the provided PTX was compiled with an unsupported toolchain.
+0x00df 223 CUDA_ERROR_JIT_COMPILATION_DISABLED | PTX JIT compilation was disabled
+0x00e0 224 CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY | the provided execution affinity is not supported
+0x00e1 225 CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC | the provided PTX contains unsupported call to cudaDeviceSynchronize
+0x00e2 226 CUDA_ERROR_CONTAINED | Invalid access of peer GPU memory over nvlink or a hardware error
+0x00e3 227 CUDA_ERROR_INSUFFICIENT_LOADER_VERSION | Loader version is insufficient for fatbin
+0x012c 300 CUDA_ERROR_INVALID_SOURCE | device kernel image is invalid
+0x012d 301 CUDA_ERROR_FILE_NOT_FOUND | file not found
+0x012e 302 CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND | shared object symbol not found
+0x012f 303 CUDA_ERROR_SHARED_OBJECT_INIT_FAILED | shared object initialization failed
+0x0130 304 CUDA_ERROR_OPERATING_SYSTEM | OS call failed or operation not supported on this OS
+0x0190 400 CUDA_ERROR_INVALID_HANDLE | invalid resource handle
+0x0191 401 CUDA_ERROR_ILLEGAL_STATE | the operation cannot be performed in the present state
+0x0192 402 CUDA_ERROR_LOSSY_QUERY | attempted introspection would be semantically lossy
+0x01f4 500 CUDA_ERROR_NOT_FOUND | named symbol not found
+0x0258 600 CUDA_ERROR_NOT_READY | device not ready
+0x02bc 700 CUDA_ERROR_ILLEGAL_ADDRESS | an illegal memory access was encountered
+0x02bd 701 CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES | too many resources requested for launch
+0x02be 702 CUDA_ERROR_LAUNCH_TIMEOUT | the launch timed out and was terminated
+0x02bf 703 CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING | launch uses incompatible texturing mode
+0x02c0 704 CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED | peer access is already enabled
+0x02c1 705 CUDA_ERROR_PEER_ACCESS_NOT_ENABLED | peer access has not been enabled
+0x02c4 708 CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE | cannot set while device is active in this process
+0x02c5 709 CUDA_ERROR_CONTEXT_IS_DESTROYED | context is destroyed
+0x02c6 710 CUDA_ERROR_ASSERT | device-side assert triggered
+0x02c7 711 CUDA_ERROR_TOO_MANY_PEERS | peer mapping resources exhausted
+0x02c8 712 CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED | part or all of the requested memory range is already mapped
+0x02c9 713 CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED | pointer does not correspond to a registered memory region
+0x02ca 714 CUDA_ERROR_HARDWARE_STACK_ERROR | hardware stack error
+0x02cb 715 CUDA_ERROR_ILLEGAL_INSTRUCTION | an illegal instruction was encountered
+0x02cc 716 CUDA_ERROR_MISALIGNED_ADDRESS | misaligned address
+0x02cd 717 CUDA_ERROR_INVALID_ADDRESS_SPACE | operation not supported on global/shared address space
+0x02ce 718 CUDA_ERROR_INVALID_PC | invalid program counter
+0x02cf 719 CUDA_ERROR_LAUNCH_FAILED | unspecified launch failure
+0x02d0 720 CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE | too many blocks in cooperative launch
+0x02d1 721 CUDA_ERROR_TENSOR_MEMORY_LEAK | tensor memory not completely freed
+0x0320 800 CUDA_ERROR_NOT_PERMITTED | operation not permitted
+0x0321 801 CUDA_ERROR_NOT_SUPPORTED | operation not supported
+0x0322 802 CUDA_ERROR_SYSTEM_NOT_READY | system not yet initialized
+0x0323 803 CUDA_ERROR_SYSTEM_DRIVER_MISMATCH | system has unsupported display driver / cuda driver combination
+0x0324 804 CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE | forward compatibility was attempted on non supported HW
+0x0325 805 CUDA_ERROR_MPS_CONNECTION_FAILED | MPS client failed to connect to the MPS control daemon or the MPS server
+0x0326 806 CUDA_ERROR_MPS_RPC_FAILURE | the remote procedural call between the MPS server and the MPS client failed
+0x0327 807 CUDA_ERROR_MPS_SERVER_NOT_READY | MPS server is not ready to accept new MPS client requests
+0x0328 808 CUDA_ERROR_MPS_MAX_CLIENTS_REACHED | the hardware resources required to create MPS client have been exhausted
+0x0329 809 CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED | the hardware resources required to support device connections have been exhausted
+0x032a 810 CUDA_ERROR_MPS_CLIENT_TERMINATED | the MPS client has been terminated by the server
+0x032b 811 CUDA_ERROR_CDP_NOT_SUPPORTED | is using CUDA Dynamic Parallelism, but the current configuration, like MPS, does not support it
+0x032c 812 CUDA_ERROR_CDP_VERSION_MISMATCH | unsupported interaction between different versions of CUDA Dynamic Parallelism
+0x0384 900 CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED | operation not permitted when stream is capturing
+0x0385 901 CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | operation failed due to a previous error during capture
+0x0386 902 CUDA_ERROR_STREAM_CAPTURE_MERGE | operation would result in a merge of separate capture sequences
+0x0387 903 CUDA_ERROR_STREAM_CAPTURE_UNMATCHED | capture was not ended in the same stream as it began
+0x0388 904 CUDA_ERROR_STREAM_CAPTURE_UNJOINED | capturing stream has unjoined work
+0x0389 905 CUDA_ERROR_STREAM_CAPTURE_ISOLATION | dependency created on uncaptured work in another stream
+0x038a 906 CUDA_ERROR_STREAM_CAPTURE_IMPLICIT | operation would make the legacy stream depend on a capturing blocking stream
+0x038b 907 CUDA_ERROR_CAPTURED_EVENT | operation not permitted on an event last recorded in a capturing stream
+0x038c 908 CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD | attempt to terminate a thread-local capture sequence from another thread
+0x038d 909 CUDA_ERROR_TIMEOUT | wait operation timed out
+0x038e 910 CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE | the graph update was not performed because it included changes which violated constraints specific to instantiated graph update
+0x038f 911 CUDA_ERROR_EXTERNAL_DEVICE | an async error has occured in external entity outside of CUDA
+0x0390 912 CUDA_ERROR_INVALID_CLUSTER_SIZE | a kernel launch error has occurred due to cluster misconfiguration
+0x0391 913 CUDA_ERROR_FUNCTION_NOT_LOADED | the function handle is not loaded when calling an API that requires a loaded function
+0x0392 914 CUDA_ERROR_INVALID_RESOURCE_TYPE | one or more resources passed in are not valid resource types for the operation
+0x0393 915 CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION | one or more resources are insufficient or non-applicable for the operation
+0x0394 916 CUDA_ERROR_KEY_ROTATION | an error happened during the key rotation sequence
+0x0395 917 CUDA_ERROR_STREAM_DETACHED | API call not permitted since the green context associated with the stream has been destroyed
+0x0396 918 CUDA_ERROR_GRAPH_RECAPTURE_FAILURE | recapturing to the source graph failed and had to be terminated
+0x0397 919 CUDA_ERROR_FABRIC_NOT_READY | GPU fabric is not ready within the probe wait budget; application may retry (see CUDA_FABRIC_INIT_TIMEOUT_MS)

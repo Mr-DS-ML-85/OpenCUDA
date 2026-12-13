@@ -257,3 +257,74 @@ driver is built, not as behaviour `openlibcuda` must reproduce.
 
 The next question is therefore sharper: not "what is in the 22 MB" but **"which of the 5 628 entries do
 the 17 minimal-path bindings actually reach?"** That is a graph query over data now on disk.
+
+## 8. The "master dispatcher" is the error-name table — a correction, and a recovered asset
+
+§6/§7 left the 22 MB blank. Following call-target density found `0x3683a0` reached by **727 of 766
+exports**, which looked like a central API dispatcher. It is not. Reading it:
+
+```
+3683a0: lea -0x3(%rsi),%eax        ; key - 3
+3683a9: cmp $0x1,%eax
+3683ac: jbe 368400                 ; keys 3 and 4 short-circuit
+3683ae: cmp $0x258,%esi            ; key 600 short-circuits
+3683b6: mov $0x69,%ecx             ; hi = 105      <-- 105 ENTRIES
+3683bd: lea 0x5ec3340,%rdi         ; table base
+3683d7: lea (%rsi,%rcx,1),%eax     ; mid = lo + hi
+3683da: shr $1,%eax                ; mid /= 2      <-- BINARY SEARCH
+3683de: lea (%rdx,%rdx,2),%rdx     ; mid * 3
+3683e2: lea (%rdi,%rdx,8),%rdx     ; base + mid * 24   <-- 24-BYTE RECORDS
+3683e6: cmp (%rdx),%r9d            ; compare key against record->code
+```
+
+A binary search over **105 records of 24 bytes**, keyed by an integer — and the records' first fields
+are consecutive small integers with two string pointers. That is the **error code → name/description
+table**, not a dispatcher.
+
+**Why 727 exports call it:** every failing API looks up its own error string for reporting. The
+uniformity that looked like centralised dispatch is centralised *error reporting*.
+
+### The table, recovered in full — `spec/re/libcuda-errors.txt`
+
+```
+record: <u32 code> <u32 pad> <ptr name> <ptr description> <u32 ordinal>
+base:   0x5ec3340   count: 105   stride: 24   section: .data.rel.ro
+```
+
+All **105 of 105** name strings decoded. Sample:
+
+| code | name |
+|---:|---|
+| 0 | `CUDA_SUCCESS` |
+| 209 | `CUDA_ERROR_NO_BINARY_FOR_GPU` |
+| **300** | **`CUDA_ERROR_INVALID_SOURCE`** |
+
+### It independently confirms two results from this project
+
+| our measurement | code | table says |
+|---|---:|---|
+| `otxas` cubin on an sm_89 card (`spec/oc-0023` §13) | **209** | `CUDA_ERROR_NO_BINARY_FOR_GPU` |
+| `otxas` cubin on the GT 710, sm_35 (`spec/oc-0023` §13) | **300** | `CUDA_ERROR_INVALID_SOURCE` |
+
+Both codes we reasoned about from behaviour alone are named exactly as the table names them. That is a
+cross-check between two independent methods — the empirical error ladder and the recovered table — and
+it is worth recording precisely because it *could* have disagreed.
+
+### Correction summary for binary #3
+
+| claim | correction |
+|---|---|
+| §6 "5 628 internal entry points discovered" | **stands** — call targets are still entry points |
+| "`0x963db0` is a block-bitmap op" | stands (different function) |
+| "`0x3683a0` is a central API dispatcher" | **wrong** — it is the error-name binary search |
+| "727 exports route through one dispatcher" | **wrong** — they route through one *error reporter* |
+
+The error in the earlier framing was inferring *purpose* from *call frequency*. High fan-in meant "many
+callers", and I read that as "central dispatch". What it actually meant was "every failure path needs a
+name".
+
+### New estimate of the real dispatch
+
+With the error lookup removed, the exported API is **not** centralised: the second-most-common target
+reaches only 10 exports. So `libcuda` exports are thin, largely independent entry points over the
+5 628-function internal mass — consistent with §2's forwarder finding (max 3).
