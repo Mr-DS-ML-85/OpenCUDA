@@ -755,3 +755,46 @@ Reproduce with `tests/ocblas_shape_gate_test.c`.
 Note for anyone re-running it: pass a **real handle**. The first version of this test passed
 `NULL` and every shape came back `CUBLAS_STATUS_NOT_SUPPORTED`, which would have looked like a
 correctness pass while measuring nothing.
+
+## 45. Hoisting redundant address arithmetic: 3094 -> 3216 GFLOP/s
+
+The inner loop recomputed `ty * 4` and `tx * 4` inside the per-row and per-column address
+sequences — 8 redundant multiplies (plus the surrounding moves) per k-iteration. They are
+loop-invariant and now computed once, before the loop:
+
+```
+mul.u32 ty, four -> ty4
+mul.u32 tx, four -> tx4
+mul.u32 kk, t33 -> idx
+```
+
+| | 1024³ GFLOP/s |
+|---|---:|
+| before hoist | 3094.0 |
+| **after hoist** | **3216.1** |
+
+**+4.0 %**, with every test still exact:
+
+```
+gemm_v2_blocks_test   4096/4096 correct
+ocblas_shape_gate     no shape returned a wrong answer
+lt_transform_test     PASS
+lt_batched_transform  PASS
+```
+
+A 4 % win is worth recording precisely because it is small: it shows the remaining overhead is
+*not* dominated by redundant scalar arithmetic. The inner loop is roughly 44 instructions for
+32 FLOP, so the instruction mix — not a few wasted multiplies — is what stands between 3216 and
+8731 GFLOP/s. That is what double buffering and `STS.128` address, and it is why they are the
+next two items rather than more hoisting.
+
+## 46. Current standing
+
+| kernel | 1024³ GFLOP/s | % of 15 114 peak |
+|---|---:|---:|
+| register-blocked 4x4 | 185.5 | 1.2 % |
+| tiled v2, before hoist | 3094.0 | 20.5 % |
+| **tiled v2, hoisted (shipping)** | **3216.1** | **21.3 %** |
+| vendor cuBLAS | 8730.9 | 57.8 % |
+
+Gap to cuBLAS: **2.72x**, from 46.6x when this file was started.

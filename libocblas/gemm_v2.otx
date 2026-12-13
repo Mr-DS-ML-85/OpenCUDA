@@ -31,6 +31,8 @@
 .reg one u32
 .reg four u32
 .reg thr u32
+.reg ty4 u32
+.reg tx4 u32
 .reg t33 u32
 .reg s8 u32
 .reg s64 u32
@@ -220,9 +222,10 @@ set.imm 0 -> kk
 label acc
 cmp.ge kk, thr -> p
 branch.if p, accdone
+mul.u32 ty, four -> ty4
+mul.u32 tx, four -> tx4
 mul.u32 kk, t33 -> idx
-mul.u32 ty, four -> tmp
-add.u32 idx, tmp -> g                ; As[kk][ty*4]
+add.u32 idx, ty4 -> g                ; As[kk][ty*4]
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
 ld.shared pa -> a0
@@ -238,28 +241,24 @@ add.u32 g, one -> g
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
 ld.shared pa -> a3
-mul.u32 tx, four -> tmp
-mul.u32 tmp, t33 -> g
+mul.u32 tx4, t33 -> g
 add.u32 g, kk -> g
 mul.wide g, 4 -> off
 add.ptr sb, off -> pb
 ld.shared pb -> b0
-mul.u32 tx, four -> tmp
-add.u32 tmp, 1 -> tmp
+add.u32 tx4, 1 -> tmp
 mul.u32 tmp, t33 -> g
 add.u32 g, kk -> g
 mul.wide g, 4 -> off
 add.ptr sb, off -> pb
 ld.shared pb -> b1
-mul.u32 tx, four -> tmp
-add.u32 tmp, 2 -> tmp
+add.u32 tx4, 2 -> tmp
 mul.u32 tmp, t33 -> g
 add.u32 g, kk -> g
 mul.wide g, 4 -> off
 add.ptr sb, off -> pb
 ld.shared pb -> b2
-mul.u32 tx, four -> tmp
-add.u32 tmp, 3 -> tmp
+add.u32 tx4, 3 -> tmp
 mul.u32 tmp, t33 -> g
 add.u32 g, kk -> g
 mul.wide g, 4 -> off
