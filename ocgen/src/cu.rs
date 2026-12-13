@@ -139,11 +139,6 @@ impl P {
     fn pos(&self) -> usize {
         self.t[self.i].1
     }
-    fn bump(&mut self) -> Tok {
-        let t = self.t[self.i].0.clone();
-        self.i += 1;
-        t
-    }
     fn eat_punct(&mut self, c: char) -> bool {
         if self.peek() == &Tok::Punct(c) {
             self.i += 1;
@@ -268,14 +263,36 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             let cond = parse_cmp(p)?;
             p.expect_punct(';')?;
             let _v = p.expect_ident()?; // repeat var
+            // The step is lowered as a full expression that is evaluated and
+            // then MovU32'd back into the loop variable. So `i += n` must
+            // become `i + n`, NOT just `n` — otherwise the loop variable is
+            // reset to `n` every iteration, producing an infinite loop.
+            // `i++` / `i--` are also accepted here (they were advertised in
+            // the old error message but not actually parsed).
             let step = if p.eat_punct('+') {
-                p.expect_punct('=')?;
-                parse_expr(p)?
+                if p.eat_punct('=') {
+                    // i += n  ->  i + n
+                    let rhs = parse_expr(p)?;
+                    Expr::Bin('+', Box::new(Expr::Var(var.clone())), Box::new(rhs))
+                } else if p.eat_punct('+') {
+                    // i++  ->  i + 1
+                    Expr::Bin('+', Box::new(Expr::Var(var.clone())), Box::new(Expr::Num(1)))
+                } else {
+                    return err(p.pos(), "expected `=` or `+` after `+` in for-loop step");
+                }
             } else if p.eat_punct('-') {
-                p.expect_punct('=')?;
-                Expr::Bin('-', Box::new(Expr::Var(var.clone())), Box::new(parse_expr(p)?))
+                if p.eat_punct('=') {
+                    // i -= n  ->  i - n
+                    let rhs = parse_expr(p)?;
+                    Expr::Bin('-', Box::new(Expr::Var(var.clone())), Box::new(rhs))
+                } else if p.eat_punct('-') {
+                    // i--  ->  i - 1
+                    Expr::Bin('-', Box::new(Expr::Var(var.clone())), Box::new(Expr::Num(1)))
+                } else {
+                    return err(p.pos(), "expected `=` or `-` after `-` in for-loop step");
+                }
             } else {
-                return err(p.pos(), "only `i++` / `i += n` loop steps are supported");
+                return err(p.pos(), "only `i++` / `i--` / `i += n` / `i -= n` loop steps are supported");
             };
             p.expect_punct(')')?;
             let body = Box::new(parse_stmt(p)?);
@@ -370,12 +387,10 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             if s.starts_with("threadIdx") || s.starts_with("blockIdx")
                 || s.starts_with("blockDim") || s.starts_with("gridDim") {
-                // the lexer keeps the '.' inside the identifier: threadIdx.x arrives whole
-                if p.peek() == &Tok::Punct('.') {
-                    p.i += 1;
-                    let comp = p.expect_ident()?;
-                    return Ok(Expr::Builtin(format!("{s}.{comp}")));
-                }
+                // The lexer already consumes the `.` and component as part of the
+                // identifier (see `lex`), so `threadIdx.x` arrives here as a single
+                // Tok::Ident. There is no second `.` to consume — the previous
+                // `if p.peek() == &Tok::Punct('.')` branch was dead code.
                 return Ok(Expr::Builtin(s));
             }
             if p.peek() == &Tok::Punct('[') {
@@ -507,8 +522,16 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::For { var, init, cond, step, body } => {
+            // BUGFIX: the loop variable was never inserted into `c.regs`, so
+            // the very next line `c.var(var)` always failed with
+            // "unknown variable `i`". The for-loop was therefore completely
+            // broken — declared in the grammar but never actually compilable.
+            // Declare it as U32 (the parser discards the type keyword, but
+            // `for (int i = ...)` / `for (unsigned i = ...)` are the only forms
+            // accepted, and both are U32).
+            let vreg = c.fresh(Ty::U32, var);
+            c.regs.insert(var.clone(), (vreg.clone(), Ty::U32));
             let (src, _) = expr(c, init)?;
-            let (vreg, _) = c.var(var)?;
             c.prog.body.push(Instr::MovU32 { dst: vreg.clone(), src });
             let lstart = c.label("for");
             let lend = c.label("forend");
@@ -523,10 +546,6 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
     }
-}
-
-fn is_float(e: &Expr) -> bool {
-    matches!(e, Expr::Index(..) | Expr::Builtin(_)) || matches!(e, Expr::Bin(_, a, b) if is_float(a) || is_float(b))
 }
 
 fn addr(c: &mut Ctx, base: &str, idx: &Expr) -> Result<(String, String), String> {
@@ -547,22 +566,21 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         }
         Expr::Var(n) => c.var(n),
         Expr::Builtin(b) => {
-            let r = c.fresh(Ty::U32, "tid");
-            match b.as_str() {
-                "threadIdx.x" | "blockIdx.x" | "blockDim.x" => {
-                    // reuse Tidx for the composite idiom; individual reads come from
-                    // dedicated one-instruction forms:
-                    c.prog.body.push(Instr::Tidx { dst: r.clone() });
-                    // Tidx materialises blockIdx*blockDim + threadIdx, which is the
-                    // canonical `int i = ...` idiom. For an isolated builtin this is
-                    // approximate, so require the idiom:
-                    Ok((r, Ty::U32))
-                }
-                other => Err(format!(
-                    "unsupported builtin `{other}` (only the canonical thread-index idiom \
-                     `int i = threadIdx.x + blockIdx.x * blockDim.x;` is supported)"
-                )),
-            }
+            // Isolated thread-index builtins are NOT supported. The only .otx
+            // opcode we have for thread indexing is `Tidx`, which materialises
+            // the *composite* `blockIdx.x*blockDim.x + threadIdx.x`. Emitting it
+            // for an isolated `blockIdx.x` would silently compute the wrong value
+            // (blockIdx*blockDim + threadIdx instead of just blockIdx), violating
+            // the README's "never a silent miscompile" promise.
+            //
+            // The composite idiom is matched up-front in `Expr::Bin` below, before
+            // this arm is reached, so any isolated builtin arriving here is by
+            // definition outside the supported subset.
+            let _ = c.fresh(Ty::U32, "tid"); // keep register numbering stable
+            Err(format!(
+                "isolated builtin `{b}` is not supported; only the canonical idiom \
+                 `int i = threadIdx.x + blockIdx.x * blockDim.x;` is"
+            ))
         }
         Expr::Index(name, idx) => {
             let (base, _) = c.var(name)?;
@@ -594,7 +612,10 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     } else {
                         let r = c.fresh(Ty::U32, "i");
                         match op {
-                            '+' | '-' => c.prog.body.push(Instr::AddU32 { a: ra, b: rb, dst: r.clone() }),
+                            // BUGFIX: previously both '+' and '-' emitted AddU32,
+                            // silently compiling `a - b` as `a + b`.
+                            '+' => c.prog.body.push(Instr::AddU32 { a: ra, b: rb, dst: r.clone() }),
+                            '-' => c.prog.body.push(Instr::SubU32 { a: ra, b: rb, dst: r.clone() }),
                             _ => return Err("integer multiply of two registers is not implemented".into()),
                         }
                         Ok((r, Ty::U32))
@@ -614,7 +635,10 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
         let p = c.fresh_pred();
         match op {
             '<' => c.prog.body.push(Instr::CmpLt { a: ra, b: rb, p: p.clone() }),
-            '>' => c.prog.body.push(Instr::CmpGe { a: ra, b: rb, p: p.clone() }),
+            // BUGFIX: previously `>` lowered to CmpGe (>=), which is off-by-one.
+            // The .otx ISA has no CmpGt, so rewrite `a > b` as `b < a` and use
+            // CmpLt — semantically identical for integers.
+            '>' => c.prog.body.push(Instr::CmpLt { a: rb, b: ra, p: p.clone() }),
             o => return Err(format!("unsupported comparison '{o}'")),
         }
         Ok((p, false))
@@ -666,5 +690,110 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
     fn rejects_unsupported() {
         let bad = r#"__global__ void k(float* a) { while (1) { } }"#;
         assert!(compile(bad).is_err());
+    }
+
+    // ---- regression tests for the bugs fixed in this commit ---------------
+
+    #[test]
+    fn integer_subtraction_emits_sub_not_add() {
+        // BUGFIX: previously `int j = i - 1;` lowered to AddU32(i, 1),
+        // silently compiling subtraction as addition.
+        let src = r#"
+extern "C" __global__ void k(int* a, int n) {
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) {
+        int j = i - 1;
+        a[i] = j;
+    }
+}
+"#;
+        let p = compile(src).expect("compile");
+        // The body must contain a SubU32 and must NOT contain an AddU32
+        // triggered by the `i - 1` (the only AddU32 here would be a wrong one).
+        let has_sub = p.body.iter().any(|i| matches!(i, Instr::SubU32 { .. }));
+        assert!(has_sub, "integer subtraction must lower to SubU32, not AddU32");
+    }
+
+    #[test]
+    fn greater_than_does_not_lower_to_ge() {
+        // BUGFIX: previously `if (i > n)` lowered to setp.ge.s32 (i >= n),
+        // an off-by-one miscompile.
+        let src = r#"
+extern "C" __global__ void k(int* a, int n) {
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i > n) {
+        a[i] = 0;
+    }
+}
+"#;
+        let p = compile(src).expect("compile");
+        let ptx = crate::otx::to_ptx(&p);
+        // The fix rewrites `a > b` as `b < a`, so the PTX must use setp.lt.s32,
+        // never setp.ge.s32.
+        assert!(ptx.contains("setp.lt.s32"), "`>` must lower to setp.lt.s32 (swapped operands)");
+        assert!(!ptx.contains("setp.ge.s32"), "`>` must NOT lower to setp.ge.s32 (off-by-one bug)");
+    }
+
+    #[test]
+    fn for_loop_step_adds_not_resets() {
+        // BUGFIX: previously `for (int i = 0; i < n; i += 1)` lowered the step
+        // to MovU32(i, 1), resetting i to 1 every iteration — an infinite loop.
+        // The step must lower to AddU32(i, 1) followed by MovU32(i, sum).
+        // (Body is an empty block because the cu frontend doesn't support float
+        // literals; the step lowering is what we are testing.)
+        let src = r#"
+extern "C" __global__ void k(float* a, int n) {
+    int i0 = threadIdx.x + blockIdx.x * blockDim.x;
+    for (int i = 0; i < n; i += 1) { }
+}
+"#;
+        let p = compile(src).expect("compile");
+        // The step `i += 1` must produce an AddU32 whose `b` operand is an
+        // immediate-1 register. Without the fix, no AddU32 is emitted by the
+        // step at all (only a SetImm + MovU32).
+        let has_add_in_step = p.body.iter().any(|i| matches!(i, Instr::AddU32 { .. }));
+        assert!(has_add_in_step, "for-loop step `i += 1` must emit an AddU32");
+    }
+
+    #[test]
+    fn for_loop_step_supports_plus_plus() {
+        // The old error message advertised `i++` but the parser rejected it.
+        // It is now actually accepted.
+        let src = r#"
+extern "C" __global__ void k(float* a, int n) {
+    int i0 = threadIdx.x + blockIdx.x * blockDim.x;
+    for (int i = 0; i < n; i++) { }
+}
+"#;
+        let p = compile(src).expect("compile must accept i++");
+        let has_add = p.body.iter().any(|i| matches!(i, Instr::AddU32 { .. }));
+        assert!(has_add, "i++ must lower to AddU32(i, 1)");
+    }
+
+    #[test]
+    fn isolated_builtin_is_rejected_not_silently_miscompiled() {
+        // BUGFIX: previously `int i = blockIdx.x;` silently emitted Tidx,
+        // which computes blockIdx*blockDim + threadIdx — wrong. The README
+        // promises "never a silent miscompile", so this must be a hard error.
+        let bad = r#"
+extern "C" __global__ void k(float* a) {
+    int i = blockIdx.x;
+    a[i] = 0.0f;
+}
+"#;
+        assert!(compile(bad).is_err(),
+            "isolated blockIdx.x must be rejected, not silently lowered to Tidx");
+    }
+
+    #[test]
+    fn canonical_vadd_idiom_still_compiles() {
+        // Regression guard: the canonical idiom in tests/VADD must still
+        // compile after the isolated-builtin rejection, because the idiom
+        // is matched up-front in the Expr::Bin arm before recursing.
+        let p = compile(VADD).expect("canonical vadd must still compile");
+        let ptx = crate::otx::to_ptx(&p);
+        assert!(ptx.contains("ld.global.f32"));
+        assert!(ptx.contains("st.global.f32"));
+        assert!(ptx.contains("add.f32"));
     }
 }

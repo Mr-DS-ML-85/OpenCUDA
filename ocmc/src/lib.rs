@@ -296,16 +296,25 @@ mod tests {
 
     #[test]
     fn corruption_is_detected() {
+        // BUGFIX: the old version of this test used `pack_source`, which adds
+        // TWO sections (.manifest + .src). The comment claimed it corrupted
+        // "the first payload byte at header(32) + one table entry(16) = 48",
+        // but with two sections the table is 32 bytes, so byte 48 is actually
+        // inside the second table entry, not the payload. The test still
+        // passed (corrupting the table is also detected) but it was testing
+        // table-integrity, not CRC-32 detection as advertised.
+        //
+        // Use a single-section container so the math actually matches the
+        // comment, and corrupt a real payload byte so the CRC-32 path is
+        // exercised.
         let mut c = Container::new();
-        c.pack_source("k", Lang::Cu, b"hello kernel");
+        c.insert(".src", b"hello kernel".to_vec());
         let mut bytes = c.to_bytes();
-        // first payload byte: header(32) + one table entry(16)
-        bytes[32 + ocmc_table_entry()] ^= 0xFF;
-        assert!(Container::from_bytes(&bytes).is_err());
-    }
-
-    fn ocmc_table_entry() -> usize {
-        TABLE_ENTRY
+        // header(32) + one table entry(16) = 48 = first payload byte
+        assert!(bytes.len() > 48, "container too small to corrupt");
+        bytes[48] ^= 0xFF;
+        assert!(Container::from_bytes(&bytes).is_err(),
+            "corruption of a payload byte must be detected by CRC-32");
     }
 
     #[test]
