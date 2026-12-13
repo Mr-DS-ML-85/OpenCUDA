@@ -257,3 +257,36 @@ narrowed to a k-loop combination error rather than "everything is zero and nothi
 known". Two of the fifteen earlier probes would have found defect 1 and 2 immediately if
 they had compared a *tile* against a reference instead of comparing a *scalar* against
 itself.
+
+## 17. Defect 3 localised: accumulation is wrong, not the store
+
+`tests/gemm_acc_dump.otx` is `gemm_v2` with a debug exit: thread (0,0) of block (0,0)
+writes `acc00` and `acc33` to `C[0]`/`C[1]` immediately after the k-loop, instead of
+storing the GEMM. 64x64, so two k-blocks of 32 — the full dot product for two cells.
+
+```
+acc00 =  3.937500   (CPU  0.875000)     ratio 4.500
+acc33 = -1.781250   (CPU -2.031250)     ratio 0.877
+```
+
+**Both accumulators hold non-zero, wrong values.** So the store path is not the defect and
+the tile is not the defect — the k-loop is combining the right numbers incorrectly.
+
+The ratio 4.5 for `acc00` is not an integer multiple, so this is not simply "accumulated 4
+or 5 times". A uniform double-count would give a ratio of exactly 2, 3 or 4. A ratio of
+4.5 means different k-iterations contributed different weights, which points at the
+k-block advance rather than at repetition.
+
+## 18. Where the search now stands
+
+| candidate | status |
+|---|---|
+| tile fill | ✅ excluded — dump kernel exact, 0/1024 |
+| shared read path | ✅ excluded — scalar reads 0/64 correct |
+| store to C | ✅ excluded — this probe never reaches it |
+| **k-loop accumulation** | ❌ **confirmed wrong, non-integer ratio** |
+| accumulator reset per iteration | open — would give a small ratio, not 4.5 |
+
+The next probe is the same file with the loop count forced to 1 and 2 k-iterations, run
+against partial CPU sums. That distinguishes "each iteration adds the wrong thing" from
+"the iterations after the first add something else", and it is one rebuild plus one run.
