@@ -141,8 +141,9 @@ impl MemoryManager {
 
     /// `cuMemcpyHtoD_v2` / `DtoH_v2` / `DtoD_v2` — one shape, measured identically (§16).
     ///
-    /// A zero-byte copy is refused here because it is refused nowhere in the measurement and a silent
-    /// success would hide a bad size. `count` is 64-bit, matching the measurement.
+    /// A zero-byte copy is a no-op: `cudaMemset` at 0x7bd10 forwards its count with no size test, and
+    /// the same runtime handles the copies, so refusing would diverge from the vendor. `count` is
+    /// 64-bit, matching the measurement.
     pub fn copy(&self, _dst: u64, _src: u64, count: u64, device_ready: bool) -> i32 {
         let mut entry = Entry::begin(if device_ready { InitState::Ready } else { InitState::NotInitialised });
         // Zero bytes is a legal no-op, for the same reason as memset: the vendor runtime forwards the

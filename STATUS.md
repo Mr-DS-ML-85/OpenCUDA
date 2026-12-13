@@ -243,7 +243,7 @@ Written from `spec/re/libcuda*.md` only. **48 tests.** Every one of the 17 bindi
 | per-API init bytes, not one global | §14: initialising device alloc must not make host alloc ready |
 | unknown attributes **refused**, not defaulted | defaulting is how a driver reports the wrong GPU |
 | `cuLaunchKernel` takes five separate `i32`, not two `Dim3` | §16: the measured arguments are flattened; a struct would overstate what is known |
-| zero-byte operations refused | nothing measured says they succeed; a silent success hides a bad size |
+| zero-**length** copies are no-ops, zero-**size** allocs are not | `cudaMemset` @0x7bd10 forwards its count with no size test (§28), while `cudaMalloc(0)` is an invalid value |
 
 ## Complete test ledger
 
