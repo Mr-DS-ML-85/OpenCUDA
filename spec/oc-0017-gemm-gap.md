@@ -414,3 +414,45 @@ The cheapest next step is not a probe: it is a two-line read of the FMA block ag
 expected product per accumulator, checking specifically for `a`/`b` transposition, since a
 transposed `acc[r][c] += a_c * b_r` would produce exactly this signature — correct
 addressing, correct tile, uniform error on every block.
+
+## 25. Change of angle: watch the trajectory, not the endpoint
+
+Every previous test compared a final value against a reference. That answers "is it wrong"
+but not "when does it become wrong". `tests/gemm_traj.otx` writes `acc00` after **each** of
+the first four inner iterations, so the accumulation sequence becomes visible:
+
+```
+kk=0  got  0.187500   CPU 1.250000   term +1.25000
+kk=1  got  0.812500   CPU 0.625000   term -0.62500
+kk=2  got  1.812500   CPU 0.531250   term -0.09375
+kk=3  got  1.343750   CPU 0.718750   term +0.18750
+```
+
+Three things fall out that no endpoint comparison could show:
+
+1. **The first iteration is already wrong.** `acc00` after one product is `0.1875`, but the
+   product of `As[0][0] = A[0][0] = -1.0` and `Bs[0][0] = B[0][0] = -1.25` is `1.25`. So this
+   was never an accumulation bug — one multiply is wrong before any accumulation happens.
+2. **The increments do not match the terms.** Steps are `+0.625, +1.0, -0.469`, while the
+   CPU terms are `+1.25, -0.625, -0.094, +0.188`. Note `+0.625` is the CPU term at `kk=1`
+   with its sign flipped.
+3. **`got[0] = 0.1875` equals the CPU's term at `kk=3`.** The sequence the kernel accumulates
+   looks like a *shifted or reordered* walk over the same products, not a scaled duplicate.
+
+## 26. Why this contradicts the "reads are verified" result
+
+`tests/accdump` proved `As[ty*4]` and `Bs[tx*4*33]` read correctly — but it ran with
+**grid 1x1 and the pre-patch fill**. Two things changed since: the fill gained `k0` and
+`col0` terms, and the tests now run a 2x2 grid.
+
+So the leading hypothesis is no longer about accumulation at all. It is that **the patched
+fill writes a different cell than the accumulate loop reads** — the two agree only in the
+degenerate configuration that the dump kernels used, which is the same trap as before, one
+level down.
+
+## 27. The single decisive next run
+
+Run `tests/gemm_traj.otx` with **grid 1x1** and the same 64x64 inputs restricted to one
+block. If `kk=0` then equals `1.25`, the patched fill is correct and the divergence is
+introduced by multi-block execution. If it is still `0.1875`, the patch itself broke the
+fill, and the comparison is against the pre-patch dump baseline cell by cell.

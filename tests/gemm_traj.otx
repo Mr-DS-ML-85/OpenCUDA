@@ -1,0 +1,320 @@
+.otx 1
+.arch sm_35
+.entry oc_traj
+.param A u64
+.param B u64
+.param C u64
+.param m u32
+.param n u32
+.param k u32
+.param lda u32
+.param ldb u32
+.param ldc u32
+.param alpha f32
+.param beta f32
+.shared As 4224
+.shared Bs 4224
+.reg tx u32
+.reg ty u32
+.reg lt u32
+.reg row0 u32
+.reg col0 u32
+.reg brow u32
+.reg bcol u32
+.reg k0 u32
+.reg kk u32
+.reg gi u32
+.reg g u32
+.reg cc u32
+.reg idx u32
+.reg tmp u32
+.reg one u32
+.reg four u32
+.reg thr u32
+.reg zz u32
+.reg t33 u32
+.reg s8 u32
+.reg s64 u32
+.reg sa u64
+.reg sb u64
+.reg pa u64
+.reg pb u64
+.reg ga u64
+.reg off u64
+.reg fourr u64
+.reg a0 f32
+.reg a1 f32
+.reg a2 f32
+.reg a3 f32
+.reg b0 f32
+.reg b1 f32
+.reg b2 f32
+.reg b3 f32
+.reg vt f32
+.reg vold f32
+.reg rv f32
+.reg acc00 f32
+.reg acc01 f32
+.reg acc02 f32
+.reg acc03 f32
+.reg acc10 f32
+.reg acc11 f32
+.reg acc12 f32
+.reg acc13 f32
+.reg acc20 f32
+.reg acc21 f32
+.reg acc22 f32
+.reg acc23 f32
+.reg acc30 f32
+.reg acc31 f32
+.reg acc32 f32
+.reg acc33 f32
+.pred p
+.pred p2
+---
+set.imm 1 -> one
+set.imm 4 -> four
+set.imm 32 -> thr
+set.imm 33 -> t33
+set.imm 8 -> s8
+set.imm 64 -> s64
+set.imm 4 -> fourr
+
+; ---- this thread's 4x4 tile of C ----------------------------------------
+tid.x -> tx
+tid.y -> ty
+mul.u32 ty, 8 -> lt
+add.u32 lt, tx -> lt                 ; linear tid 0..63
+ctaid.y -> brow
+mul.u32 brow, thr -> brow            ; block row origin = ctaid.y*32
+mul.u32 ty, four -> row0
+add.u32 row0, brow -> row0           ; row0 = brow + ty*4
+ctaid.x -> bcol
+mul.u32 bcol, thr -> bcol            ; block col origin = ctaid.x*32
+mul.u32 tx, four -> col0
+add.u32 col0, bcol -> col0           ; col0 = bcol + tx*4
+
+zero.f32 -> acc00
+zero.f32 -> acc01
+zero.f32 -> acc02
+zero.f32 -> acc03
+zero.f32 -> acc10
+zero.f32 -> acc11
+zero.f32 -> acc12
+zero.f32 -> acc13
+zero.f32 -> acc20
+zero.f32 -> acc21
+zero.f32 -> acc22
+zero.f32 -> acc23
+zero.f32 -> acc30
+zero.f32 -> acc31
+zero.f32 -> acc32
+zero.f32 -> acc33
+set.imm 0 -> k0
+label kloop
+cmp.ge k0, k -> p
+branch.if p, kdone
+
+; ---- fill As: 4 vectors per thread, gi selects which -------------------
+shared.addr As -> sa
+shared.addr Bs -> sb
+set.imm 0 -> gi
+label fillA
+cmp.ge gi, four -> p
+branch.if p, fillAdone
+mul.u32 gi, s64 -> g
+add.u32 g, lt -> g                   ; g = gi*64 + tid, 0..255
+shr.u32 g, 3 -> cc                   ; k index in block = g/8
+and.u32 g, 7 -> idx
+mul.u32 idx, four -> idx             ; row offset in block = (g%8)*4
+zero.f32 -> a0
+zero.f32 -> a1
+zero.f32 -> a2
+zero.f32 -> a3
+add.u32 k0, cc -> tmp
+cmp.ge tmp, k -> p2
+branch.if p2, skipA
+add.u32 brow, idx -> tmp
+cmp.ge tmp, m -> p2
+branch.if p2, skipA
+add.u32 k0, cc -> tmp
+mul.u32 tmp, lda -> g
+add.u32 brow, idx -> tmp
+add.u32 g, tmp -> g
+mul.wide g, 4 -> off
+add.ptr A, off -> ga
+ld.global.v4 ga -> a0, a1, a2, a3
+label skipA
+mul.u32 cc, t33 -> g                 ; As[cc][idx]
+add.u32 g, idx -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a3
+add.u32 gi, one -> gi
+branch fillA
+label fillAdone
+
+; ---- fill Bs: column-major global -> Bs[col][k] ------------------------
+set.imm 0 -> gi
+label fillB
+cmp.ge gi, four -> p
+branch.if p, fillBdone
+mul.u32 gi, s64 -> g
+add.u32 g, lt -> g
+shr.u32 g, 3 -> cc                   ; column in block
+and.u32 g, 7 -> idx
+mul.u32 idx, four -> idx             ; k offset in block
+zero.f32 -> b0
+zero.f32 -> b1
+zero.f32 -> b2
+zero.f32 -> b3
+add.u32 bcol, cc -> tmp
+cmp.ge tmp, n -> p2
+branch.if p2, skipB
+add.u32 k0, idx -> tmp
+cmp.ge tmp, k -> p2
+branch.if p2, skipB
+add.u32 bcol, cc -> g
+mul.u32 g, ldb -> g
+add.u32 k0, idx -> tmp
+add.u32 g, tmp -> g
+mul.wide g, 4 -> off
+add.ptr B, off -> ga
+ld.global.v4 ga -> b0, b1, b2, b3
+label skipB
+mul.u32 cc, t33 -> g                 ; Bs[cc][idx]
+add.u32 g, idx -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b3
+add.u32 gi, one -> gi
+branch fillB
+label fillBdone
+bar.sync
+
+; ---- accumulate this k-block -------------------------------------------
+set.imm 0 -> kk
+label acc
+cmp.ge kk, thr -> p
+branch.if p, accdone
+mul.u32 kk, t33 -> idx
+mul.u32 ty, four -> tmp
+add.u32 idx, tmp -> g                ; As[kk][ty*4]
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a3
+mul.u32 tx, four -> tmp
+mul.u32 tmp, t33 -> g
+add.u32 g, kk -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+ld.shared pb -> b0
+mul.u32 tx, four -> tmp
+add.u32 tmp, 1 -> tmp
+mul.u32 tmp, t33 -> g
+add.u32 g, kk -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+ld.shared pb -> b1
+mul.u32 tx, four -> tmp
+add.u32 tmp, 2 -> tmp
+mul.u32 tmp, t33 -> g
+add.u32 g, kk -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+ld.shared pb -> b2
+mul.u32 tx, four -> tmp
+add.u32 tmp, 3 -> tmp
+mul.u32 tmp, t33 -> g
+add.u32 g, kk -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+ld.shared pb -> b3
+mul.f32 a0, b0 -> vt
+add.f32 acc00, vt -> acc00
+mul.f32 a0, b1 -> vt
+add.f32 acc01, vt -> acc01
+mul.f32 a0, b2 -> vt
+add.f32 acc02, vt -> acc02
+mul.f32 a0, b3 -> vt
+add.f32 acc03, vt -> acc03
+mul.f32 a1, b0 -> vt
+add.f32 acc10, vt -> acc10
+mul.f32 a1, b1 -> vt
+add.f32 acc11, vt -> acc11
+mul.f32 a1, b2 -> vt
+add.f32 acc12, vt -> acc12
+mul.f32 a1, b3 -> vt
+add.f32 acc13, vt -> acc13
+mul.f32 a2, b0 -> vt
+add.f32 acc20, vt -> acc20
+mul.f32 a2, b1 -> vt
+add.f32 acc21, vt -> acc21
+mul.f32 a2, b2 -> vt
+add.f32 acc22, vt -> acc22
+mul.f32 a2, b3 -> vt
+add.f32 acc23, vt -> acc23
+mul.f32 a3, b0 -> vt
+add.f32 acc30, vt -> acc30
+mul.f32 a3, b1 -> vt
+add.f32 acc31, vt -> acc31
+mul.f32 a3, b2 -> vt
+add.f32 acc32, vt -> acc32
+mul.f32 a3, b3 -> vt
+add.f32 acc33, vt -> acc33
+; ---- write acc00 after EVERY one of the first 4 inner iterations ----
+set.imm 0 -> zz
+add.u32 row0, col0 -> g
+cmp.eq g, zz -> p2
+branch.unless p2, skipdump
+cmp.ge kk, four -> p2
+branch.if p2, skipdump
+mul.wide kk, 4 -> off
+add.ptr C, off -> pb
+store.f32 pb, acc00
+label skipdump
+add.u32 kk, one -> kk
+branch acc
+label accdone
+bar.sync
+add.u32 k0, thr -> k0
+branch kloop
+label kdone
+
+ret

@@ -19,6 +19,8 @@
 .reg lt u32
 .reg row0 u32
 .reg col0 u32
+.reg brow u32
+.reg bcol u32
 .reg k0 u32
 .reg kk u32
 .reg gi u32
@@ -82,14 +84,14 @@ tid.x -> tx
 tid.y -> ty
 mul.u32 ty, 8 -> lt
 add.u32 lt, tx -> lt                 ; linear tid 0..63
+ctaid.y -> brow
+mul.u32 brow, thr -> brow            ; block row origin = ctaid.y*32
 mul.u32 ty, four -> row0
-ctaid.y -> g
-mul.u32 g, thr -> g
-add.u32 row0, g -> row0              ; row0 = ctaid.y*32 + ty*4
+add.u32 row0, brow -> row0           ; row0 = brow + ty*4
+ctaid.x -> bcol
+mul.u32 bcol, thr -> bcol            ; block col origin = ctaid.x*32
 mul.u32 tx, four -> col0
-ctaid.x -> g
-mul.u32 g, thr -> g
-add.u32 col0, g -> col0              ; col0 = ctaid.x*32 + tx*4
+add.u32 col0, bcol -> col0           ; col0 = bcol + tx*4
 
 zero.f32 -> acc00
 zero.f32 -> acc01
@@ -131,12 +133,12 @@ zero.f32 -> a3
 add.u32 k0, cc -> tmp
 cmp.ge tmp, k -> p2
 branch.if p2, skipA
-add.u32 row0, idx -> tmp
+add.u32 brow, idx -> tmp
 cmp.ge tmp, m -> p2
 branch.if p2, skipA
 add.u32 k0, cc -> tmp
 mul.u32 tmp, lda -> g
-add.u32 row0, idx -> tmp
+add.u32 brow, idx -> tmp
 add.u32 g, tmp -> g
 mul.wide g, 4 -> off
 add.ptr A, off -> ga
@@ -177,16 +179,15 @@ zero.f32 -> b0
 zero.f32 -> b1
 zero.f32 -> b2
 zero.f32 -> b3
-add.u32 col0, cc -> tmp
+add.u32 bcol, cc -> tmp
 cmp.ge tmp, n -> p2
 branch.if p2, skipB
 add.u32 k0, idx -> tmp
 cmp.ge tmp, k -> p2
 branch.if p2, skipB
-mul.u32 tmp, 0 -> tmp
-add.u32 k0, idx -> tmp
-add.u32 col0, cc -> g
+add.u32 bcol, cc -> g
 mul.u32 g, ldb -> g
+add.u32 k0, idx -> tmp
 add.u32 g, tmp -> g
 mul.wide g, 4 -> off
 add.ptr B, off -> ga
@@ -220,9 +221,8 @@ label acc
 cmp.ge kk, thr -> p
 branch.if p, accdone
 mul.u32 kk, t33 -> idx
-add.u32 idx, ty, 0 -> g
 mul.u32 ty, four -> tmp
-add.u32 idx, tmp -> g
+add.u32 idx, tmp -> g                ; As[kk][ty*4]
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
 ld.shared pa -> a0
@@ -238,24 +238,6 @@ add.u32 g, one -> g
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
 ld.shared pa -> a3
-add.u32 idx, ty, 1 -> g
-mul.u32 ty, four -> tmp
-add.u32 tmp, 1 -> tmp
-add.u32 idx, tmp -> g
-mul.wide g, 4 -> off
-add.ptr sa, off -> pa
-add.u32 idx, ty, 2 -> g
-mul.u32 ty, four -> tmp
-add.u32 tmp, 2 -> tmp
-add.u32 idx, tmp -> g
-mul.wide g, 4 -> off
-add.ptr sa, off -> pa
-add.u32 idx, ty, 3 -> g
-mul.u32 ty, four -> tmp
-add.u32 tmp, 3 -> tmp
-add.u32 idx, tmp -> g
-mul.wide g, 4 -> off
-add.ptr sa, off -> pa
 mul.u32 tx, four -> tmp
 mul.u32 tmp, t33 -> g
 add.u32 g, kk -> g

@@ -27,6 +27,8 @@
 //!   store.f32 ptr, val
 //!   add.f32  a, b   -> d
 //!   mul.f32  a, b   -> d
+//!   sub.f32  a, b   -> d
+//!   ld.global.u16 ptr -> h   (h is a u16 register; cvt.f32.f16 h -> f widens it)
 //!   label NAME
 //!   ret
 
@@ -37,6 +39,7 @@ pub enum Ty {
     U32,
     U64,
     F32,
+    U16,
 }
 
 impl Ty {
@@ -45,6 +48,7 @@ impl Ty {
             "u32" => Some(Ty::U32),
             "u64" => Some(Ty::U64),
             "f32" => Some(Ty::F32),
+            "u16" => Some(Ty::U16),
             _ => None,
         }
     }
@@ -53,6 +57,7 @@ impl Ty {
             Ty::U32 => "r",
             Ty::U64 => "rd",
             Ty::F32 => "f",
+            Ty::U16 => "h",
         }
     }
 }
@@ -87,6 +92,12 @@ pub enum Instr {
     StoreF32 { ptr: String, val: String },
     AddF32 { a: String, b: String, dst: String },
     MulF32 { a: String, b: String, dst: String },
+    SubF32 { a: String, b: String, dst: String },
+    LdGlobalU16 { ptr: String, dst: String },   // half-precision element load
+    CvtF32F16 { src: String, dst: String },     // widen u16 half bits to f32
+    LdGlobalU32 { ptr: String, dst: String },   // raw u32 word load (bit patterns)
+    CvtF32U32 { src: String, dst: String },     // u32 -> f32 numeric conversion
+    OrU32 { a: String, b: String, dst: String },
     Label(String),
     Ret,
     // --- v2 additions: enough control flow for a persistent kernel ---------
@@ -316,6 +327,12 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "store.f32" => { need(2)?; Instr::StoreF32 { ptr: args[0].clone(), val: args[1].clone() } }
             "add.f32" => { need(2)?; Instr::AddF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "mul.f32" => { need(2)?; Instr::MulF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "sub.f32" => { need(2)?; Instr::SubF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "ld.global.u16" => { need(1)?; Instr::LdGlobalU16 { ptr: args[0].clone(), dst: dst(&rhs)? } }
+            "cvt.f32.f16" => { need(1)?; Instr::CvtF32F16 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
+            "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "or.u32" => { need(2)?; Instr::OrU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "label" => { need(1)?; Instr::Label(args[0].clone()) }
             "ret" => Instr::Ret,
             "set.imm" => {
@@ -355,6 +372,7 @@ fn ptx_ty(t: Ty) -> &'static str {
         Ty::U32 => "u32",
         Ty::U64 => "u64",
         Ty::F32 => "f32",
+        Ty::U16 => "u16",
     }
 }
 
@@ -433,6 +451,7 @@ pub fn to_ptx(p: &Program) -> String {
         let ty = match *k {
             "rd" => "b64",
             "f" => "f32",
+            "h" => "b16",
             _ => "b32",
         };
         s.push_str(&format!("\t.reg .{}\t%{}<{}>;\n", ty, k, n));
@@ -543,6 +562,24 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::MulF32 { a, b, dst } => {
                 s.push_str(&format!("\tmul.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
+            Instr::SubF32 { a, b, dst } => {
+                s.push_str(&format!("\tsub.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::LdGlobalU16 { ptr, dst } => {
+                s.push_str(&format!("\tld.global.u16\t{}, [{}];\n", r(dst), r(ptr)));
+            }
+            Instr::CvtF32F16 { src, dst } => {
+                s.push_str(&format!("\tcvt.f32.f16\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::LdGlobalU32 { ptr, dst } => {
+                s.push_str(&format!("\tld.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
+            }
+            Instr::CvtF32U32 { src, dst } => {
+                s.push_str(&format!("\tcvt.f32.u32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::OrU32 { a, b, dst } => {
+                s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
             Instr::Label(l) => {
                 s.push_str(&format!("$L_{}:\n", l));
             }
@@ -559,7 +596,12 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::MovU32 { dst, src } => {
                 let d = r(dst);
-                let op = if d.starts_with("%rd") { "mov.u64" } else { "mov.u32" };
+                // Pick the move width from the destination's register class:
+                // a float variable reassigned in .cu (`s = s + a[i];`) lands
+                // in a %f register, and mov.u32 into it is invalid PTX.
+                let op = if d.starts_with("%rd") { "mov.u64" }
+                         else if d.starts_with("%f") { "mov.f32" }
+                         else { "mov.u32" };
                 s.push_str(&format!("\t{}\t{}, {};\n", op, d, r(src)));
             }
             Instr::AddU32 { a, b, dst } => {
@@ -808,6 +850,9 @@ pub fn to_otx(p: &Program) -> String {
     for (n, t) in &p.params {
         s.push_str(&format!(".param {} {}\n", n, ptx_ty(*t)));
     }
+    for sh in &p.shared {
+        s.push_str(&format!(".shared {} {}\n", sh.name, sh.bytes));
+    }
     for (n, t) in &p.regs {
         s.push_str(&format!(".reg {} {}\n", n, ptx_ty(*t)));
     }
@@ -849,6 +894,12 @@ pub fn to_otx(p: &Program) -> String {
             Instr::StoreF32 { ptr, val } => format!("store.f32 {}, {}", ptr, val),
             Instr::AddF32 { a, b, dst } => format!("add.f32 {}, {} -> {}", a, b, dst),
             Instr::MulF32 { a, b, dst } => format!("mul.f32 {}, {} -> {}", a, b, dst),
+            Instr::SubF32 { a, b, dst } => format!("sub.f32 {}, {} -> {}", a, b, dst),
+            Instr::LdGlobalU16 { ptr, dst } => format!("ld.global.u16 {} -> {}", ptr, dst),
+            Instr::CvtF32F16 { src, dst } => format!("cvt.f32.f16 {} -> {}", src, dst),
+            Instr::LdGlobalU32 { ptr, dst } => format!("ld.global.u32 {} -> {}", ptr, dst),
+            Instr::CvtF32U32 { src, dst } => format!("cvt.f32.u32 {} -> {}", src, dst),
+            Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),
             Instr::AddU32 { a, b, dst } => format!("add.u32 {}, {} -> {}", a, b, dst),

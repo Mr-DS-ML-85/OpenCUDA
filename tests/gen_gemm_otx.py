@@ -25,7 +25,8 @@ def regs():
     for c in range(C4):
         out.append(f".reg pb{c} u64")
     out += [
-        ".reg row0 u32", ".reg col0 u32", ".reg t u32", ".reg one u32",
+        ".reg row0 u32", ".reg col0 u32", ".reg row0o u32", ".reg col0o u32", ".reg maskfc u32",
+        ".reg t u32", ".reg one u32",
         ".reg four u32", ".reg cblk u32", ".reg idx u32", ".reg ctmp u32",
         ".reg stepA u64", ".reg stepB u64", ".reg off u64", ".reg ptr u64", ".reg offr u64",
         ".reg vtmp f32", ".reg vold f32", ".pred p", ".pred pbig",
@@ -38,11 +39,20 @@ def body():
     a("; ---- which 4x4 tile of C this thread owns -------------------------------")
     a("set.imm 1 -> one                      ; loop increment")
     a("set.imm 4 -> four")
+    a("set.imm 0 -> maskfc")
+    a("sub.u32 maskfc, four -> maskfc          ; ~3, for floor-to-4 ownership guards")
     a("ctaid.x -> row0")
     a("mul.u32 row0, four -> row0            ; row0 = ctaid.x * 4")
+    a("mov.u32 row0 -> row0o                 ; unclamped origin, for store guards")
     a("; Clamp the LAST tile so it starts at m-4 and overlaps its neighbour. That")
-    a("; avoids per-element bounds checks entirely: overlapping work recomputes")
-    a("; identical values instead of reading past the end of the matrix.")
+    a("; avoids per-element bounds checks on LOADS: overlapping work recomputes")
+    a("; identical values instead of reading past the end of the matrix. Loads")
+    a("; use the clamped origin; STORES are guarded by the unclamped origin")
+    a("; below, so each cell has exactly one writer. Without the guard, every")
+    a("; duplicate overlapped thread races the beta*C load of the others. The")
+    a("; guard is ownership by clamped coordinate: slot r stores iff")
+    a("; floor4(row0+r) == row0o (and likewise for columns), which for a")
+    a("; clamped tile keeps exactly the slots whose rows it owns.")
     a("; Requires m >= 4 and n >= 4, which the host enforces.")
     a("sub.u32 m, four -> ctmp               ; ctmp = m - 4")
     a("cmp.lt row0, ctmp -> pbig")
@@ -57,6 +67,7 @@ def body():
     a("ctaid.y -> cblk")
     a("mul.u32 cblk, ctmp -> cblk")
     a("add.u32 col0, cblk -> col0")
+    a("mov.u32 col0 -> col0o                 ; unclamped origin, for store guards")
     a("sub.u32 n, four -> ctmp               ; clamp the last column tile too")
     a("cmp.lt col0, ctmp -> pbig")
     a("branch.if pbig, colok")
@@ -102,9 +113,19 @@ def body():
     a("branch kloop")
     a("label kdone")
     a("")
-    a("; ---- store alpha*acc + beta*C ------------------------------------------")
+    a("; ---- store alpha*acc + beta*C, guarded by the unclamped origin ----------")
+    a("; One writer per cell: a clamped duplicate tile stores nothing, and a")
+    a("; partially out-of-range tile stores only its in-range elements.")
     for r in range(R):
         for c in range(C4):
+            a(f"add.u32 row0, {r} -> idx")
+            a("and.u32 idx, maskfc -> idx")
+            a("cmp.ne idx, row0o -> p")
+            a(f"branch.if p, stskip{r}{c}")
+            a(f"add.u32 col0, {c} -> idx")
+            a("and.u32 idx, maskfc -> idx")
+            a("cmp.ne idx, col0o -> p")
+            a(f"branch.if p, stskip{r}{c}")
             a(f"add.u32 col0, {c} -> idx")
             a("mul.u32 idx, ldc -> idx")
             a("add.u32 idx, row0 -> idx")
@@ -117,6 +138,7 @@ def body():
             a("mul.f32 vold, beta -> vold")
             a("add.f32 vtmp, vold -> vtmp")
             a("store.f32 ptr, vtmp")
+            a(f"label stskip{r}{c}")
     a("ret")
     return "\n".join(L)
 

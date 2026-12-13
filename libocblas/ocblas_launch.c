@@ -9,7 +9,7 @@
 #include "ocblas_ptx.h"
 
 static oc_module *g_mod;
-static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_tiled, *g_tr;
+static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_tr;
 
 static int load_once(void) {
     if (g_mod) return 0;
@@ -22,13 +22,14 @@ static int load_once(void) {
     g_hh   = oc_module_fn(g_mod, "oc_gemm_hh");
     g_fh   = oc_module_fn(g_mod, "oc_gemm_fh");
     g_hf   = oc_module_fn(g_mod, "oc_gemm_hf");
-    // The shared-memory tiled kernel is present but NOT selected by default: it
-    // links and launches and its tile fill and both tile reads were verified to
-    // return correct values in isolation, yet the combined kernel stores 0. Until
-    // that is understood, shipping it as the default would trade a correct 3.58
-    // GFLOP/s kernel for a wrong one. Opt in with OC_GEMM_TILED=1 to keep testing.
-    g_tiled = oc_module_fn(g_mod, "oc_gemm_tiled_ff");
-    if (g_tiled && !getenv("OC_GEMM_TILED")) g_tiled = NULL;
+    // The 32x32 shared-memory tiled kernel (gemm_v2.otx) is present but NOT
+    // selected by default: opt in with OC_GEMM_TILED=1. It supersedes the old
+    // 16x16 oc_gemm_tiled_ff, whose combined kernel stored 0 (spec/oc-0006,
+    // oc-0007); that entry point is no longer dispatched. gemm_v2 is exact
+    // (tests/gemm_v2_blocks_test.c, spec/oc-0020) but only under its shape
+    // gate in ocblas_dispatch below; other shapes fall back, never miscompute.
+    g_v2 = oc_module_fn(g_mod, "oc_gemm_v2");
+    if (g_v2 && !getenv("OC_GEMM_TILED")) g_v2 = NULL;
     g_trsm = oc_module_fn(g_mod, "oc_trsm_kernel");
     // Optional: if the container lacks the transform kernel the caller falls back to
     // the host path, so a missing entry is not an error.
@@ -46,7 +47,7 @@ int ocblas_ready(void) { return load_once(); }
 // measure a fallback and be believed.
 const char *ocblas_gemm_kernel(void) {
     if (load_once()) return "none (module load failed)";
-    if (g_tiled) return "tiled (shared memory, 16x16)";
+    if (g_v2) return "tiled v2 (shared memory 32x32, OC_GEMM_TILED=1)";
     if (g_ff) return "register-blocked (4x4)";
     return "none";
 }
@@ -60,18 +61,24 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     const int a_f32 = (dtype_a == CUDA_R_32F), a_f16 = (dtype_a == CUDA_R_16F);
     const int b_f32 = (dtype_b == CUDA_R_32F), b_f16 = (dtype_b == CUDA_R_16F);
     void *fn = NULL;
-    // The tiled kernel is the preferred f32 path: bounds-checked, shared-memory
-    // tiled, and measured several times faster than register blocking alone.
-    if (a_f32 && b_f32 && g_tiled) {
-        if (ta != 0 || tb != 0) return 2;
+    // Shared-memory tiled v2 (32x32 tile, 8x8 threads, 4x4 accumulators),
+    // reachable only behind OC_GEMM_TILED=1. Its shape gate is a hard
+    // correctness requirement of the kernel, not a tuning choice: it has no
+    // store bounds checks, and its .v4 fills must not cross a matrix edge or
+    // be misaligned, so m, n and k must be multiples of the 32 tile and lda,
+    // ldb multiples of 4. Shapes outside the gate fall through to the
+    // register-blocked kernel below (clean refusal of v2, exact result).
+    if (a_f32 && b_f32 && g_v2 && ta == 0 && tb == 0 &&
+        m % 32 == 0 && n % 32 == 0 && k % 32 == 0 &&
+        lda % 4 == 0 && ldb % 4 == 0 && m / 32 <= 65535) {
         void *targs[11];
         targs[0] = (void *)&A;    targs[1] = (void *)&B;    targs[2] = (void *)&C;
         targs[3] = (void *)&m;    targs[4] = (void *)&n;    targs[5] = (void *)&k;
         targs[6] = (void *)&lda;  targs[7] = (void *)&ldb;  targs[8] = (void *)&ldc;
         targs[9] = (void *)&alpha; targs[10] = (void *)&beta;
-        const unsigned gx = ((unsigned)n + 15u) / 16u;   // columns
-        const unsigned gy = ((unsigned)m + 15u) / 16u;   // rows
-        if (oc_run3(g_tiled, gx, gy, 1, 16, 16, 1, 0, targs)) return 1;
+        const unsigned gx = (unsigned)n / 32u;   // columns
+        const unsigned gy = (unsigned)m / 32u;   // rows
+        if (oc_run3(g_v2, gx, gy, 1, 8, 8, 1, 0, targs)) return 1;
         return 0;
     }
     if (a_f32 && b_f32)       fn = g_ff;

@@ -172,8 +172,11 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
 }
 ```
 
-Not yet: shared memory, vectors (`float4`), atomics, float subtraction, register-register integer
-multiply, `while`, nested function calls, `__device__` helpers. **Outside the subset it is a hard
+Also supported (verified on GPU, `tests/run_cu_ops_test.sh`): float subtraction, register-register
+integer multiply, `while` with `< <= > >= == !=` conditions, float reassignment (`spec/oc-0021`).
+
+Not yet: shared memory, vectors (`float4`), atomics, nested function calls, `__device__` helpers.
+**Outside the subset it is a hard
 compile error** — never a silent miscompile. A subset that fails loudly beats a wide frontend that
 is occasionally wrong.
 
@@ -236,6 +239,7 @@ opencuda/
 |---|---|
 | M0 `.oc` container round-trip | ✅ **done** — CRC-32 per section, corruption detected |
 | M1 `libocblas` GEMM for pre-Volta | ✅ **done** — GT 710, 7/7 `*Ex` calls fixed |
+| M1b tiled SGEMM v2 (32x32 shared) | ✅ **exact** behind `OC_GEMM_TILED=1` — 4096/4096 at 64³, ~3.0–3.4 TFLOP/s at 1024³ on RTX 4060 vs 183 GFLOP/s register-blocked; see `spec/oc-0020` |
 | M2 driver API + load + launch | ✅ **done** — RTX 4060 and GT 710, `c[10]=30.0` correct |
 | M3 `.cu` frontend (own parser, no clang) | ✅ **done** — `.cu -> .otx -> PTX -> .oc -> GPU` verified |
 | M4 `.otx` ISA + serialiser | ✅ **done** — round-trip produces byte-identical PTX |

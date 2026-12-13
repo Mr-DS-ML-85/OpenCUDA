@@ -117,6 +117,7 @@ enum Stmt {
     Assign(Expr, Expr),
     If(Expr, Box<Stmt>),
     For { var: String, init: Box<Expr>, cond: Expr, step: Box<Expr>, body: Box<Stmt> },
+    While(Expr, Box<Stmt>),
     Block(Vec<Stmt>),
 }
 
@@ -298,6 +299,14 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             let body = Box::new(parse_stmt(p)?);
             return Ok(Stmt::For { var, init: Box::new(init), cond, step: Box::new(step), body });
         }
+        if s == "while" {
+            p.i += 1;
+            p.expect_punct('(')?;
+            let cond = parse_cmp(p)?;
+            p.expect_punct(')')?;
+            let body = Box::new(parse_stmt(p)?);
+            return Ok(Stmt::While(cond, body));
+        }
         if s == "if" {
             p.i += 1;
             p.expect_punct('(')?;
@@ -331,12 +340,22 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
 
 fn parse_cmp(p: &mut P) -> Result<Expr, CuError> {
     let l = parse_expr(p)?;
+    // Operators are encoded as chars in Expr::Bin: '<' lt, '>' gt, 'L' le,
+    // 'G' ge, 'E' eq, 'N' ne. The lexer emits single-char puncts, so the
+    // two-character forms are reassembled here.
     let op = match p.peek() {
-        Tok::Punct('<') => '<',
-        Tok::Punct('>') => '>',
+        Tok::Punct('<') => { p.i += 1; if p.eat_punct('=') { 'L' } else { '<' } }
+        Tok::Punct('>') => { p.i += 1; if p.eat_punct('=') { 'G' } else { '>' } }
+        Tok::Punct('=') => {
+            p.i += 1;
+            if p.eat_punct('=') { 'E' } else { return err(p.pos(), "expected `==` in comparison"); }
+        }
+        Tok::Punct('!') => {
+            p.i += 1;
+            if p.eat_punct('=') { 'N' } else { return err(p.pos(), "expected `!=` in comparison"); }
+        }
         _ => return err(p.pos(), "expected a comparison operator"),
     };
-    p.i += 1;
     let r = parse_expr(p)?;
     Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
 }
@@ -409,7 +428,7 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
 struct Ctx {
     prog: Program,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
-    nreg: [u32; 3],                                        // u32, u64, f32 counters
+    nreg: [u32; 4],                                        // u32, u64, f32, u16 counters
     npred: u32,
     nlabel: u32,
 }
@@ -420,6 +439,7 @@ impl Ctx {
             Ty::U32 => &mut self.nreg[0],
             Ty::U64 => &mut self.nreg[1],
             Ty::F32 => &mut self.nreg[2],
+            Ty::U16 => &mut self.nreg[3],
         };
         let name = format!("{hint}{idx}");
         *idx += 1;
@@ -456,7 +476,7 @@ fn lower(f: &Fn) -> Result<Program, String> {
             body: Vec::new(),
         },
         regs: Default::default(),
-        nreg: [0, 0, 0],
+        nreg: [0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
     };
@@ -545,6 +565,17 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             c.prog.body.push(Instr::Label(lend));
             Ok(())
         }
+        Stmt::While(cond, body) => {
+            let lstart = c.label("while");
+            let lend = c.label("whileend");
+            c.prog.body.push(Instr::Label(lstart.clone()));
+            let (p, _) = cmp(c, cond)?;
+            c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
+            stmt(c, body)?;
+            c.prog.body.push(Instr::Branch { label: lstart });
+            c.prog.body.push(Instr::Label(lend));
+            Ok(())
+        }
     }
 }
 
@@ -605,8 +636,9 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                         let r = c.fresh(Ty::F32, "f");
                         match op {
                             '+' => c.prog.body.push(Instr::AddF32 { a: ra, b: rb, dst: r.clone() }),
+                            '-' => c.prog.body.push(Instr::SubF32 { a: ra, b: rb, dst: r.clone() }),
                             '*' => c.prog.body.push(Instr::MulF32 { a: ra, b: rb, dst: r.clone() }),
-                            _ => return Err("f32 subtraction is not implemented in this subset".into()),
+                            _ => unreachable!(),
                         }
                         Ok((r, Ty::F32))
                     } else {
@@ -616,7 +648,8 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                             // silently compiling `a - b` as `a + b`.
                             '+' => c.prog.body.push(Instr::AddU32 { a: ra, b: rb, dst: r.clone() }),
                             '-' => c.prog.body.push(Instr::SubU32 { a: ra, b: rb, dst: r.clone() }),
-                            _ => return Err("integer multiply of two registers is not implemented".into()),
+                            '*' => c.prog.body.push(Instr::MulU32 { a: ra, b: rb, dst: r.clone() }),
+                            _ => unreachable!(),
                         }
                         Ok((r, Ty::U32))
                     }
@@ -639,6 +672,11 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
             // The .otx ISA has no CmpGt, so rewrite `a > b` as `b < a` and use
             // CmpLt — semantically identical for integers.
             '>' => c.prog.body.push(Instr::CmpLt { a: rb, b: ra, p: p.clone() }),
+            // `a <= b` is `b >= a`; the .otx ISA has CmpGe, so swap operands.
+            'L' => c.prog.body.push(Instr::CmpGe { a: rb, b: ra, p: p.clone() }),
+            'G' => c.prog.body.push(Instr::CmpGe { a: ra, b: rb, p: p.clone() }),
+            'E' => c.prog.body.push(Instr::CmpEq { a: ra, b: rb, p: p.clone() }),
+            'N' => c.prog.body.push(Instr::CmpNe { a: ra, b: rb, p: p.clone() }),
             o => return Err(format!("unsupported comparison '{o}'")),
         }
         Ok((p, false))
@@ -693,6 +731,69 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
     }
 
     // ---- regression tests for the bugs fixed in this commit ---------------
+
+    #[test]
+    fn float_subtraction_emits_sub_f32() {
+        let src = r#"
+extern "C" __global__ void k(const float* a, const float* b, float* c, int n) {
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) { c[i] = a[i] - b[i]; }
+}
+"#;
+        let p = compile(src).expect("compile");
+        assert!(p.body.iter().any(|i| matches!(i, Instr::SubF32 { .. })),
+                "f32 subtraction must lower to SubF32");
+        assert!(crate::otx::to_ptx(&p).contains("sub.f32"));
+    }
+
+    #[test]
+    fn integer_multiply_emits_mul_u32() {
+        let src = r#"
+extern "C" __global__ void k(const float* a, float* c, int n, int stride) {
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) { int j = i * stride; c[j] = a[i]; }
+}
+"#;
+        let p = compile(src).expect("compile");
+        assert!(p.body.iter().any(|i| matches!(i, Instr::MulU32 { .. })),
+                "reg-reg integer multiply must lower to MulU32");
+        assert!(crate::otx::to_ptx(&p).contains("mul.lo.u32"));
+    }
+
+    #[test]
+    fn while_loop_lowers_with_back_edge() {
+        let src = r#"
+extern "C" __global__ void k(const float* a, float* c, int n, int reps) {
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n) {
+        float s = a[i];
+        int t = 0;
+        while (t < reps) { s = s + a[i]; t = t + 1; }
+        c[i] = s;
+    }
+}
+"#;
+        let p = compile(src).expect("compile");
+        let ptx = crate::otx::to_ptx(&p);
+        assert!(ptx.contains("$L_while"), "while must emit a loop label");
+        assert!(ptx.contains("bra\t$L_while"), "while must branch back");
+    }
+
+    #[test]
+    fn le_ge_eq_ne_comparisons_lower() {
+        for (op, _pred) in [("<=", "setp.ge"), (">=", "setp.ge"),
+                           ("==", "setp.eq"), ("!=", "setp.ne")] {
+            let src = format!(r#"
+extern "C" __global__ void k(const float* a, float* c, int n) {{
+    int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i {op} n) {{ c[i] = a[i]; }}
+}}
+"#);
+            let p = compile(&src).expect("compile");
+            assert!(crate::otx::to_ptx(&p).contains(_pred),
+                    "operator {op} must lower to {_pred}");
+        }
+    }
 
     #[test]
     fn integer_subtraction_emits_sub_not_add() {

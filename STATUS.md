@@ -12,8 +12,8 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 
 | component | claim | evidence | honest status |
 |---|---|---|---|
-| `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD` | 🔨 **correct but naive**: 16×16 tiled SIMT kernel, no quantised path, no tuning, ~1 GFLOP/s class. It fixes *availability*, not *speed*. |
-| `ocgen` | emits PTX from `.otx`, **and compiles a defined `.cu` subset** | `.cu -> .otx -> PTX -> .oc -> GPU` verified: `vadd.cu` computed `c[10]=30.0` correctly on RTX 4060 | 🔨 **defined subset**: pointers/float/int params, `threadIdx.x + blockIdx.x*blockDim.x`, `if`, `for`, array load/store, `+ - *`. No shared memory, vectors, atomics, float subtraction, or reg-reg integer multiply. `.ptx` is one backend, not the format. |
+| `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD`; tiled v2 exact at 64³/128³ on RTX 4060 (`spec/oc-0020`) | 🔨 **correct; default naive, tiled opt-in**: default is the 4×4 register-blocked kernel; the 32×32 shared-memory v2 behind `OC_GEMM_TILED=1` measured 3.0–3.4 TFLOP/s at 1024³ on RTX 4060 (vs 183 GFLOP/s default). Not the default yet. f16-input GEMM (`hh/fh/hf`, f32 accumulate) implemented and exact incl. odd shapes (`spec/oc-0021`). |
+| `ocgen` | emits PTX from `.otx`, **and compiles a defined `.cu` subset** | `.cu -> .otx -> PTX -> .oc -> GPU` verified: `vadd.cu` computed `c[10]=30.0` correctly on RTX 4060 | 🔨 **defined subset**: pointers/float/int params, `threadIdx.x + blockIdx.x*blockDim.x`, `if`, `for`, `while`, array load/store, `+ - *` incl. float subtraction and reg-reg integer multiply (`spec/oc-0021`, GPU-verified). No shared memory, vectors, or atomics in `.cu` yet. `.ptx` is one backend, not the format. |
 | `ocmc` | `.oc` container with integrity | round-trip + CRC corruption detection, 3 tests | ✅ container works. 🧱 manifest is informational only; no signature/provenance verification. |
 | `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **single backend** (`libcuda` via dlopen). Errors not fully mapped, no streams/events/graphs, no error-string API. |
 | `ocring` | user-space submission ring | 5 tests; measured 2.1 ns push / 3.5 ns submit | 🧱 **doorbell is a mock atomic store.** Real MMIO doorbell and device consumer require L10a/L10b. Do not quote 338× as a real result. |
@@ -59,10 +59,15 @@ runtime, and linked against nothing of NVIDIA's user space.
 **Measured on GT 710, against the vendor's own number on the same card: ours 3.58 GFLOP/s vs
 cuBLAS 192.0 GFLOP/s at 1024³ — we are 54x slower.** The premise that cuBLAS is slow because it is
 bloated does not survive measurement; it reaches 52% of the card's 366 GFLOP/s peak, we reach 1%.
-Three shared-memory tiled kernels (16x16 unrolled, 16x16 runtime loop, 32x32 vectorised to the
-vendor spec) are written and their parts are individually verified, but each returns zero. That is a
-single systematic defect in accumulating, not three mistakes; `spec/oc-0007` §7 narrows it to one
-bounded experiment. None of the tiled kernels is built into the shipped library.
+Two 16x16 shared-memory tiled kernels return zero in their combined form (`spec/oc-0007` §7) and
+are not dispatched. The 32x32 vectorised kernel (`gemm_v2.otx`) had a different defect — its fills
+used each thread's own C-tile origin instead of the block origin — now fixed and exact:
+4096/4096 at 64³ and 16384/16384 at 128³ on an RTX 4060, worst error 0.000e+00, reachable behind
+`OC_GEMM_TILED=1` under a multiples-of-32 shape gate with register-blocked fallback
+(`spec/oc-0020-gemm-v2-origin-fix.md`). Measured at 1024³ on the same card: **3.0–3.4 TFLOP/s**
+for tiled v2 vs 183 GFLOP/s for the register-blocked default — a 17–19x improvement, still
+~2.6x below the 8730 GFLOP/s vendor figure recorded in the gemm-v2 handoff (not re-measured;
+no vendor software was used). The default path remains the register-blocked kernel.
 Cause: no shared memory, no register blocking, so every output element re-reads a full A column and B
 row (O(N³) traffic). See `spec/oc-0006-nvcc-free-blas.md` §3–§5. This is not a hidden caveat; it is
 the headline.

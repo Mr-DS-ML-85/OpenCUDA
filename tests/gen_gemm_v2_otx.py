@@ -6,23 +6,37 @@ Pinned by measurement, not taste:
   k-block         32
   shared stride   33 floats        (33 mod 32 == 1 -> conflict free)
   registers       4x4 acc/thread   (vendor uses REG:153; large blocking)
-  vector access   128-bit          (vendor LDS.U.128 / STS.128)
+  vector access   128-bit global   (vendor LDS.U.128 / STS.128)
 
 Layout chosen so BOTH fills are 128-bit:
   As[k][row]  index = k*33 + row     A fill: rows contiguous in global and shared
   Bs[col][k]  index = col*33 + k     B fill: k contiguous in global and shared
-  accumulate:  As row read is one v4 load; Bs column read is 4 scalar loads at
-               stride 33, and (k*33 + row) mod 32 = (k + row) mod 32 keeps banks
-               distinct across k.
+  accumulate:  As row read is 4 scalar loads at As[k][ty*4+r]; Bs column read is
+               4 scalar loads at stride 33, and (k*33 + row) mod 32 = (k + row)
+               mod 32 keeps banks distinct across k.
+
+Shared stores/loads are SCALAR, not .v4: stride 33 is odd, so half the vectors
+would be 16-byte misaligned (measured: ~94% of cells lost with st.shared.v4).
+Global fills stay .v4 — global addresses are 16-byte aligned under the host gate.
 
 Threads: 64 as (8,8). Thread (tx,ty) owns rows ty*4..+4 and cols tx*4..+4.
-Requires m%4==0 and n%4==0; the host falls back otherwise.
+
+Fill origins are the BLOCK origin (brow = ctaid.y*32, bcol = ctaid.x*32), not
+the thread's own C-tile origin (row0/col0). Using row0/col0 in the fills was
+the measured defect: threads with ty!=0 / tx!=0 filled shifted rows/columns,
+so both tiles were wrong in every block while accumulate/store stayed exact
+for the (wrong) tiles. See spec/oc-0020-gemm-v2-origin-fix.md.
+
+Requires m%32==0, n%32==0, k%32==0 (no store bounds checks; v4 fills must not
+cross a matrix edge) and lda%4==0, ldb%4==0 (v4 alignment). The host enforces
+this and falls back to the register-blocked kernel otherwise.
 """
 T, PAD, NTH = 32, 33, 8
 PER = T // NTH
 
 def decls():
     o = [".reg tx u32",".reg ty u32",".reg lt u32",".reg row0 u32",".reg col0 u32",
+         ".reg brow u32",".reg bcol u32",
          ".reg k0 u32",".reg kk u32",".reg gi u32",".reg g u32",".reg cc u32",
          ".reg idx u32",".reg tmp u32",".reg one u32",".reg four u32",
          ".reg thr u32",".reg t33 u32",".reg s8 u32",".reg s64 u32",
@@ -52,14 +66,14 @@ def body():
     add("tid.y -> ty")
     add(f"mul.u32 ty, 8 -> lt")
     add("add.u32 lt, tx -> lt                 ; linear tid 0..63")
+    add("ctaid.y -> brow")
+    add("mul.u32 brow, thr -> brow            ; block row origin = ctaid.y*32")
     add(f"mul.u32 ty, four -> row0")
-    add("ctaid.y -> g")
-    add("mul.u32 g, thr -> g")
-    add("add.u32 row0, g -> row0              ; row0 = ctaid.y*32 + ty*4")
+    add("add.u32 row0, brow -> row0           ; row0 = brow + ty*4")
+    add("ctaid.x -> bcol")
+    add("mul.u32 bcol, thr -> bcol            ; block col origin = ctaid.x*32")
     add(f"mul.u32 tx, four -> col0")
-    add("ctaid.x -> g")
-    add("mul.u32 g, thr -> g")
-    add("add.u32 col0, g -> col0              ; col0 = ctaid.x*32 + tx*4")
+    add("add.u32 col0, bcol -> col0           ; col0 = bcol + tx*4")
     add("")
     for r in range(PER):
         for c in range(PER):
@@ -88,21 +102,25 @@ def body():
     add("add.u32 k0, cc -> tmp")
     add("cmp.ge tmp, k -> p2")             # k0+cc >= k -> zeros
     add("branch.if p2, skipA")
-    add("add.u32 row0, idx -> tmp")
-    add("cmp.ge tmp, m -> p2")             # row0+idx >= m -> zeros
+    add("add.u32 brow, idx -> tmp")
+    add("cmp.ge tmp, m -> p2")             # brow+idx >= m -> zeros
     add("branch.if p2, skipA")
-    add("mul.u32 cc, lda -> g")
-    add("add.u32 g, row0 -> g")
-    add("add.u32 g, idx -> g")
+    add("add.u32 k0, cc -> tmp")
+    add("mul.u32 tmp, lda -> g")
+    add("add.u32 brow, idx -> tmp")
+    add("add.u32 g, tmp -> g")
     add("mul.wide g, 4 -> off")
     add("add.ptr A, off -> ga")
     add("ld.global.v4 ga -> a0, a1, a2, a3")
     add("label skipA")
     add("mul.u32 cc, t33 -> g                 ; As[cc][idx]")
     add("add.u32 g, idx -> g")
-    add("mul.wide g, 4 -> off")
-    add("add.ptr sa, off -> pa")
-    add("st.shared.v4 pa, a0, a1, a2, a3")
+    for r in range(PER):
+        if r:
+            add("add.u32 g, one -> g")
+        add("mul.wide g, 4 -> off")
+        add("add.ptr sa, off -> pa")
+        add(f"st.shared pa, a{r}")
     add("add.u32 gi, one -> gi")
     add("branch fillA")
     add("label fillAdone")
@@ -121,15 +139,15 @@ def body():
     add("zero.f32 -> b1")
     add("zero.f32 -> b2")
     add("zero.f32 -> b3")
-    add("add.u32 col0, cc -> tmp")
+    add("add.u32 bcol, cc -> tmp")
     add("cmp.ge tmp, n -> p2")
     add("branch.if p2, skipB")
     add("add.u32 k0, idx -> tmp")
     add("cmp.ge tmp, k -> p2")
     add("branch.if p2, skipB")
-    add("mul.u32 tmp, 0 -> tmp")
+    add("add.u32 bcol, cc -> g")
+    add("mul.u32 g, ldb -> g")
     add("add.u32 k0, idx -> tmp")
-    add("mul.u32 cc, ldb -> g")
     add("add.u32 g, tmp -> g")
     add("mul.wide g, 4 -> off")
     add("add.ptr B, off -> ga")
@@ -137,9 +155,12 @@ def body():
     add("label skipB")
     add("mul.u32 cc, t33 -> g                 ; Bs[cc][idx]")
     add("add.u32 g, idx -> g")
-    add("mul.wide g, 4 -> off")
-    add("add.ptr sb, off -> pb")
-    add("st.shared.v4 pb, b0, b1, b2, b3")
+    for r in range(PER):
+        if r:
+            add("add.u32 g, one -> g")
+        add("mul.wide g, 4 -> off")
+        add("add.ptr sb, off -> pb")
+        add(f"st.shared pb, b{r}")
     add("add.u32 gi, one -> gi")
     add("branch fillB")
     add("label fillBdone")
@@ -151,17 +172,14 @@ def body():
     add("cmp.ge kk, thr -> p")
     add("branch.if p, accdone")
     add("mul.u32 kk, t33 -> idx")
+    add("mul.u32 ty, four -> tmp")
+    add("add.u32 idx, tmp -> g                ; As[kk][ty*4]")
     for r in range(PER):
-        add(f"add.u32 idx, ty, {r} -> g")
-        add("mul.u32 ty, four -> tmp") if False else None
-        add(f"mul.u32 ty, four -> tmp")
         if r:
-            add(f"add.u32 tmp, {r} -> tmp")
-        add("add.u32 idx, tmp -> g")
+            add("add.u32 g, one -> g")
         add("mul.wide g, 4 -> off")
         add("add.ptr sa, off -> pa")
-        if r == 0:
-            add("ld.shared.v4 pa -> a0, a1, a2, a3")
+        add(f"ld.shared pa -> a{r}")
     for c in range(PER):
         add(f"mul.u32 tx, four -> tmp")
         if c:

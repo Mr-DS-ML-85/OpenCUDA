@@ -1,0 +1,529 @@
+.otx 1
+.arch sm_35
+.entry oc_gemm_fh
+.param A u64
+.param B u64
+.param C u64
+.param m u32
+.param n u32
+.param k u32
+.param lda u32
+.param ldb u32
+.param ldc u32
+.param alpha f32
+.param beta f32
+.reg va0 f32
+.reg va1 f32
+.reg va2 f32
+.reg va3 f32
+.reg vb0 f32
+.reg vb1 f32
+.reg vb2 f32
+.reg vb3 f32
+.reg hb0 u16
+.reg hb1 u16
+.reg hb2 u16
+.reg hb3 u16
+.reg acc00 f32
+.reg acc01 f32
+.reg acc02 f32
+.reg acc03 f32
+.reg acc10 f32
+.reg acc11 f32
+.reg acc12 f32
+.reg acc13 f32
+.reg acc20 f32
+.reg acc21 f32
+.reg acc22 f32
+.reg acc23 f32
+.reg acc30 f32
+.reg acc31 f32
+.reg acc32 f32
+.reg acc33 f32
+.reg pa0 u64
+.reg pa1 u64
+.reg pa2 u64
+.reg pa3 u64
+.reg pb0 u64
+.reg pb1 u64
+.reg pb2 u64
+.reg pb3 u64
+.reg row0 u32
+.reg col0 u32
+.reg row0o u32
+.reg col0o u32
+.reg maskfc u32
+.reg t u32
+.reg one u32
+.reg four u32
+.reg cblk u32
+.reg idx u32
+.reg ctmp u32
+.reg stepA u64
+.reg stepB u64
+.reg off u64
+.reg ptr u64
+.reg vtmp f32
+.reg vold f32
+.pred p
+.pred pbig
+---
+; ---- which 4x4 tile of C this thread owns (same clamp as gemm.otx) ----
+set.imm 1 -> one
+set.imm 4 -> four
+set.imm 0 -> maskfc
+sub.u32 maskfc, four -> maskfc      ; ~3, for floor-to-4 ownership guards
+ctaid.x -> row0
+mul.u32 row0, four -> row0
+mov.u32 row0 -> row0o             ; unclamped origin, for store guards
+sub.u32 m, four -> ctmp
+cmp.lt row0, ctmp -> pbig
+branch.if pbig, rowok
+mov.u32 ctmp -> row0
+label rowok
+
+; ---- column base: 4 per thread, 1024 threads' worth per grid.y block ----
+tid.x -> col0
+mul.u32 col0, four -> col0
+set.imm 4096 -> ctmp
+ctaid.y -> cblk
+mul.u32 cblk, ctmp -> cblk
+add.u32 col0, cblk -> col0
+mov.u32 col0 -> col0o             ; unclamped origin, for store guards
+sub.u32 n, four -> ctmp
+cmp.lt col0, ctmp -> pbig
+branch.if pbig, colok
+mov.u32 ctmp -> col0
+label colok
+
+; ---- strides (bytes per k-step; operand width differs per dtype) --------
+mul.wide lda, 4 -> stepA
+set.imm 2 -> stepB
+
+; ---- starting addresses -------------------------------------------------
+add.u32 row0, 0 -> idx
+mul.wide idx, 4 -> off
+add.ptr A, off -> pa0
+add.u32 row0, 1 -> idx
+mul.wide idx, 4 -> off
+add.ptr A, off -> pa1
+add.u32 row0, 2 -> idx
+mul.wide idx, 4 -> off
+add.ptr A, off -> pa2
+add.u32 row0, 3 -> idx
+mul.wide idx, 4 -> off
+add.ptr A, off -> pa3
+add.u32 col0, 0 -> idx
+mul.u32 idx, ldb -> idx
+mul.wide idx, 2 -> off
+add.ptr B, off -> pb0
+add.u32 col0, 1 -> idx
+mul.u32 idx, ldb -> idx
+mul.wide idx, 2 -> off
+add.ptr B, off -> pb1
+add.u32 col0, 2 -> idx
+mul.u32 idx, ldb -> idx
+mul.wide idx, 2 -> off
+add.ptr B, off -> pb2
+add.u32 col0, 3 -> idx
+mul.u32 idx, ldb -> idx
+mul.wide idx, 2 -> off
+add.ptr B, off -> pb3
+
+; ---- accumulate: 4 A loads + 4 B loads feed 16 multiply-adds ------------
+zero.f32 -> acc00
+zero.f32 -> acc01
+zero.f32 -> acc02
+zero.f32 -> acc03
+zero.f32 -> acc10
+zero.f32 -> acc11
+zero.f32 -> acc12
+zero.f32 -> acc13
+zero.f32 -> acc20
+zero.f32 -> acc21
+zero.f32 -> acc22
+zero.f32 -> acc23
+zero.f32 -> acc30
+zero.f32 -> acc31
+zero.f32 -> acc32
+zero.f32 -> acc33
+set.imm 0 -> t
+label kloop
+cmp.ge t, k -> p
+branch.if p, kdone
+load.f32 pa0 -> va0
+load.f32 pa1 -> va1
+load.f32 pa2 -> va2
+load.f32 pa3 -> va3
+ld.global.u16 pb0 -> hb0
+cvt.f32.f16 hb0 -> vb0
+ld.global.u16 pb1 -> hb1
+cvt.f32.f16 hb1 -> vb1
+ld.global.u16 pb2 -> hb2
+cvt.f32.f16 hb2 -> vb2
+ld.global.u16 pb3 -> hb3
+cvt.f32.f16 hb3 -> vb3
+mul.f32 va0, vb0 -> vtmp
+add.f32 acc00, vtmp -> acc00
+mul.f32 va0, vb1 -> vtmp
+add.f32 acc01, vtmp -> acc01
+mul.f32 va0, vb2 -> vtmp
+add.f32 acc02, vtmp -> acc02
+mul.f32 va0, vb3 -> vtmp
+add.f32 acc03, vtmp -> acc03
+mul.f32 va1, vb0 -> vtmp
+add.f32 acc10, vtmp -> acc10
+mul.f32 va1, vb1 -> vtmp
+add.f32 acc11, vtmp -> acc11
+mul.f32 va1, vb2 -> vtmp
+add.f32 acc12, vtmp -> acc12
+mul.f32 va1, vb3 -> vtmp
+add.f32 acc13, vtmp -> acc13
+mul.f32 va2, vb0 -> vtmp
+add.f32 acc20, vtmp -> acc20
+mul.f32 va2, vb1 -> vtmp
+add.f32 acc21, vtmp -> acc21
+mul.f32 va2, vb2 -> vtmp
+add.f32 acc22, vtmp -> acc22
+mul.f32 va2, vb3 -> vtmp
+add.f32 acc23, vtmp -> acc23
+mul.f32 va3, vb0 -> vtmp
+add.f32 acc30, vtmp -> acc30
+mul.f32 va3, vb1 -> vtmp
+add.f32 acc31, vtmp -> acc31
+mul.f32 va3, vb2 -> vtmp
+add.f32 acc32, vtmp -> acc32
+mul.f32 va3, vb3 -> vtmp
+add.f32 acc33, vtmp -> acc33
+add.ptr pa0, stepA -> pa0
+add.ptr pa1, stepA -> pa1
+add.ptr pa2, stepA -> pa2
+add.ptr pa3, stepA -> pa3
+add.ptr pb0, stepB -> pb0
+add.ptr pb1, stepB -> pb1
+add.ptr pb2, stepB -> pb2
+add.ptr pb3, stepB -> pb3
+add.u32 t, one -> t
+branch kloop
+label kdone
+
+; ---- store alpha*acc + beta*C (C is always f32), guarded by the
+; unclamped origin so each cell has exactly one writer (no beta race
+; between clamp-overlapped duplicate tiles, as in gemm.otx).
+add.u32 row0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip00
+add.u32 col0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip00
+add.u32 col0, 0 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc00, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip00
+add.u32 row0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip01
+add.u32 col0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip01
+add.u32 col0, 1 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc01, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip01
+add.u32 row0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip02
+add.u32 col0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip02
+add.u32 col0, 2 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc02, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip02
+add.u32 row0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip03
+add.u32 col0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip03
+add.u32 col0, 3 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc03, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip03
+add.u32 row0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip10
+add.u32 col0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip10
+add.u32 col0, 0 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 1 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc10, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip10
+add.u32 row0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip11
+add.u32 col0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip11
+add.u32 col0, 1 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 1 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc11, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip11
+add.u32 row0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip12
+add.u32 col0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip12
+add.u32 col0, 2 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 1 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc12, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip12
+add.u32 row0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip13
+add.u32 col0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip13
+add.u32 col0, 3 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 1 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc13, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip13
+add.u32 row0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip20
+add.u32 col0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip20
+add.u32 col0, 0 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 2 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc20, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip20
+add.u32 row0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip21
+add.u32 col0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip21
+add.u32 col0, 1 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 2 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc21, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip21
+add.u32 row0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip22
+add.u32 col0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip22
+add.u32 col0, 2 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 2 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc22, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip22
+add.u32 row0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip23
+add.u32 col0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip23
+add.u32 col0, 3 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 2 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc23, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip23
+add.u32 row0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip30
+add.u32 col0, 0 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip30
+add.u32 col0, 0 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 3 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc30, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip30
+add.u32 row0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip31
+add.u32 col0, 1 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip31
+add.u32 col0, 1 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 3 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc31, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip31
+add.u32 row0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip32
+add.u32 col0, 2 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip32
+add.u32 col0, 2 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 3 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc32, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip32
+add.u32 row0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, row0o -> p
+branch.if p, stskip33
+add.u32 col0, 3 -> idx
+and.u32 idx, maskfc -> idx
+cmp.ne idx, col0o -> p
+branch.if p, stskip33
+add.u32 col0, 3 -> idx
+mul.u32 idx, ldc -> idx
+add.u32 idx, row0 -> idx
+add.u32 idx, 3 -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> ptr
+mul.f32 acc33, alpha -> vtmp
+load.f32 ptr -> vold
+mul.f32 vold, beta -> vold
+add.f32 vtmp, vold -> vtmp
+store.f32 ptr, vtmp
+label stskip33
+ret
