@@ -98,3 +98,47 @@ recover call sequences — which is what the campaign actually needs.
 Recommended: **B to start, A in parallel** — the campaign's first deliverable (exported surface +
 call sequences per family) does not require decompilation, only symbol and disassembly evidence, and
 r2 gives that today.
+
+## REA is working — first successful Evidence
+
+Ghidra is installed as a **snap** (`/snap/ghidra/current/ghidra`, releases 47 and 49 present) and
+its headless analyzer runs against the system JDK 25. `GHIDRA_INSTALL_DIR` and `JAVA_HOME` are now
+recorded in the REA registration (`~/.free-pi/agent/mcp.json`), and a direct import test succeeded:
+
+```
+analyzeHeadless /tmp/gproj cutest -import libcudart.so.13.1.80 -noanalysis
+INFO  IMPORTING: Loaded 0 additional files
+INFO  REPORT: Import succeeded
+```
+
+Then the live REA call succeeded on the same target:
+
+| field | value |
+|---|---|
+| evidence_id | `ev_9976c180732f95e4ccabd6c55d14d1d3182afb74a9face007cfa3e4122c79ef9` |
+| target | `libcudart.so.13.1.80` |
+| sha256 | `9955aa41ec390676be408b6c615f3d94f067f64cb756ef3cdf2b656ac2a81900` |
+| segments | 3 (`0x0`–`0xb2818`, `0x2b3000`–`0x2ba4a0`, external symbols) |
+| **procedure_count** | **2113** |
+| string_count | 1824 |
+| provider | `rea-workflow` → upstream **`hopper`** (not Ghidra) |
+| wall time | **9.6 s** |
+
+Two conclusions that change the campaign:
+
+1. **The earlier failure was not configuration — it was target size.** `libcublas` at 54 MB exceeded
+   the 60 s transport budget; `libcudart` at 757 KB returns in 9.6 s with 2113 procedures. Work
+   small-first is not a preference, it is the only thing that returns.
+2. **REA's native path here is Hopper**, at `/opt/hopper/bin/Hopper`, not Ghidra. Both are now
+   available; Hopper is what answered.
+
+## Pipeline proven end to end
+
+```
+open_binary  -> sha256 + format + arch          (0.4 s)
+binary_overview -> segments, procedure/string counts   (9.6 s)
+```
+
+From here the campaign is mechanical: pick the family, list procedures, filter to the measured
+symbol set, read disassembly and call relationships, write `spec/re/<binary>.md`, hand it to the
+clean team.
