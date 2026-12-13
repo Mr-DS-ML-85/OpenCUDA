@@ -257,6 +257,8 @@ pub fn oc_extract_image(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
     Err("no .cubin or .ptx section (source-only container; lower it first)".into())
 }
 
+pub mod native;
+
 // ---------------------------------------------------------------------------
 // global runtime
 // ---------------------------------------------------------------------------
@@ -270,19 +272,50 @@ pub fn install(b: Box<dyn Backend>) {
     let _ = RT.set(b);
 }
 
-/// Initialise with the vendor driver if available.
+/// Which backend to use.
+///
+/// OpenCUDA is dependency-free, so the **native** backend is the default and the vendor
+/// library is never loaded unless explicitly asked for. `libcuda.so` is NVIDIA's closed
+/// user-space driver; linking it in silently makes every benchmark a measurement of their
+/// driver rather than of ours.
+///
+/// * default            -> native (DRM), no vendor library
+/// * `OC_VENDOR_DRIVER=1` -> vendor shim via `libcuda.so`, for drop-in testing only
+pub fn vendor_allowed() -> bool {
+    match std::env::var("OC_VENDOR_DRIVER") {
+        Ok(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        Err(_) => false,
+    }
+}
+
+/// Initialise the runtime.
+///
+/// The native backend is not implemented yet, and this function says so rather than falling
+/// back to the vendor library, because a silent fallback would make every OpenCUDA
+/// measurement a measurement of NVIDIA's driver.
 pub fn init_default() -> CuResult {
-    if RT.get().is_none() {
-        match NvidiaLibcuda::open() {
-            Some(n) => {
-                let r = n.init();
-                if r != CUDA_SUCCESS { return r; }
-                let _ = RT.set(Box::new(n));
+    if RT.get().is_some() { return CUDA_SUCCESS; }
+    if !vendor_allowed() {
+        // Native path: report the real state. No vendor library is opened.
+        match crate::native::NativeDrm::probe() {
+            Ok(()) => return CUDA_SUCCESS,
+            Err(msg) => {
+                eprintln!("[open-furylibcuda] native backend unavailable: {msg}");
+                eprintln!("[open-furylibcuda] set OC_VENDOR_DRIVER=1 to use the vendor shim (NOT dependency-free)");
+                return CUDA_ERROR_NOT_SUPPORTED;
             }
-            None => return CUDA_ERROR_NOT_SUPPORTED,
         }
     }
-    CUDA_SUCCESS
+    eprintln!("[open-furylibcuda] OC_VENDOR_DRIVER=1 - using libcuda.so. This is NOT a dependency-free path.");
+    match NvidiaLibcuda::open() {
+        Some(n) => {
+            let r = n.init();
+            if r != CUDA_SUCCESS { return r; }
+            let _ = RT.set(Box::new(n));
+            CUDA_SUCCESS
+        }
+        None => CUDA_ERROR_NOT_SUPPORTED,
+    }
 }
 
 // ---------------------------------------------------------------------------
