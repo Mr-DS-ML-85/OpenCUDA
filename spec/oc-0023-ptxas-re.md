@@ -308,3 +308,46 @@ Expected findings, in order of likelihood:
 
 The shipping library is unaffected: `libocblas` is exact and at 3216 GFLOP/s, and `otxas` is not
 in the build. Nothing here trades correctness for progress.
+
+## 16. The section-header diff — what it showed, and the one gap it cannot close
+
+Diffing our cubin against a known-good `sm_35` one, field by field:
+
+| section | real | ours (after §12) | action |
+|---|---|---|---|
+| `.text.<e>` | `0x80`, flags `AXo` | `0x10`, `AXo` | ✅ matches |
+| `.nv.info` | `0x30`, **sh_link = symtab** | `0x30`, link 0 | ✅ fixed in §16 patch |
+| `.nv.info.<e>` | `0x34`, **sh_link = symtab** | `0x34`, link 0 | ✅ fixed |
+| `.nv.constant0.<e>` | **`0x148`**, flags `A` only | `0`, flags `AXo` | ✅ fixed to `A`, `0x148` |
+| `.nv.shared.<e>` | **`0x400`**, flags `WA` | **absent** | ✅ added |
+| `.nv.rel.action` | **`0xd8`**, flags `0` | **absent** | ⚠️ added at `0x30` — **contents guessed** |
+
+All six differences are now addressed. **The result is still `300` INVALID_SOURCE on the GT 710.**
+
+### The gap this diff cannot close
+
+`.nv.rel.action` is a `CUDA_RELOCINFO` section whose **contents** we have not measured — only its
+size. Emitting `0x30` bytes of zeros satisfies the header and cannot satisfy a parser that reads
+records out of it. This is the same class of error as §8's truncated `.nv.info`: a section that
+exists but whose body was invented.
+
+### Honest position after five build attempts
+
+| attempt | structural change | result on sm_35 |
+|---|---|---|
+| 1 | flat section names | `999` |
+| 2 | per-kernel names | `999` |
+| 3 | `e_flags = 0x35` | `209` (parsed, wrong GPU) |
+| 4 | `.nv.info.<e>`, constant0, correct `.text` flags | `300` |
+| 5 | `sh_link`, constant0 size/type, `.nv.shared`, `.nv.rel.action` | `300` |
+
+Each attempt removed a real, measured difference, and the last two did not change the error. That
+is the signal to stop guessing at section bodies and **measure two things**:
+
+1. **`.nv.rel.action` body** — `readelf -x .nv.rel.action` on a real cubin (`0xd8` bytes).
+2. **`EIATTR_REGCOUNT` for a 2-instruction kernel** — compile one with vendor `ptxas` and read
+   the third word of `.nv.info`, which §11 proved varies (`07` vs `28`). Our value `0x28` = 40
+   registers is implausible for two instructions.
+
+Both are single commands. Neither is a design decision. Until they are taken, `otxas` stage 1
+stays incomplete and says so.
