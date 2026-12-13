@@ -516,3 +516,68 @@ Eight build attempts. Each one eliminated exactly one measured difference:
 
 That last step is the first change in six attempts to move the *class* of failure rather than
 just its constant. It is where the next session starts.
+
+## 22. The SIGSEGV is inside `libcuda.so.1`, not our code
+
+Backtrace from the GT 710:
+
+```
+#0  libcuda.so.1            <- fault
+#1  libcuda.so.1
+#2  libcuda.so.1
+#3  libcuda.so.1
+#4  open_furylibcuda::NvidiaLibcuda::module_load
+#5  ocModuleLoad
+#6  oc_module_load
+#7  main
+```
+
+The driver faults while parsing our cubin inside `cuModuleLoadData`. That is a **different and
+worse** class than `300`: previously the driver rejected the input safely; now it trusts a field
+in our metadata far enough to dereference through it.
+
+The likely mechanism is a **length or offset field that disagrees with the section it points
+into**. We now carry metadata blocks copied from *another* kernel's cubin:
+
+- `.nv.rel.action` (`0xd8`) copied from a kernel whose `.constant0` is `0x148`,
+- module `.nv.info` copied from `mini`,
+- per-kernel `.nv.info.<entry>` (20 B) copied from `mini`,
+
+while our own `.text` is 2 instructions + 6 `NOP`s and our `.constant0` is `0x140` zeros. Each
+block is *individually* authentic and *collectively* inconsistent, and a parser that walks record
+counts will run off the end of a shorter neighbour.
+
+## 23. The correct next experiment — a one-variable bisection
+
+Since only metadata differs once the code is fixed, make the code identical first and vary one
+metadata block at a time:
+
+1. Replace our `.text` words with `mini`'s exact eight words, keeping our own headers. If it
+   loads, every metadata block is individually tolerable and the fault is in code+metadata
+   agreement. If it still faults, the metadata itself is inconsistent.
+2. Then swap blocks one at a time: `.nv.rel.action`, then `.nv.info.<entry>`, then module
+   `.nv.info`, re-testing after each.
+3. Record which single block turns a load into a fault.
+
+That is four tests, each one variable, instead of another whole-file guess. It is the same
+discipline that solved the GEMM: vary the dimension the code indexes over, one at a time.
+
+## 24. Session closing state
+
+`otxas` stage 1, nine attempts, ordered by what each proved:
+
+| # | change | result |
+|---|---|---|
+| 1-2 | section naming | `999` |
+| 3 | `e_flags` present | `209` — arch flag is read |
+| 4-7 | per-kernel sections, `sh_link`, real RELOC body, 20-byte attrs, SECTION symbols | `300` |
+| 8 | **`ET_EXEC` + `0x230523`** | **SIGSEGV — driver parses past validation** |
+| 9 | backtrace | fault is **inside `libcuda.so.1`**, so metadata is inconsistent, not merely wrong |
+
+Verified and shipping from this line of work, independent of the packaging:
+
+- `EXIT` (`0x18000000001c003c`) and `NOP` (`0x85800000001c3c02`) are **bit-identical to bytes in
+  a vendor cubin the driver executes**;
+- `.nv.info.<entry>` is **byte-identical** to the vendor's;
+- the `.cubin` ELF contract is now documented: `ET_EXEC`, `e_flags = 0x230523`, nine sections,
+  per-kernel naming, measured attribute blocks.
