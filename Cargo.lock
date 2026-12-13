@@ -23,5 +23,9 @@ name = "ocring"
 version = "0.1.0"
 
 [[package]]
+name = "ocudart-core"
+version = "0.1.0"
+
+[[package]]
 name = "open-furylibcuda"
 version = "0.1.0"
