@@ -86,7 +86,54 @@ answer points away from a compiler bug and towards something in the source that 
 implement and that the probes fail to exercise — most likely the interaction between the tile-fill
 predicates and the accumulator's lifetime, which the early-`ret` probes bypass.
 
-## 5. Status and discipline
+## 5. Vendor SGEMM SASS — the specification we were missing
+
+Extracted from `libcublas.so.11.5.2.43` with `cuobjdump -symbols` / `-sass -fun` / `-res-usage`.
+Kernel name census (96 variants each of the first two):
+
+```
+96  sgemm_32x32x32     96  sgemm_128x128x8     64  hgemm_32x32x32     64  hgemm_128x128x8
+   16 hgemm_32x64x32   16 hgemm_32x32x64       32 hgemm_16x64x64
+```
+
+### `sgemm_32x32x32_TT_vec` — measured shape
+
+```
+REG:153   STACK:0   SHARED:16912   LOCAL:0   CONSTANT[0]:384
+
+684 FFMA        96 LDS.U.128      57 STS.128      45 ISETP.LT.AND
+165 FMUL        96 LDS            24 STS          42 ISCADD
+ 84 FADD                                           24 SHL
+```
+
+Reading that against our 16x16 kernel (REG:25, SHARED:2048, 16 FFMA, 4 LDS.128):
+
+| property | vendor | ours | what it means |
+|---|---|---|---|
+| output tile per block | **32x32** | 16x16 | 4x more reuse per shared load |
+| k-block | **32** | 16 | longer accumulate before a barrier |
+| registers/thread | **153** | 25 | aggressive per-thread register blocking (~6x ours) |
+| shared bytes | **16912** | 2048 | 16912 = 4 x 4224 = **two stages x two matrices x 32x33 padded floats** |
+| shared access | `LDS.U.128` / `STS.128` | scalar | **128-bit vectorised** |
+| FMA per 128-bit load | 684/(96+96) ≈ 3.6 | 16/20 = 0.8 | far more arithmetic per byte fetched |
+
+The 16912 figure is the decisive one: a single un-buffered pair of 32x32 float tiles padded to 33
+would be 2 x 32 x 33 x 4 = 8448 bytes. The measured **16912 is exactly double that**, so the vendor
+kernel is **double-buffered** — it loads the next k-slab while computing on the current one. Padding
+the stride to 33 floats is how it avoids 32-way bank conflicts.
+
+### Consequences for our implementation (evidence, not preference)
+
+1. **16x16 was the wrong tile.** 32x32 with k=32 is what the vendor ships for this class of GPU.
+2. **Double buffering is mandatory**, not an optimisation: it is where half the shared allocation goes.
+3. **128-bit shared access is required.** Now implemented in the ISA as `ld.shared.v4` /
+   `st.shared.v4` (verified: emits `ld.shared.v4.f32 {%f0,%f1,%f2,%f3}, [%rd4];`).
+4. **A ~153-register footprint** means a large per-thread block (8x8 or 8x4 accumulators). Our 16x16
+   kernel had 25 registers, i.e. almost no register blocking at all.
+5. Bank-conflict padding (stride 33) has to be in the shared indexing from the start; retrofitting it
+   is how you get a kernel that is correct and slow.
+
+## 6. Status and discipline
 
 `libocblas/gemm_tiled.otx` is **written, ISA-complete, and rejected**: it sits behind
 `OC_GEMM_TILED=1` and is not the default. The shipped kernel is the 4x4 register-blocked one

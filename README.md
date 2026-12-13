@@ -302,7 +302,7 @@ authoring only).
 | was going to depend on | replaced by | why it was droppable |
 |---|---|---|
 | `clang -x cuda` + LLVM NVPTX | **`ocgen`** — native Rust `.cu` parser + PTX emitter | PTX is a *documented textual assembly*; a compiler is not needed to emit it. Existing `.cu` sources still compile (defined subset) |
-| `ptxas` (PTX→SASS) | **nothing** — the driver JITs our PTX directly | we only needed `ptxas` for ahead-of-time SASS; JIT removes it |
+| `ptxas` (PTX→SASS) | **driver JIT** (verified on sm_35 and sm_89) — the driver JITs our PTX directly | we only needed `ptxas` for ahead-of-time SASS; JIT removes it |
 | `nvcc` (CUDA C → PTX) | **`ocgen` — our `.otx` ISA** | the GEMM that used to need nvcc is now `libocblas/gemm.otx`, compiled by our own code generator |
 | `cicc` / `nvcc` | `ocgen` + `ocmc` | same reason |
 | CUDA toolkit headers | **not needed — removed** | `ocrt.h` declares the runtime we use, and device code needs no header at all. Verified: `ldd` shows no `libcudart` |

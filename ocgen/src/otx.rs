@@ -70,6 +70,8 @@ pub enum Instr {
     TidY { dst: String },                          // threadIdx.y
     ShAddr { dst: String, name: String },          // address of a .shared array
     LdShared { ptr: String, dst: String },
+    LdShared4 { ptr: String, dst: [String; 4] },   // 128-bit shared load
+    StShared4 { ptr: String, val: [String; 4] },   // 128-bit shared store
     StShared { ptr: String, val: String },
     BarSync,
     CmpGe { a: String, b: String, p: String },
@@ -256,6 +258,30 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 need(1)?;
                 Instr::LdShared { ptr: args[0].clone(), dst: dst(&rhs)? }
             }
+            "ld.shared.v4" | "st.shared.v4" => {
+                need(1)?;
+                // four comma-separated destinations on the right-hand side
+                // Two spellings: `ld.shared.v4 ptr -> a,b,c,d` (values come out) and
+                // `st.shared.v4 ptr, a, b, c, d` (values go in, so they are operands).
+                let rhs_s = match &rhs {
+                    Some(r) => r.clone(),
+                    None => args[1..].join(","),
+                };
+                let names: Vec<String> = rhs_s
+                    .split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                if names.len() != 4 {
+                    return Err(ParseError { line: ln, msg: "v4 form needs 4 registers".into() });
+                }
+                let regs: [String; 4] = [names[0].clone(), names[1].clone(), names[2].clone(), names[3].clone()];
+                if op == "ld.shared.v4" {
+                    Instr::LdShared4 { ptr: args[0].clone(), dst: regs }
+                } else {
+                    Instr::StShared4 { ptr: args[0].clone(), val: regs }
+                }
+            }
             "st.shared" => {
                 need(2)?;
                 Instr::StShared { ptr: args[0].clone(), val: args[1].clone() }
@@ -432,6 +458,14 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::ShAddr { dst, name } => {
                 s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), name));
+            }
+            Instr::LdShared4 { ptr, dst } => {
+                s.push_str(&format!("\tld.shared.v4.f32\t{{{}, {}, {}, {}}}, [{}];\n",
+                    r(&dst[0]), r(&dst[1]), r(&dst[2]), r(&dst[3]), r(ptr)));
+            }
+            Instr::StShared4 { ptr, val } => {
+                s.push_str(&format!("\tst.shared.v4.f32\t[{}], {{{}, {}, {}, {}}};\n",
+                    r(ptr), r(&val[0]), r(&val[1]), r(&val[2]), r(&val[3])));
             }
             Instr::LdShared { ptr, dst } => {
                 s.push_str(&format!("\tld.shared.f32\t{}, [{}];\n", r(dst), r(ptr)));
@@ -763,6 +797,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::TidY { dst } => format!("tid.y -> {dst}"),
             Instr::ShAddr { dst, name } => format!("shared.addr {} -> {}", name, dst),
             Instr::LdShared { ptr, dst } => format!("ld.shared {} -> {}", ptr, dst),
+            Instr::LdShared4 { ptr, dst } => format!("ld.shared.v4 {} -> {}, {}, {}, {}", ptr, dst[0], dst[1], dst[2], dst[3]),
+            Instr::StShared4 { ptr, val } => format!("st.shared.v4 {}, {}, {}, {}, {}", ptr, val[0], val[1], val[2], val[3]),
             Instr::StShared { ptr, val } => format!("st.shared {}, {}", ptr, val),
             Instr::BarSync => "bar.sync".to_string(),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
