@@ -11,7 +11,10 @@
 //! compiler then enforces the same separation the vendor enforces by convention: a wrong slot or a
 //! neighbouring API's flag cannot be reached without naming the wrong type.
 
-use crate::gate::{flag, handle as hptr};
+use crate::gate::flag;
+
+/// Stand-in aux table for entry points that do not use `+0xf8` (most of them, per §23's profile).
+static EMPTY_AUX: Aux = Aux;
 
 /// Dispatch slots measured as called. The values are the **offsets used in a
 /// `call *0xN(%rax)`** instruction, not indices into an array we own.
@@ -103,13 +106,23 @@ impl State {
     }
 }
 
-/// A runtime handle: an ops table plus a state object, exactly as measured.
+/// A second dispatch table, measured at `+0xf8` (`spec/re/libcudart.md` §24).
 ///
-/// Holding both by reference mirrors `handle[+0x100]` and `handle[+0x108]`. There is no way to
-/// obtain a [`State`] from an [`Ops`] or vice versa, so the two fields cannot be confused the way a
-/// mistyped offset can.
+/// Deliberately **untyped and empty**. All that is known is that `cudaStreamBeginCapture` calls slot
+/// `0x20` through it, in addition to a slot `0x10` call through [`Ops`]. Giving it methods here
+/// would be inventing behaviour from one call site, so it exists purely to make the model's shape
+/// match the measured layout — three fields, in this order.
+#[derive(Debug, Default)]
+pub struct Aux;
+
+/// A runtime handle: aux table, ops table, state object — the three measured context fields.
+///
+/// Holding them by reference mirrors `handle[+0xf8]`, `+0x100` and `+0x108`. There is no way to
+/// obtain one from another, so the fields cannot be confused the way a mistyped offset can.
 #[derive(Debug)]
 pub struct Handle<'a> {
+    /// `+0xf8` — purpose not established; see [`Aux`].
+    pub aux: &'a Aux,
     pub ops: &'a Ops,
     pub state: &'a State,
     pub block: Block,
@@ -117,7 +130,14 @@ pub struct Handle<'a> {
 
 impl<'a> Handle<'a> {
     pub fn new(ops: &'a Ops, state: &'a State, block: Block) -> Self {
-        Self { ops, state, block }
+        // Convenience for the two-field case that most entry points need: they read only
+        // `+0x100`/`+0x108`. Callers that need the aux table use `with_aux`.
+        Self { aux: &EMPTY_AUX, ops, state, block }
+    }
+
+    /// The measured three-field form (§24).
+    pub fn with_aux(aux: &'a Aux, ops: &'a Ops, state: &'a State, block: Block) -> Self {
+        Self { aux, ops, state, block }
     }
 
     /// Dispatch through a measured slot, refusing an absent one instead of jumping through null.
@@ -141,8 +161,21 @@ mod tests {
 
     #[test]
     fn measured_handle_offsets() {
-        assert_eq!(hptr::OPS_PTR, 0x100);
-        assert_eq!(hptr::STATE_PTR, 0x108);
+        // Three fields, measured in §13 and corrected in §24.
+        assert_eq!(crate::gate::handle::AUX_PTR, 0xf8);
+        assert_eq!(crate::gate::handle::OPS_PTR, 0x100);
+        assert_eq!(crate::gate::handle::STATE_PTR, 0x108);
+    }
+
+    #[test]
+    fn three_field_handle_is_available_when_needed() {
+        // cudaStreamBeginCapture needs both tables (§24); most entry points need only ops+state.
+        let aux = Aux;
+        let ops = Ops::with_slots(&[Slot::Submit, Slot::Wait]);
+        let st = State::new();
+        let h = Handle::with_aux(&aux, &ops, &st, Block::Device);
+        assert!(h.ops.supports(Slot::Submit));
+        assert_eq!(h.state.flag(flag::CAPTURE_BEGIN), Some(false));
     }
 
     #[test]
