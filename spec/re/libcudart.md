@@ -434,3 +434,42 @@ type.
 traversal), but their **dispatch semantics after the vtable call are not yet recovered** — the calls
 are indirect, and following them requires resolving the ops table at run time. Recorded as a gap
 rather than filled in.
+
+## 14. `cudaGraphInstantiate` consumes the same layout — it does not build it
+
+I expected `cudaGraphInstantiate` to be the function that *constructs* the handle, since it produces
+a `cudaGraphExec_t`. Measured over `0x70e60`–`0x71700`: it only ever **reads** the two fields.
+
+```
+70eb8:  mov 0x108(%rbx),%rax    state
+70f9f:  mov 0x100(%rbx),%rax    ops
+71013:  mov 0x100(%rbx),%r12    ops (again, kept across a call)
+710e8:  mov 0x108(%rbx),%rax    state (again)
+```
+
+**No store to `+0x100` or `+0x108` appears in the whole function.** Every access is a load.
+
+### Correction
+
+My guess that `Instantiate` builds the handle was wrong, and the test is simple: search the function
+for stores to those offsets and find none. What it actually does is:
+
+1. read the source handle's ops and state,
+2. dispatch through the ops table (8 `call …@plt` sites in this range),
+3. return a *new* handle — but the new handle's fields are populated elsewhere, inside the callee the
+   ops table points at, not in this function.
+
+So the layout is **established before** any user-visible call, and `Instantiate` is a consumer like
+every other entry point. The ops callbacks own construction.
+
+### Consequence for the clean-room model
+
+`Handle<'a>` in `ocudart-core/src/handle.rs` is correctly modelled as **borrowed** (`ops: &'a Ops`,
+`state: &'a State`) rather than owned: no entry point we have examined owns these, so making them
+owned would misrepresent who constructs them. That was the right default for the wrong reason, and
+is now the right default for the measured reason.
+
+### The gap
+
+Who *does* populate `+0x100` / `+0x108` is still unknown. It is reached only through the ops table,
+which is resolved at run time. Recording that as the next question rather than guessing an owner.
