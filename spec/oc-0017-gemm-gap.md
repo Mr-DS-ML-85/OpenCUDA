@@ -502,3 +502,50 @@ correct and was never proven correct again. The fastest path forward is not anot
 it is to **revert the patch, confirm the trajectory returns to its pre-patch behaviour, then
 re-apply it one operand at a time**, re-running `tests/tiledump` after each half. That turns
 an unbounded search into two known-good states.
+
+## 31. The patch is innocent — all three variants are byte-identical
+
+Reverting the `k0`/`col0` patch in halves and re-running the trajectory probe:
+
+```
+CPU      kk0= 1.25000  kk1= 0.62500  kk2= 0.53125  kk3= 0.71875
+none     kk0= 0.18750  kk1= 0.81250  kk2= 1.81250  kk3= 1.34375
+Aonly    kk0= 0.18750  kk1= 0.81250  kk2= 1.81250  kk3= 1.34375
+both     kk0= 0.18750  kk1= 0.81250  kk2= 1.81250  kk3= 1.34375
+```
+
+Fully reverted, A only, and both patched produce the **same wrong trajectory**. So:
+
+- the patch did not cause this,
+- §28's inference ("the patch is implicated") was wrong, and
+- the defect predates the patch and lives in code shared by every variant.
+
+This is the fifth hypothesis eliminated by measurement and the second time in this file that a
+confident inference from partial evidence turned out backwards. Recorded so it is not
+re-litigated.
+
+## 32. What the shared code cannot be
+
+Every variant still contains: the same tile fill, the same scalar shared loads, the same 16
+FMA pairs, the same store. `tests/accdump` proved `As[0] = A[0][0]` and `Bs[0] = B[0][0]` read
+correctly — but **in a different kernel**, not in `gemm_v2`. That kernel had one accumulator,
+no k-block loop and a different fill.
+
+So the one result being leaned on ("reads are verified") was never verified **in the kernel
+that fails**. That is the same class of error as the degenerate `grid=1` probes: a correct
+measurement taken in the wrong container.
+
+## 33. Next, and it is now unambiguous
+
+Dump `As[0]`, `Bs[0]` and `a0`, `b0` — the four values in play at `kk=0` — **from inside
+`gemm_v2` itself**, at the moment of the first FMA. Not from a sibling kernel, not from a
+re-implementation of the fill: from the failing kernel.
+
+Expected if the tile is fine: `As[0] = -1.0`, `Bs[0] = -1.25`, product `1.25`.
+Observed product: `0.1875`.
+Whichever of the four disagrees with its expected value is the defect, and the answer is a
+single value rather than a hypothesis.
+
+The earlier attempt to dump from the real kernel failed on `ocModuleGetFunction rc=400` in the
+probe harness (§29). That harness bug must be fixed first — it is the only thing standing
+between this file and the answer.
