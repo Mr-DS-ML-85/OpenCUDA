@@ -233,3 +233,44 @@ session lost turns.
 `libcudart` has **445 dynamic symbols**, of which **91** are `cudaGraph*` and **13** `cudaGraphics*`.
 The family census is done; the body-level RE has not started. The clean team still has one document
 and no decompiled evidence, and this file says so.
+
+## revula decompile — blocked on a Java version mismatch, and the exact fix
+
+`revula_decompile` on `/tmp/libcudart.so` (copied: revula only accepts paths under `/home/irfan`
+and `/tmp`, so CUDA's `/usr/local/...` tree must be staged first) failed with a precise cause:
+
+```
+java.lang.UnsupportedClassVersionError: ghidra/GhidraClassLoader
+  compiled by a more recent version of the Java Runtime (class file version 69.0),
+  this version of the Java Runtime only recognizes class file versions up to 65.0
+  (java.base@21.0.13.1)
+```
+
+| component | Java it needs | present |
+|---|---|---|
+| **snap Ghidra** (`/snap/ghidra/current`) | **class file 69 → Java 25** | Java 25 available |
+| revula's Ghidra launcher | **Java 21** (`65.0`) | Java 21 available |
+
+Both JDKs are installed (`java-21-openjdk-amd64`, `java-25-openjdk-amd64`). The snap Ghidra release
+is newer than revula's launcher expects. Two clean fixes, either sufficient:
+
+1. **Give revula a Java 25** — set `JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64` in its MCP env.
+   This matches what the snap Ghidra needs and is the smaller change.
+2. **Give revula an older Ghidra** — a release built for Java 21, via its Ghidra path setting.
+
+Note that running `analyzeHeadless` **directly** works on this host (it picks the system JDK 25 and
+imports `libcudart` successfully), so this is purely a launcher/JDK pairing issue inside revula, not
+a missing dependency.
+
+### Practical consequence for the campaign
+
+Everything that needs **structure** is unblocked today and already used:
+
+- `nm -D` — symbol and export census (exact; produced the 91/13 split)
+- `revula_parse_binary` — sections, relocations, exports
+- `revula_symbols` — exports + prologue heuristics for stripped targets
+- `analyzeHeadless` directly — full import + analysis of an NVIDIA library, verified working
+
+Only **pseudocode** waits on the JDK pairing. Disassembly does not: `revula_disassemble` (Capstone)
+needs no JVM, and Capstone-level instruction evidence is sufficient for call-sequence reconstruction
+— which is what the clean team's documents actually require.
