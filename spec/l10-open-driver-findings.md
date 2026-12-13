@@ -77,3 +77,47 @@ compiler, container, GEMM and runtime all work.
 
 L10 therefore splits: **L10a (nouveau, Kepler)** is achievable; **L10b (`nvidiactl`, Turing+)** is a
 programme. Naming them separately prevents the roadmap from lying about difficulty.
+
+## Blocker found 2026-12: `nouveau` is not merely absent, it is *excluded*
+
+Probed `irfan@192.168.0.110` (GT 710, GK208B) with `lspci -nnk`, `lsmod`, and the DRM sysfs nodes:
+
+```
+01:00.0 VGA compatible controller: NVIDIA GK208B [GeForce GT 710] [10de:128b]
+        Kernel driver in use: nvidia
+        Kernel modules:     nvidiafb, nouveau, nvidia_drm, nvidia
+loaded: nvidia_uvm, nvidia_drm, nvidia_modeset, nvidia
+/dev/dri: card0 only — no renderD* node
+/sys/module/nouveau/version: nouveau NOT loaded
+```
+
+The box runs the **proprietary NVIDIA 470 driver**. `nouveau` is listed as an available module but is
+not bound to the device, and there is no render node at all.
+
+### Why this matters more than it looks
+
+L10a needs a nouveau **user channel** — `DRM_IOCTL_NOUVEAU_*` ioctls against a render node whose
+driver is nouveau. On this machine that can only happen by **unbinding nvidia-470 and letting
+nouveau take the GPU**. But nvidia-470 is exactly what makes the *other* verification possible:
+
+| what we can test | needs nvidia-470 | needs nouveau |
+|---|---|---|
+| `libocblas` `*Ex` fix on `sm_35` (L6) | ✅ | ✗ |
+| vendor CUDA 11.4 build of the GEMM kernels | ✅ | ✗ |
+| open doorbell / user channel (L10a) | ✗ | ✅ |
+
+**One GPU cannot be both.** Switching drivers would restore L10a and simultaneously destroy the
+ability to verify L6 and to build `sm_35` kernels — trading a *verified working component* for an
+*unverified experiment*. That is a bad trade, so it was not made.
+
+### What would actually unblock the doorbell
+
+1. **A second GPU** — any Kepler/Maxwell card, or any spare card, dedicated to nouveau. Cleanest.
+2. **A second machine** with a card we are willing to run nouveau on.
+3. **L10b instead** — attack the `/dev/nvidiactl` ABI on the RTX 4060 where the vendor driver is
+   already present and nothing needs rebinding. Higher effort, no hardware cost.
+
+Until one of those exists, `ocring`'s doorbell stays a mock and `ocsched`'s round trip stays on PCIe.
+That is a hardware-availability limit, not an unresolved engineering question — and the batched
+measurement in `spec/oc-0003` shows the design still wins by up to 1113x per item *without* it,
+precisely because batching removes the need for a fast doorbell in the first place.

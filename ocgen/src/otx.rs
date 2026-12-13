@@ -449,6 +449,57 @@ label end
 ret
 ";
 
+/// Persistent kernel with a **batch** parameter: one host signal triggers `batch`
+/// units of device-side work, then a single ack. Used to measure whether the
+/// per-item cost of signalling amortises. Work happens in registers on the GPU, so
+/// it costs no PCIe traffic — we are measuring signalling, not arithmetic.
+pub const PERSISTB_OTX: &str = "\
+.otx 1
+.arch sm_80
+.entry pringb
+.param flag u64
+.param ack u64
+.param batch u32
+.param max_it u32
+.reg cur u32
+.reg last u32
+.reg k u32
+.reg acc u32
+.reg iters u32
+.reg one u32
+.reg sent u32
+.pred pne
+.pred plp
+.pred pge
+.pred peq
+---
+set.imm 1          -> one
+set.imm 0          -> last
+set.imm 0          -> acc
+set.imm 0          -> iters
+set.imm 4294967295 -> sent
+label loop
+add.u32 iters, one -> iters
+cmp.ge iters, max_it -> pge
+branch.if pge, quit
+ld.volatile flag   -> cur
+cmp.ne cur, last   -> pne
+branch.unless pne, loop
+mov.u32 cur        -> last
+set.imm 0          -> k
+label work
+add.u32 acc, one   -> acc
+add.u32 k, one     -> k
+cmp.lt k, batch    -> plp
+branch.if plp, work
+st.u32 ack, cur
+cmp.eq cur, sent   -> peq
+branch.if peq, quit
+branch loop
+label quit
+ret
+";
+
 pub const VADD_OTX: &str = "\
 .otx 1
 .arch sm_80

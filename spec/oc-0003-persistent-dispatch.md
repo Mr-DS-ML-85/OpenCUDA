@@ -69,6 +69,36 @@ where a host store lands in GPU-visible memory without a PCIe read-modify-write 
 | host memory over PCIe (this test) | ~1200 ns | ✅ measured |
 | device BAR1 page (mapped via open driver) | target < 300 ns | 🔒 needs L10a/L10b |
 
+## Batched signalling: where it *does* win
+
+A second kernel (`pringb`) takes a `batch` parameter: one host write triggers `batch` items of
+device-side work before a **single** ack. The work is register-only, so it adds no PCIe traffic —
+this isolates the signalling cost.
+
+| batch | per-generation | per item | vs 1174 ns launch |
+|---:|---:|---:|---:|
+| 1 | 1090 ns | 1090.0 ns | 1.1x |
+| 8 | 1090 ns | 136.2 ns | **8.6x** |
+| 64 | 1080 ns | 16.9 ns | **69.6x** |
+| 256 | 1090 ns | 4.3 ns | **275.7x** |
+| 1024 | 1080 ns | 1.1 ns | **1113.1x** |
+
+**Per-generation cost is flat at ~1080–1090 ns regardless of batch size.** That flat line is the
+result: it is the PCIe round trip, and it does not move. Everything beyond it is free.
+
+So the corrected statement of the architecture's value is:
+
+> Persistent dispatch does not reduce the cost of *one* signal — it makes the number of signals
+> irrelevant. Cost per work item = `round_trip / batch`, and `round_trip` is a hardware floor.
+
+This is why the regime matters more than the mechanism. A launch-per-item design pays 1174 ns
+*every* item, forever. A persistent design with batching pays ~1090 ns per *generation* of items.
+
+**Caveat, stated plainly:** the batch work in this test is register arithmetic. It measures
+signalling amortisation, not throughput on real kernels — a real GEMM batch would be dominated by
+its own arithmetic time, and the signalling win would shrink to insignificance. The finding is about
+*dispatch overhead specifically*, and it should not be quoted as a kernel-speed claim.
+
 ## Correction to the roadmap
 
 `spec/architecture-zero-overhead.md` §6 claimed `ocsched` was the biggest available win. **Measured,

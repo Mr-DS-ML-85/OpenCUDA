@@ -16,7 +16,7 @@ fn usage() -> ! {
     eprintln!(
         "ocgen — OpenCUDA code generator (pure Rust, zero dependencies)\n\n\
          usage:\n  \
-         ocgen otx vadd|scale|persist           emit .otx\n  \
+         ocgen otx vadd|scale|persist|persistb  emit .otx\n  \
          ocgen compile <in.otx> [-o out.ptx]  .otx -> PTX\n  \
          ocgen cu <in.cu> [-o out.ptx] [--otx out.otx]   .cu -> PTX/.otx\n  \
          ocgen ptx vadd|scale [-a ARCH] [-o FILE] [-n ENTRY]\n  \
@@ -42,6 +42,7 @@ fn main() {
                 "vadd" => otx::VADD_OTX,
                 "scale" => otx::SCALE_OTX,
                 "persist" => otx::PERSIST_OTX,
+                "persistb" => otx::PERSISTB_OTX,
                 _ => usage(),
             };
             print!("{text}");

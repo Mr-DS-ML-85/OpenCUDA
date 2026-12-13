@@ -173,6 +173,87 @@ fn main() {
             }
         }
         println!("\n  ocSync after exit    : {r}");
+
+        // ---- phase 2: batched signalling ------------------------------------
+        // One host signal now triggers `batch` items of device-side work before a
+        // single ack. The work is register-only, so it adds no PCIe traffic: this
+        // isolates the *signalling* cost and shows whether it amortises.
+        let otx2 = dir.join("pringb.otx");
+        let ptx2 = dir.join("pringb.ptx");
+        let oc2 = dir.join("pringb.oc");
+        std::fs::write(&otx2, run("ocgen", &["otx", "persistb"])).unwrap();
+        run("ocgen", &["compile", otx2.to_str().unwrap(), "-o", ptx2.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&oc2);
+        run("ocmc", &["put", oc2.to_str().unwrap(), &format!(".ptx={}", ptx2.display())]);
+        let b2 = std::fs::read(&oc2).unwrap();
+        let mut m2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(load(&mut m2, b2.as_ptr() as *const c_void, b2.len()), 0, "pringb load");
+        let n2 = CString::new("pringb").unwrap();
+        let mut f2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(getfn(&mut f2, m2, n2.as_ptr()), 0, "function pringb");
+
+        println!("  batched signalling — one doorbell write, N items of device-side work\n");
+        println!("  {:>6}  {:>13}  {:>13}  {:>18}", "batch", "per-gen (ns)", "per-item (ns)", "vs 1174 ns launch");
+        for batch in [1u32, 8, 64, 256, 1024] {
+            *flag = 0;
+            *ack = 0;
+            let mut a0 = flag_d;
+            let mut a1 = ack_d;
+            let mut a2 = batch;
+            let mut a3 = max_it;
+            let mut args2: [*mut c_void; 4] = [
+                &mut a0 as *mut u64 as *mut c_void,
+                &mut a1 as *mut u64 as *mut c_void,
+                &mut a2 as *mut u32 as *mut c_void,
+                &mut a3 as *mut u32 as *mut c_void,
+            ];
+            assert_eq!(launch(f2, 1, 1, 1, 1, 1, 1, 0, args2.as_mut_ptr()), 0, "launch pringb");
+
+            const G: u32 = 200;
+            let mut times: Vec<f64> = Vec::with_capacity(G as usize);
+            let mut ok = true;
+            for g in 1..=G {
+                let t = Instant::now();
+                *flag = g;
+                let spin = Instant::now();
+                let mut done = false;
+                while spin.elapsed() < Duration::from_secs(2) {
+                    if *ack == g {
+                        done = true;
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if !done {
+                    ok = false;
+                    break;
+                }
+                times.push(t.elapsed().as_nanos() as f64);
+            }
+            *flag = u32::MAX; // graceful exit
+            let spin = Instant::now();
+            while *ack != u32::MAX && spin.elapsed() < Duration::from_secs(2) {
+                std::hint::spin_loop();
+            }
+            sync();
+
+            if !ok {
+                println!("  {:>6}  timed out", batch);
+                continue;
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = times[times.len() / 2];
+            let per_item = med / batch as f64;
+            println!(
+                "  {:>6}  {:>13.0}  {:>13.1}  {:>17.1}x",
+                batch,
+                med,
+                per_item,
+                1174.0 / per_item
+            );
+        }
+        println!("\n  per-gen floors at ~1100 ns (the PCIe round trip); per-item cost is that");
+        println!("  divided by batch. Signalling amortises; the round trip does not disappear.\n");
     }
     println!();
 }
