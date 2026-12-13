@@ -599,3 +599,44 @@ section intact.
 
 That is one dump: write `a0` and `b0` to `C[8]`/`C[9]` at `kk = 0`, next to the tile dump
 that already works.
+
+## 37. The reads and the multiply are exact inside gemm_v2
+
+`tests/gemm_abdump.otx` is `gemm_v2`, stops right after the fill and barrier, performs the
+*same* two shared reads the accumulate loop performs, and stores them:
+
+```
+a0 = -1.000000 (want -1.000000)
+b0 = -1.250000 (want -1.250000)
+a0*b0 = 1.250000 (want 1.250000)
+```
+
+So in the failing kernel, at `kk = 0` and thread (0,0):
+
+- the tile is exact (§35)
+- the `sa`/`sb` base registers are intact (§37) — the reads resolve correctly
+- `mul.f32` produces the right product
+
+Everything I have been suspecting for the last several sections is now **measured good in the
+kernel that fails**. The trajectories in §25 are therefore not explained by the fill, the
+bases, the reads or the multiply.
+
+## 38. What that leaves, and it is a much smaller space
+
+`acc00` at the same moment measures `0.1875` (§25) while `a0*b0` measures `1.25` here. Between
+those two observations sit exactly three things:
+
+1. the 15 other `mul.f32`/`add.f32` pairs execute first and share the single `vt` scratch
+   register with `acc00`'s pair
+2. `acc00` is zeroed by `zero.f32 -> acc00` **before** the k-loop, and the fill inside that
+   loop uses `a0..a3` and `b0..b3` as load scratch — so any aliasing between accumulator and
+   scratch registers would be invisible until the loop runs
+3. the dump condition `row0 + col0 == 0` selects thread (0,0), but if any other thread also
+   satisfies it, several stores land on the same cell and the last writer wins
+
+Candidate 3 is testable without touching the kernel: dump `acc00` to `C[kk]` **and** `acc01` to
+`C[4+kk]` and confirm the two independent cells move differently. Candidate 2 is testable by
+moving the `zero.f32` initialisation to immediately before the first FMA.
+
+Given the last four sections each reversed a previous conclusion, the next step is a single
+measurement of candidate 3 rather than an edit.
