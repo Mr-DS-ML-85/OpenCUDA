@@ -392,3 +392,91 @@ host value versus device pointer — and it would need checking on every GEMM ca
 **Not established.** Two observations of the same comparison are consistent with this and with several
 other explanations (logging level, atomic mode, deterministic mode). Recorded as a hypothesis with its
 reasoning so a later measurement can confirm or kill it, rather than promoted to a fact.
+
+## 13. `cublasSgemm_v2` read in full — argument widths, a global callback, and a retry loop
+
+### Argument widths, from the prologue
+
+```
+12d98b: mov %rdi,-0x58(%rbp)     arg1  handle         64-bit
+12d98f: mov %esi,-0x5c(%rbp)     arg2  transa         32-bit
+12d992: mov %edx,-0x60(%rbp)     arg3  transb         32-bit
+12d995: mov %ecx,-0x64(%rbp)     arg4  m              32-bit  <-- int, not int64
+12d998: mov %r8d,-0x68(%rbp)     arg5  n              32-bit
+12d99c: mov %r9d,-0x6c(%rbp)     arg6  k              32-bit
+```
+
+**Six arguments measured before the prologue ends**, and `m`/`n`/`k` are written with 32-bit stores.
+That is the `int` spelling; the `_64` symbol (§3) is where `int64` dimensions live, confirming that the
+`_64` variants are separate functions rather than a template.
+
+Two `test %al,%al` instructions follow — the standard check of the SSE-register count left in `AL` by a
+variadic prologue. Recorded because it means the six-argument picture above is the **named** part of the
+signature, and later float arguments arrive on the stack.
+
+### The body: a loop over a global state object with two fields and a global callback
+
+```
+12d9be: mov 0x35af9a0,%rax      global STATE
+12d9c5: mov 0x35af990,%rcx      global SECOND (result target)
+12d9cc: mov 0x4(%rax),%edx      state + 0x4  -> mode
+12d9d3: cmp $0x1,%edx           the same comparison as §2/§12
+12d9e0: call 166090             logger hook
+...
+12da76: mov %rbx,0x35af9a0      WRITES the state global back
+12da7d: call 5f9df0
+12daac: mov 0x35af9a0,%rdx
+12dab5: cmpl $0x1,0x4(%rdx)     mode checked AGAIN, inside the loop
+12dabb: mov 0x8(%rdx),%rdi      <-- state + 0x8, passed as an argument
+12dabf: mov 0x35a7b70,%rdx      GLOBAL FUNCTION POINTER
+12dac6: test %rdx,%rdx
+12dad2: call *%rdx              indirect call through a global
+12dadb: mov %rax,0x35af990      result stored to the other global
+12dae7: jmp 12d9be              LOOP BACK
+```
+
+Measured facts:
+
+1. **`+0x4` (mode) and `+0x8` (an opaque value passed as `rdi`)** are the two state fields this path
+   uses. `+0x4` is re-checked **inside** the loop, not only at entry — so a mode change is observed
+   mid-operation, which is a real behavioural detail a naive implementation would miss.
+2. **`0x35a7b70` is a global function pointer called indirectly** when non-null. That is a hook the
+   library installs, plausibly the allocation/memory callback (`cublasSetWorkspace`-style or the
+   logger). Called unconditionally when present, and its return value is stored to `0x35af990`.
+3. **The body loops.** `jmp 12d9be` returns to the start after each iteration, so the operation is
+   retried until some path exits. A clean-room implementation that assumed a single-shot call would
+   behave differently under contention.
+
+### `1654f0` — the state constructor, a two-phase create with fallback
+
+```
+165506: mov 0x10(%rdx),%rax     config table
+16550d: je 165560               no table -> skip
+165517: call *0x10(%rax)        slot 0x10 — attempt create
+16551a: test %eax,%eax
+16551c: je 165551               success -> done
+165524: call *(%rbx)            slot 0x00 — tear down the failed attempt
+16552b: mov 0x10(%rbx),%rax
+16553a: call *(%rax)            slot 0x00 of the OTHER table — fallback create
+16553e: je 165551               success -> done
+165546: call *0x8(%rbx)         slot 0x08 — final cleanup
+165549: movq $0x0,(%r12)        CLEAR the caller's output pointer
+```
+
+So `libcublas` **does** have a vtable — but it is reached through a **static config block at
+`+0x10`**, not through a handle as in `libcudart`. Slots `0x0`, `0x8`, `0x10` are used, each with a
+distinct role (teardown, cleanup, create).
+
+On total failure it **writes NULL into the caller's output pointer** rather than leaving it untouched —
+so a caller that ignores the return code still cannot use a stale handle. That is worth reproducing.
+
+### Correction to §12's architecture summary
+
+§12 said state is reached by "global flag-gated blocks". That is right for the **entry points**, and
+this section adds that the state object behind those globals has its **own vtable**, reached via
+`config+0x10`. So the full picture is three layers:
+
+```
+global byte guards  ->  global state pointer  ->  state { +0x4 mode, +0x8 opaque }
+                                              ->  config { +0x10 vtable{0x0,0x8,0x10} }
+```

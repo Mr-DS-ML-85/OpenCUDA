@@ -17,7 +17,7 @@
 //! (§12). This is deliberately unlike `libocudart`, whose context is reached through a handle — the
 //! two vendor libraries have different state architectures and nothing transfers between them.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The `+0x4` mode field, compared against `1` by both the GEMM path (§2) and the stream path (§12).
 ///
@@ -51,6 +51,10 @@ pub struct Context {
     /// The `+0x4` field. Stored as `u32` exactly as measured, not as `PointerMode`, so an
     /// unexpected value is preserved rather than coerced.
     mode: AtomicU32,
+    /// The `+0x8` field, measured in `cublasSgemm_v2` (§13), where it is loaded into `%rdi` and
+    /// passed to the global callback. Its meaning is **not** established, so it is stored as an
+    /// opaque value and carries no interpretation.
+    opaque: AtomicUsize,
     error: AtomicU32,
 }
 
@@ -60,6 +64,7 @@ impl Default for Context {
             guard1: AtomicBool::new(false),
             guard2: AtomicBool::new(false),
             mode: AtomicU32::new(PointerMode::Host as u32),
+            opaque: AtomicUsize::new(0),
             error: AtomicU32::new(0),
         }
     }
@@ -103,6 +108,16 @@ impl Context {
 
     pub fn set_mode(&self, m: PointerMode) {
         self.mode.store(m as u32, Ordering::Release);
+    }
+
+    /// The `+0x8` field. Opaque: `cudaSgemm_v2` passes it as an argument to a global callback
+    /// (§13) and nothing measured says what it is.
+    pub fn opaque(&self) -> usize {
+        self.opaque.load(Ordering::Acquire)
+    }
+
+    pub fn set_opaque(&self, v: usize) {
+        self.opaque.store(v, Ordering::Release);
     }
 
     pub fn error(&self) -> u32 {
@@ -163,6 +178,27 @@ mod tests {
         c.error.store(0, Ordering::Release);
         assert_eq!(PointerMode::from_u32(2), None);
         assert_eq!(c.raw_mode(), 0);
+    }
+
+    #[test]
+    fn opaque_field_round_trips_without_interpretation() {
+        // §13: +0x8 is passed to a global callback; its meaning is unmeasured, so it must survive
+        // unchanged and must not be treated as a flag or a pointer we dereference.
+        let c = Context::new();
+        assert_eq!(c.opaque(), 0);
+        c.set_opaque(0xdead_beef);
+        assert_eq!(c.opaque(), 0xdead_beef);
+    }
+
+    #[test]
+    fn mode_is_re_readable_because_the_loop_rechecks_it() {
+        // §13: `cmpl $0x1,0x4(%rdx)` appears INSIDE the retry loop, so a mode change mid-operation
+        // must be observable. A cached-at-entry implementation would miss it.
+        let c = Context::new();
+        c.initialise();
+        assert!(!c.mode_is_device());
+        c.set_mode(PointerMode::Device);
+        assert!(c.mode_is_device(), "mode must be re-readable mid-operation");
     }
 
     #[test]

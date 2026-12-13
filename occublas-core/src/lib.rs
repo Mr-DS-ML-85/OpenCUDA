@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod context;
+pub mod dispatch;
 pub mod sgemm;
 pub mod stream;
 
