@@ -11,4 +11,5 @@
 
 pub mod capture;
 pub mod gate;
+pub mod handle;
 pub mod memcpy;
