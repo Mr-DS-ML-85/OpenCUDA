@@ -686,3 +686,49 @@ this table does not pretend otherwise.
 The clean team needs a checklist with an address per symbol. This is it: each row can be worked
 independently, the `body` column says honestly which are done, and the next session starts by
 picking an unmarked row rather than re-deriving the set.
+
+## 19. `cudaMalloc`, `cudaFree`, `cudaLaunchKernel` — an asymmetry in dispatch
+
+Three more rows from §18, disassembled over their first `0x120` bytes:
+
+| API | `+0x108` state | `+0x100` ops |
+|---|---|---|
+| `cudaMalloc@0x59490` | ✅ `594e5` | **not read in window** |
+| `cudaFree@0x59d80` | ✅ `59dd2` | ✅ `59e8b` |
+| `cudaLaunchKernel@0x7fc60` | ✅ `7fcd4` | (outside window) |
+
+### `cudaMalloc` reads no ops table
+
+The allocator entry point touches `+0x108` and, across the window examined, **never** reads `+0x100`.
+That is the second measured asymmetry of this kind (§16 found the same for `cudaStreamWaitEvent` vs
+`cudaEventRecord`). The reading: allocation is served without a per-handle vtable dispatch, while
+free goes through one. Recorded as observed; the mechanism behind it is not established.
+
+### `cudaLaunchKernel` spills all five arguments before dispatch
+
+```
+7fc7a: mov %rsi,-0x120(%rbp)     gridDim
+7fc85: mov %edx,-0x118(%rbp)     blockDim.x... (32-bit store)
+7fc8b: mov %rcx,-0x130(%rbp)     kernelParams / args
+7fc92: mov %r8d,-0x128(%rbp)     sharedMem (32-bit)
+7fcd4: mov 0x108(%rbx),%rax      then read state
+7fce9: mov -0x120(%rbp),%rcx     reload them
+7fcf0: mov -0x130(%rbp),%rdi
+```
+
+The spill-and-reload is the signature of arguments that must survive a call in between. **Two of the
+five are 32-bit stores (`%edx`, `%r8d`)** — block dimensions and shared memory are 32-bit, while
+`func`, `gridDim` and `kernelParams` are 64-bit. That fixes the argument widths of
+`cudaLaunchKernel`, which is what a clean-room signature needs:
+
+```
+void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream
+```
+
+The 64/32 split matches `dim3` being three `unsigned` and `sharedMem` being `size_t` — but only the
+widths are measured here, not the field order within each `dim3`.
+
+### Coverage update
+
+**14 of 44 consumer symbols now have body-level evidence** (§18's table marks the rest with `—`).
+Names and addresses for all 44 remain in `spec/re/libcudart-symbols.txt`.
