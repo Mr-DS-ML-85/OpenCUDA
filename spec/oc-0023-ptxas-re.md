@@ -156,3 +156,44 @@ be varied by experiment once the container loads at all.
 
 Step 3 is a real differential test and it needs no vendor tool: two paths to the same kernel,
 one of them ours end to end.
+
+## 9. Stage 1 built — the cubin container works, three fixes proven by error codes
+
+`tests/cubin_write.c` emits a cubin from encoded instruction words and no vendor bytes at all
+except the 48 measured `.nv.info` bytes. Its instruction words come from `ocgen/src/sass.rs`
+(`MOV32I`, `EXIT` — both vendor-exact in `spec/oc-0016`). The test is whether a driver will load
+and run it.
+
+Each fix was proved by the error code changing:
+
+| try | loader result | what it proved |
+|---|---|---|
+| flat `.text` / `.nv.info` | `999` (UNKNOWN) | ELF rejected outright |
+| **per-kernel `.text.<entry>` / `.nv.info.<entry>`** | still `999` | names alone are not enough |
+| **`e_flags = 0x35` (SM version)** | **`209` = NO_BINARY_FOR_GPU** | **the container is parsed and the arch flag read correctly** — it was an sm_35 cubin on an sm_89 card |
+| same cubin on the GT 710 | `300` = INVALID_SOURCE | the GPU matches; the binary contents are still not valid |
+
+`209` is the strongest evidence in that table: the driver walked the ELF, read `e_flags`, and
+concluded the cubin targets a different GPU. A malformed file cannot produce that answer. It
+also shows the two mistakes that mattered:
+
+1. **sections are per-kernel** — `.text.<entry>`, `.nv.info.<entry>`, `.nv.constant0.<entry>`.
+   Measured from a real cubin; flat names are never accepted.
+2. **the SM version lives in the ELF header**, not only in `.nv.info`.
+
+## 10. What `300` on matching hardware still needs
+
+The container is right and the contents are not. Remaining, in order:
+
+1. **The full `.nv.info`.** §8 recorded 48 bytes because the dump was truncated with `head -8`;
+   the real section is ~192 bytes and its payloads point at per-kernel data
+   (`EIATTR_KPARAM_INFO`, `.nv.constant0` offsets). The 48-byte prefix is not a valid attribute
+   set on its own — this is the current blocker.
+2. **`.nv.constant0.<entry>`** — the kernel parameter space. Our kernel takes no arguments, so
+   this may be a zero-length section, but it must exist and be referenced.
+3. Re-dump and re-test until the GT 710 accepts it, then run the end-to-end differential: the
+   same kernel through `otxas` and through `ocgen` + driver JIT must behave identically.
+
+Status: `otxas` stage 1 is a working ELF writer with correct section naming and arch flags. It has
+not yet produced a loadable binary; the `.nv.info` attribute set is the single remaining blocker
+and it is a measurement, not a design problem.
