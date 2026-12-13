@@ -15,5 +15,6 @@ pub mod capi;
 pub mod capture;
 pub mod event;
 pub mod gate;
+pub mod launch;
 pub mod handle;
 pub mod memcpy;
