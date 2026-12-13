@@ -690,3 +690,44 @@ What this line of work produced that **is** solid:
 - a C implementation of that contract (`otxas/`) with no NVIDIA linkage.
 
 None of this touches the shipping library. `libocblas` remains exact at 3216 GFLOP/s.
+
+## 31. `cuobjdump` decoded the attributes and exposed the real fault: `sh_type`
+
+`cuobjdump -elf` printed nothing at all for our cubin — it did not recognise our sections as CUDA
+metadata. That silence is the diagnosis. Reading the raw section headers of both files:
+
+| section | vendor `sh_type` | ours was |
+|---|---|---|
+| `.nv.info` | **`0x70000000`** (SHT_CUDA_INFO) | `0x1` PROGBITS |
+| `.nv.info.<entry>` | **`0x70000000`** | `0x1` PROGBITS |
+| `.nv.rel.action` | **`0x7000000b`** (SHT_CUDA_RELOCINFO), `entsize 8` | `0x1` PROGBITS |
+| `.nv.constant0.<entry>` | `0x1`, flags **`0x2`** only, `sh_info 8`, align **`4`** | flags `ALLOC`, align 8 |
+| `.text.<entry>` | `0x1`, flags **`0x6`**, **`sh_link 3`**, `sh_info 0x2000004` | flags `0x100006`, no link |
+
+**The metadata sections are not PROGBITS.** They carry NVIDIA-private section types, and a loader
+that dispatches on `sh_type` will not parse a PROGBITS `.nv.info` at all — which is exactly why
+`cuobjdump` ignored ours and why the driver faulted: it found no parseable metadata.
+
+Two more corrections fell out of the same dump:
+
+- `.text` flags are **`0x6`**, not `0x100006` — the `0x100000` bit I added in §13 was wrong, and
+  `.text` additionally carries `sh_link = 3` (to `.symtab`) and `sh_info = 0x2000004`.
+- `.nv.info.<entry>` carries `sh_info = 8` in the vendor file, not `0`.
+
+`cuobjdump -elf` also names the semantics that the hex never showed:
+
+```
+EIATTR_REGCOUNT   EIFMT_SVAL   function: mini(0x4)  register count: 2
+EIATTR_MAX_STACK_SIZE  0x0
+EIATTR_MIN_STACK_SIZE  function: mini(0x4)  min stack size: 0x0
+EIATTR_FRAME_SIZE      function: mini(0x4)  frame size: 0x0
+```
+
+So the `0x04` word in `.nv.info` is a **symbol index**, and the attribute payloads are
+`(symbol index, value)` pairs — they reference the symtab positionally, which is why §25's
+`STO_CUDA_ENTRY` and this section's `sh_type` had to be right *together*.
+
+All of the above is now applied in `otxas/otxas.c`. `cuobjdump` still reports nothing for our
+file, which means one defect remains in the section header block — the string table parse fails,
+so `sh_name` offsets are wrong after the §28 reordering. That is the next single fix, and unlike
+the previous ten it is now precisely located.
