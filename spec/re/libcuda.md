@@ -99,3 +99,80 @@ core.
 
 Binary #3 is **inventoried, not reversed**. This document records structure and one negative result that
 matters (the internal mass is symbol-invisible), and does not claim depth it does not have.
+
+## 6. Function discovery inside the unlabelled region — 5 628 new entry points
+
+Since symbols stop at `0x444ce0` (§3), entry points were recovered from **call targets**: every `call`
+whose destination lands inside `0x444ce0`–`0x198cc64` is, by construction, a jump into some function.
+
+| measure | value |
+|---|---:|
+| distinct call targets inside the unlabelled region | **5 628** |
+| total call sites into it | **198 560** |
+| exported entry points for comparison | 766 |
+
+So the driver has **~7× more internal functions than exported ones**, which is why symbol-based analysis
+was never going to reach its substance.
+
+### Most-called internal entries
+
+| address | call sites |
+|---|---:|
+| `0x963db0` | **27 874** |
+| `0x609350` | 23 934 |
+| `0x1853b50` | 21 618 |
+| `0x187b210` | 3 606 |
+| `0x99a840` | 3 457 |
+| `0xe25a00` | 3 172 |
+
+### `0x963db0` — identified as a 64-byte block-bitmap operation
+
+The hottest internal function walks a byte range in 64-byte strides and indexes a **word array at
+`object+0x220`**:
+
+```
+963db0: push %rbp
+963db1: mov  $0xffffffc0,%r11d          ; -0x40, the negative of one block
+963dba: lea  (%rsi,%rdx,1),%r9d         ; end = start + length
+963de0: lea  0x3f(%rax),%edx            ; offset + 63
+963de3: cmp  %edx,%r8d                  ; bounds test
+963de8: setbe %sil                      ; start <= offset+63
+963dec: cmp  %eax,%r9d
+963def: seta  %cl                       ; end > offset
+963df2: add  $0x40,%eax                 ; advance one block
+...
+963e1e: and  $0x3f,%edx                 ; bit index within the word
+963e21: shr  $0x6,%esi                  ; word index = offset >> 6
+963e24: mov  0x220(%rbx,%rsi,8),%r12    ; <-- LOAD FROM THE BLOCK ARRAY
+963e2c: shr  %cl,%r10                   ; shift by bit offset
+963e39: shl  %cl,%r14                   ; mask construction
+```
+
+Read together: **one 64-bit word per 64-byte block**, indexed by `offset >> 6`, with the low 6 bits
+selecting a bit inside the word, and masks built by shifting `-1`. That is a **range set/test over a
+block bitmap** — the shape of page-residency or dirty-block tracking.
+
+**Recorded as a strong reading, not a certainty.** The structure (stride `0x40`, `>>6` index, `&0x3f`
+bit offset, `-1`-derived masks, array at `+0x220`) is measured; whether it tracks residency, dirtiness
+or allocation is not. What *is* certain is that it is not a copy: no `rep movs`, no wide load/store of
+payload bytes — only word loads, shifts and masks.
+
+### Why this changes the estimate for `openlibcuda`
+
+| question | answer |
+|---|---|
+| how many entry points must a native backend provide? | 17 measured (`oc-0012`), the exported surface is 766 |
+| how much internal machinery stands behind them? | **5 628 discovered functions, 198 560 call sites** |
+| is that machinery reachable? | **yes, now** — entry points are known, even though unnamed |
+
+Before this section the unlabelled region was a 22 MB blank. It now has 5 628 named-by-address entry
+points, the hot ones ranked, and the hottest one identified. That is the difference between "unknown"
+and "unread".
+
+### Next measurements
+
+1. `0x609350` (23 934 calls) and `0x1853b50` (21 618 calls) — the other two hot entries.
+2. Which of the 17 minimal-path export bindings call into which discovered entries, to build the
+   smallest subgraph a native backend must reproduce.
+3. Whether `+0x220`'s array belongs to a device or a context object, which decides where our own block
+   tracker lives.
