@@ -225,7 +225,7 @@ opencuda/
 ├── ocgen/       1617 lines   .cu frontend, .otx parser/serialiser, PTX backend
 ├── ocmc/         443 lines   .oc container: pack / put / inspect, CRC-32
 ├── open-furylibcuda/ 499     driver API: init, enum, alloc, copy, module load, launch, sync
-├── libocblas/    152 lines   GEMM replacing cuBLAS *Ex, built for sm_35
+├── libocblas/    310 lines  GEMM replacing cuBLAS *Ex + Q4_K quantised matvec
 ├── ocring/       356 lines   user-space submission ring, 32-byte commands
 ├── ocbench/      403 lines   behavioural specs: launch costs, persistent dispatch
 ├── ocdrm/        196 lines   direct DRM UAPI probe (read-only)
@@ -241,8 +241,10 @@ opencuda/
 | M4 `.otx` ISA + serialiser | ✅ **done** — round-trip produces byte-identical PTX |
 | M5 persistent-kernel dispatch | 🔨 **works, measured at parity** — see below |
 | M6 Python frontend (`.otx` authoring) | ✅ **done** — `py/oc`, verified `python3 -m oc vadd` → GPU PASS |
-| M7 numeric parity harness (ULP bounds) | not started |
-| M8 own PTX->SASS compiler | blocked — needs `libnvidia-gpucomp` (130 MB, 0 % RE) |
+| M7 Q4_K quantised matvec | ✅ **done** — bit-exact vs oracle, faster than fp32 on GT 710 |
+| M7b Q6_K / batched GEMM | not started |
+| M8 numeric parity harness (ULP bounds) | not started |
+| M9 own PTX->SASS compiler | blocked — needs `libnvidia-gpucomp` (130 MB, 0 % RE) |
 
 ### M0 + M3 in action
 

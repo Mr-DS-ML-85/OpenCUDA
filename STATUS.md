@@ -41,6 +41,8 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 
 | `py/oc` | Python authoring frontend emitting `.otx` | `python3 -m oc vadd` → `ocgen` → GPU **PASS** (`c[10]=30.0`) | 🔨 two kernels; emitter only, not a compiler. `py/selftest.py` gates it. |
 
+|  Q4_K | quantised matvec (4.5 bits/weight) | **bit-exact** vs ggml oracle (1024/1024); GPU worst rel err **1.4e-06** on GT 710; **4.90 ms vs 5.27 ms fp32** carrying **7.1x less data** | 🔨 GEMV only (batch 1). Decode is ALU-bound on a 1-SM part (1.93 of ~14 GB/s), so this is a memory win, not a 7x speed win.  |
+
 ## Formats
 
 | format | role | status |
