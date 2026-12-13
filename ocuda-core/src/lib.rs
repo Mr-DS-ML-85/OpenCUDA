@@ -4,6 +4,7 @@
 //! begins with the one protocol they all share (§11) rather than with any CUDA semantics.
 #![deny(unsafe_code)]
 
+pub mod abi;
 pub mod device;
 pub mod entry;
 pub mod state;
