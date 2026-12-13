@@ -949,3 +949,71 @@ consistent with §21's note that per-dimension handling needs repeated state dec
 to `cudaEventRecordWithFlags`. The constant itself is unchanged — the offset was measured correctly,
 only its owner was wrong. This is the third attribution in this document overturned by better
 evidence, and all three are kept rather than deleted.
+
+## 24. `cudaStreamBeginCapture` read control-flow — the flag's meaning is now measured
+
+Full listing `0x81b80`–`0x81d00`. The sequence is no longer inferred:
+
+```
+81b98: movl $0x0,-0xbc(%rbp)      zero out-param 1 (4 bytes)
+81ba2: movq $0x0,-0xb8(%rbp)      zero out-param 2 (8 bytes)
+81bad: call 2a800                 context
+81bb2: mov  %rax,%rbx
+81bb5: mov  $0x4,%eax             <-- invalid-value staged
+81bba: test %rbx,%rbx
+81bbd: je   81d44                 null context -> return 4
+81bc6: call 42b00
+81bcb: test %eax,%eax
+81bcd: jne  81d44                 not ready -> return that code
+81bd3: mov  0x108(%rbx),%rax      state object
+81bda: mov  0x4ec(%rax),%edx      <-- THE FLAG
+81be0: test %edx,%edx
+81be2: je   81d58                 FLAG == 0 -> proceed
+81bea: mov  $0xe,%ecx             FLAG != 0 -> error 14
+```
+
+**The branch is inverted from the obvious reading, and that is the measurement.** `je 81d58` jumps to
+the *proceed* path when the flag is **zero**. A non-zero flag falls through to the `$0xe` error. So
+`0x4ec != 0` means "capture already active", and §11's inference is now a measurement rather than a
+plausible reading.
+
+### A third context field: `+0xf8`
+
+After the flag check, the function builds a request and dispatches **twice**, through two different
+context fields:
+
+```
+81c1e: rep stos %rax,(%rdi)       zero the request buffer
+81c25: movl $0x78,-0xa0(%rbp)     request tag = 0x78 (120)
+81c10: mov  %r12,-0xb0(%rbp)      stream
+81c17: mov  %r14d,-0xa8(%rbp)     mode (32-bit)
+81c2f: mov  0x100(%rbx),%rax      ops
+81c36: call *0x10(%rax)           slot 0x10
+81c39: mov  0xf8(%rbx),%rax       <-- CONTEXT FIELD +0xf8
+81c48: call *0x20(%rax)           slot 0x20 of a DIFFERENT table
+```
+
+So the context carries at least three measured fields:
+
+| offset | role | evidence |
+|---|---|---|
+| `+0xf8` | second dispatch table (slots include `0x20`) | `81c39` |
+| `+0x100` | ops table (slot `0x10` here) | `81c2f` |
+| `+0x108` | state object holding the flags | `81bd3` |
+
+§13 said "ops at `+0x100`, state at `+0x108`". That was **incomplete**: there is another table at
+`+0xf8`, and `cudaStreamBeginCapture` needs both — one call through each. The two tables are used for
+different steps of the same operation, so they are not interchangeable.
+
+### The 120-byte request descriptor
+
+The zero-then-fill pattern with a leading tag (`0x78` = 120) and the stream/mode embedded at fixed
+offsets is a **command descriptor**: it is filled on the stack, then handed to both dispatch calls.
+Nothing measured says what the other 96 bytes hold — recorded as unknown rather than guessed.
+
+### Consequence for `ocudart-core`
+
+`handle.rs` models `Handle { ops, state }`. The measured layout has **three** fields, so a faithful
+model needs `Handle { aux, ops, state }` where `aux` is the second table. Until a function is found
+that reads `+0xf8` for something other than slot `0x20`, `aux` stays untyped — the model should not
+invent a trait for it.

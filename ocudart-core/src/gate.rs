@@ -51,6 +51,11 @@ pub mod flag {
 /// handle + 0x108 -> state object          (every family reaches its flag through this)
 /// ```
 pub mod handle {
+    /// Second dispatch table. Measured in `cudaStreamBeginCapture` (`spec/re/libcudart.md` §24),
+    /// which calls slot `0x20` through it *in addition to* a slot `0x10` call through [`OPS_PTR`].
+    /// One call each, for different steps of the same operation — so the two are not
+    /// interchangeable, and §13's two-field model was incomplete.
+    pub const AUX_PTR: usize = 0xf8;
     /// Ops / dispatch table. Slots `0x10` and `0x20` are called by memcpy, capture and sync.
     pub const OPS_PTR: usize = 0x100;
     /// State object holding the per-subsystem flag records.
@@ -217,6 +222,17 @@ mod tests {
         assert_eq!(flag::CAPTURE_BEGIN - flag::GRAPH_LAUNCH, 0x10);
         assert_eq!(flag::CAPTURE_END - flag::CAPTURE_BEGIN, 0x10);
         assert_eq!(flag::GRAPH_EXEC_UPDATE - flag::CAPTURE_END, 0x40);
+    }
+
+    #[test]
+    fn context_has_three_measured_fields() {
+        // §24: +0xf8 (aux table), +0x100 (ops), +0x108 (state).
+        assert_eq!(handle::AUX_PTR, 0xf8);
+        assert_eq!(handle::OPS_PTR, 0x100);
+        assert_eq!(handle::STATE_PTR, 0x108);
+        // The two tables are 8 bytes apart and distinct; the state follows.
+        assert_eq!(handle::OPS_PTR - handle::AUX_PTR, 8);
+        assert_eq!(handle::STATE_PTR - handle::OPS_PTR, 8);
     }
 
     #[test]
