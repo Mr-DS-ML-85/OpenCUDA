@@ -98,3 +98,23 @@ None of these requires clang, LLVM, nvcc or cicc.
 A component moves from 🧱 to 🔨 only when a test on real hardware passes, and from 🔨 to ✅ only when
 its *performance* is measured against the vendor equivalent. No component is ✅ today except the
 container format and the DRM probe.
+
+## Measured coverage against the whole CUDA toolkit
+
+Every library enumerated with `nm -D` (`spec/oc-0009` … `oc-0014`):
+
+| library | exports | library | exports |
+|---|---:|---|---:|
+| `libcusolver` | 911 | `libcublasLt` | 161 |
+| `libcuda` | 550 | `libcufft` | 57 |
+| `libcublas` | 490 | `libcurand` | 27 |
+| `libcudart` | 373 | `libnvrtc` | 18 |
+| | | **total** | **2587** |
+
+**OpenCUDA exports 55 of 2587 entry points = 2.1 %** of the toolkit's callable surface, and that
+2.1 % covers **100 %** of what the measured consumer calls for GEMM on `sm_35`. Both numbers are
+true at once and belong in the same sentence.
+
+`libcufft` ships **no embedded SASS at all** (`cuobjdump --list-elf` finds no `sm_*` image), so a
+FFT replacement cannot be derived from vendor SASS the way `oc-0007` derived SGEMM. It would have to
+be built from the literature — which is why it is out of scope rather than unfinished.
