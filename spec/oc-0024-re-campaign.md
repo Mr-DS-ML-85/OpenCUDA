@@ -142,3 +142,54 @@ binary_overview -> segments, procedure/string counts   (9.6 s)
 From here the campaign is mechanical: pick the family, list procedures, filter to the measured
 symbol set, read disassembly and call relationships, write `spec/re/<binary>.md`, hand it to the
 clean team.
+
+## Render-node identity — the native path is NOT open on this machine either
+
+`ocdrm-probe` (direct DRM UAPI, no vendor library) on the development host:
+
+| node | driver | open submission path? |
+|---|---|---|
+| `/dev/dri/renderD128` | **amdgpu** | yes, but it is the Ryzen 7700 **iGPU**, not the target |
+| `/dev/dri/renderD129` | **nvidia-drm** | **no** — `nouveau getparam` **rejected** (`No such file or directory`) |
+
+Both nodes report `dumb buffer`, `prime`, and `syncobj 256` capabilities, so buffer and fence
+primitives are present on both. What is absent is the thing that matters: **`renderD129` is served
+by NVIDIA's own closed kernel module (`nvidia-drm`), not `nouveau`.**
+
+### This overturns the previous section's conclusion
+
+The earlier reading — "two render nodes exist, so the native path is possible here" — was wrong on
+the one point that matters. **Presence of a render node is not presence of an open submission
+path.** The node exists; the driver behind it refuses the open UAPI.
+
+Corrected state of the native path before any code is written:
+
+| host | GPU | kernel driver | open path |
+|---|---|---|---|
+| dev host | RTX 4060 (sm_89) | `nvidia-drm` (closed) | ❌ |
+| GT 710 box | GT 710 (sm_35) | `nvidia` 470 (closed) | ❌ |
+
+So `openlibcuda` is blocked on **both** machines, and for the same reason, not for lack of work.
+
+### The three ways it can be unblocked, with their real costs
+
+1. **`nouveau` on the GT 710** — that card is Kepler and nouveau supports it. Cost: switching drivers
+   destroys the working CUDA 11.4 setup used for `spec/l10`/vendor-oracle measurements on that box.
+   One GPU cannot serve both roles simultaneously (`spec/l10`).
+2. **Open NVIDIA kernel modules on Turing+** — available for the RTX 4060 in principle, but the
+   proprietary `nvidia-drm` must be unloaded, and the open modules still require NVIDIA's
+   user-space for the compute channel, so this does **not** by itself remove the `libcuda.so`
+   dependency.
+3. **A dedicated third machine** with nouveau-capable hardware that is not doing double duty.
+
+None of these is a coding task. Saying so is the point: `openlibcuda` cannot be finished by writing
+code on the machines we have, and the campaign's honest order is to keep going on the parts that
+**can** be built (clean-room libraries, ISA, container format, compiler) while the driver path waits
+on a host decision.
+
+### What was still gained
+
+The probe answers the question that had to come first, using only DRM ioctls and no vendor library:
+`DRM_IOCTL_VERSION` and `DRM_IOCTL_GET_CAP` distinguish an open path from a closed one in six lines
+of output. That is a reusable gate: any future host can be classified before a line of driver code is
+written for it.
