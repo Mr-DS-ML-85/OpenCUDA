@@ -412,3 +412,57 @@ different piece of work from ELF layout and was not attempted here.
 Six build attempts, each removing a measured difference, none producing a load. The right next
 step is not a seventh guess: it is to **diff the `.nv.constant0` body** of `mini` against our
 zeros, the same way §16 diffed the headers. That comparison has not been made.
+
+## 18. `.nv.constant0` diffed, and two encodings verified in real vendor SASS
+
+The comparison from §17 has now been made.
+
+**`.nv.constant0.<entry>` is all zeros** for a parameterless kernel — all `0x140` bytes. Our zeros
+already matched. That hypothesis is eliminated too, and with it the last section-body suspicion
+that did not require modelling parameter records.
+
+**`.nv.rel.action`** begins `4b000000 00000000 00020208 100a2f22` in both the fat and the minimal
+kernel — our measured copy is byte-identical.
+
+### The valuable result: our encoder output appears verbatim in vendor code
+
+`.text.mini` (8 words, `0x40`) decodes as little-endian `u64` to:
+
+| idx | word | meaning |
+|---|---|---|
+| 0 | `0x0800000000bc10c0` | S2R / prologue |
+| 1 | `0x64c03c00089c0006` | truncate/S2R setup |
+| 2 | `0xe4c03c007f9c03fe` | |
+| 3 | **`0x18000000001c003c`** | **`EXIT` — bit-identical to `ocgen/src/sass.rs`** |
+| 4 | `0x12007ffffc1c003c` | BPT/return path |
+| 5-7 | **`0x85800000001c3c02` × 3** | **`NOP` — bit-identical, 3× padding** |
+
+So two of the five formats in our clean-room encoder are now confirmed **against bytes the driver
+actually executes**, not merely against a vector captured earlier. `EXIT` and `NOP` are real.
+
+### And the symtab gap
+
+Real cubins carry `STT_SECTION` symbols:
+`0 NULL, 1 SECTION .text, 2 SECTION .nv.constant0, 3 SECTION, 4 FUNC`. Ours had only NULL+FUNC;
+now it emits all five with `sh_info = 4`. That is a real difference and it was corrected —
+result still `300`.
+
+## 19. Where stage 1 honestly ends
+
+Seven build attempts. Eliminated, with measurement each time: section naming, `e_flags`,
+per-kernel sections, `.text` flags/align, `sh_link`, `.nv.rel.action` body, `.nv.info.<entry>`
+size, `.nv.constant0` body, `STT_SECTION` symbols.
+
+`300 INVALID_SOURCE` persists. Every field we can observe matches. The remaining difference must
+be in something `readelf` does not show — most plausibly the **`.nv.info` attribute records
+themselves**, which are not a flat list: `EIATTR_*` entries have typed payloads whose *widths*
+depend on the attribute id, and a single wrong width desynchronises every subsequent record. Our
+20-byte block was copied from `mini` and its payloads may reference sections by index in ways
+that changed when our section order changed.
+
+That is a testable next step (re-derive the 20 bytes for our own section indices), but it is not
+something to guess at, and seven attempts is the point to stop reporting progress and report the
+boundary instead:
+
+> `otxas` can encode instructions correctly — proven by matching vendor bytes.
+> It cannot yet package them into a cubin the driver accepts.

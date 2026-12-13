@@ -59,7 +59,7 @@ static size_t write_cubin(const char *path, const char *entry,
     for (int i=0;i<8;i++){ on[i]=o; strcpy(shstr+o,nm[i]); o+=strlen(nm[i])+1; }
     const size_t shstr_sz=o;
     char strtab[64]; strtab[0]=0; strcpy(strtab+1,entry);
-    const size_t strtab_sz=strlen(entry)+2, sym_sz=2*sizeof(Elf64_Sym);
+    const size_t strtab_sz=strlen(entry)+2, sym_sz=5*sizeof(Elf64_Sym);
 
     size_t off_shs = sizeof(Elf64_Ehdr);
     size_t off_str = off_shs + shstr_sz;
@@ -89,8 +89,12 @@ static size_t write_cubin(const char *path, const char *entry,
     for (size_t i=0;i<nwords;i++) tw[i]=words[i];
 
     Elf64_Sym *sy=(Elf64_Sym*)(b+off_sym);
-    sy[1].st_name=1; sy[1].st_info=ELF64_ST_INFO(STB_GLOBAL,STT_FUNC);
-    sy[1].st_shndx=8; sy[1].st_size=TEXT_SZ;
+    // Real cubins carry STT_SECTION symbols and .nv.info attributes index them.
+    sy[1].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[1].st_shndx=8;   // .text
+    sy[2].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[2].st_shndx=7;   // .constant0
+    sy[3].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[3].st_shndx=5;   // .nv.info.<e>
+    sy[4].st_name=1; sy[4].st_info=ELF64_ST_INFO(STB_GLOBAL,STT_FUNC);
+    sy[4].st_shndx=8; sy[4].st_size=TEXT_SZ;
 
     Elf64_Shdr *sh=(Elf64_Shdr*)(b+off_sh);
     // 1 .shstrtab
@@ -101,7 +105,7 @@ static size_t write_cubin(const char *path, const char *entry,
     sh[2].sh_offset=off_str; sh[2].sh_size=strtab_sz; sh[2].sh_addralign=1;
     // 3 .symtab
     sh[3].sh_name=(uint32_t)on[6]; sh[3].sh_type=SHT_SYMTAB;
-    sh[3].sh_offset=off_sym; sh[3].sh_size=sym_sz; sh[3].sh_link=2; sh[3].sh_info=1;
+    sh[3].sh_offset=off_sym; sh[3].sh_size=sym_sz; sh[3].sh_link=2; sh[3].sh_info=4;
     sh[3].sh_addralign=8; sh[3].sh_entsize=sizeof(Elf64_Sym);
     // 4 .nv.info  (module)
     sh[4].sh_name=(uint32_t)on[7]; sh[4].sh_type=SHT_PROGBITS;
