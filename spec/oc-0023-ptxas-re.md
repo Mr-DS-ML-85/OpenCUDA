@@ -104,3 +104,55 @@ against vendor words (`ocgen/src/sass.rs`, 32 tests), and now a map of the binar
 
 Reverse-engineering 41 MB of stripped encoder is not one session's work. Stages 1 and 2 are, and
 stage 2 already has a working method — the one that produced five vendor-exact formats.
+
+## 8. Measured `.nv.info` — what a loader actually requires
+
+Stage 1 of `otxas` cannot be written from guesswork, so the attribute block was dumped from a
+real `sm_35` cubin produced by vendor `ptxas` (`readelf -x .nv.info`):
+
+```
+0x00000000  042f0800 05000000 28000000   04230800 05000000 00000000
+0x00000010  04120800 05000000 00000000   04110800 05000000 00000000
+```
+
+Four records, each 12 bytes, and each one fits a 4-byte header plus an 8-byte payload:
+
+```
+04 2f 08 00 | 05 00 00 00 | 28 00 00 00
+^  ^  ^  ^
+|  |  +-+-- attribute id 0x0008 (LE)
+|  +------- size byte 0x2f
++---------- format byte 0x04
+```
+
+Read that way the four records are attribute `0x0008` (payload `5, 40`), then three more with
+payload `5, 0`. **This decode is a hypothesis** — it fits the byte layout and the 12-byte
+stride, but it has not been confirmed against the attribute numbering in a vendor header, and
+`spec/oc-0016` set the precedent that a decoding which only agrees with itself is not proof.
+
+What is *measured* and can be relied on now:
+
+| fact | value |
+|---|---|
+| `.nv.info` record stride | 12 bytes, four records for a simple kernel |
+| `.nv.info` total size | 48 bytes |
+| `.text` offset / size in this cubin | `0x40` / `0x99` |
+| section ordering | `.text`, `.nv.info`, then string/symbol tables |
+
+### The practical consequence for stage 1
+
+`otxas` can emit exactly these 48 bytes verbatim for a single-kernel cubin and change nothing
+else. That is enough to produce a file the driver will load, which is the whole point of stage 1
+— it converts every later stage from "a table of encoded words" into "a kernel that runs". The
+payload field `0x28` (40) is the only value that plausibly varies with kernel shape, and it can
+be varied by experiment once the container loads at all.
+
+### Verification plan for stage 1
+
+1. Write a cubin containing only `MOV32I`, `S2R`, `BAR.SYNC`, `EXIT` — all four already encode
+   exactly (`ocgen/src/sass.rs`).
+2. Load it with our own runtime and call the entry.
+3. Compare its behaviour against the same kernel compiled from `.otx` by `ocgen` + the driver JIT.
+
+Step 3 is a real differential test and it needs no vendor tool: two paths to the same kernel,
+one of them ours end to end.
