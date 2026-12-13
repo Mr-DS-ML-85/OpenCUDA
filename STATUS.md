@@ -39,6 +39,8 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 - nouveau or `nvidiactl` backend (L10a / L10b)
 - SASS encoder (L11)
 
+| `py/oc` | Python authoring frontend emitting `.otx` | `python3 -m oc vadd` → `ocgen` → GPU **PASS** (`c[10]=30.0`) | 🔨 two kernels; emitter only, not a compiler. `py/selftest.py` gates it. |
+
 ## Formats
 
 | format | role | status |
