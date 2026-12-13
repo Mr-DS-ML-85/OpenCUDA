@@ -268,3 +268,59 @@ than to derive kernels that are already proven correct by measurement.
    only way to recover the real call graph beneath the export layer.
 3. The `cmp $0x1, 0x4(%rax)` selector from §2: find a second site reading `+0x4` to determine whether
    the constant is a mode or a flag.
+
+## 10. Confirmed: `cublasShutdown`/`cublasGetError` receive **zero** real forwarders
+
+The §9 question is answered by looking at the actual call text rather than counting:
+
+```
+16fdf7: call 16fd50 <cublasShutdown@@libcublas.so.13+0x1e0>
+16ffab: call 16fd50 <cublasShutdown@@libcublas.so.13+0x1e0>
+170872: call 1703a0 <cublasGetError@@libcublas.so.13+0x1f0>
+```
+
+`cublasShutdown` is at `0x16fb70`; the call targets are `0x16fd50` and beyond — **`+0x1e0` past it**.
+`cublasGetError` is at `0x16fdb0`; those calls land `+0x1f0` past it. Both are calls into **unnamed
+internal code** that objdump attributes to the nearest preceding export.
+
+| export | real forwarders |
+|---|---:|
+| `cublasShutdown` | **0** |
+| `cublasGetError` | **0** |
+| `cublasGetLoggerCallback` | **0** |
+| `cublasSetStream_v2` | **12** (genuine) |
+
+So the §8 graph (175 rows) is clean, and the bogus 153/150 figures were pure adjacency artifacts.
+
+### The real finding underneath the artifact
+
+Two unnamed internal functions are each called by **~220 and ~150 sites** respectively:
+
+| internal entry | call sites |
+|---|---:|
+| `0x16fd50` | **220** |
+| `0x1703a0` | **150** |
+
+That is the most-called pair in the library, and they sit immediately after `cublasShutdown` and
+`cublasGetError` — strongly suggesting a **context get/set pair** (the shape that every API would call
+on entry and exit). Recorded as a strong inference from call-site density and adjacency, **not** as
+established: nothing measured yet proves what either function does.
+
+That is the natural next target for this binary: `0x16fd50` and `0x1703a0` are where every one of the
+757 exports converges, so reading them once explains the entry protocol for the whole library.
+
+## 11. Binary #2 — closed at the structural level
+
+| claim | value | evidence |
+|---|---|---|
+| exports mapped | **756 / 757** | `spec/re/libcublas-exports.txt` |
+| export→export graph | **175 rows, 230 edges** | `spec/re/libcublas-graph.txt` |
+| real hubs | `cublasSetStream_v2` (12), `GetMathMode` (6), `{C,D,Z,S}gemm_v2` (3–4) | §8 |
+| driver names | **495** | §7 |
+| `dlsym` / `dlopen` sites | **507 / 78** | §6 |
+| forwarder pattern | plain, `_64`, `Ex` → `_v2` | §1, §8 |
+| hottest internal entries | `0x16fd50` (220), `0x1703a0` (150) | §10 |
+| corrects | 2 analysis bugs (adjacency, `@@`-before-`+`) | §8, §10 |
+
+**Not closed:** the semantics of the 307 internal functions, including the two hottest. Binary #2 is
+complete as a *map*, not as an *understanding*, and this document says which.
