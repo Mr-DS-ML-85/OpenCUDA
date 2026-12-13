@@ -33,11 +33,23 @@ pub mod flag {
     pub const GRAPH_EXEC_UPDATE: usize = 0x53c;
 }
 
-/// Measured back-pointer inside an executable handle: `handle[0x108]` gives the state object.
+/// Measured handle fields. Correction recorded in `spec/re/libcudart.md` §13: `0x108` is a
+/// **generic** field on every runtime handle, not specific to executable handles — a stream handle
+/// uses it too.
 ///
-/// `cudaGraphLaunch` follows this before reading its flag (§12), which is why its flag offset is
-/// not interchangeable with the others even though they share one layout.
-pub const HANDLE_STATE_PTR: usize = 0x108;
+/// ```text
+/// handle + 0x100 -> ops / dispatch table  (synchronize calls *0x10 and *0x20 through it)
+/// handle + 0x108 -> state object          (every family reaches its flag through this)
+/// ```
+pub mod handle {
+    /// Ops / dispatch table. Slots `0x10` and `0x20` are called by memcpy, capture and sync.
+    pub const OPS_PTR: usize = 0x100;
+    /// State object holding the per-subsystem flag records.
+    pub const STATE_PTR: usize = 0x108;
+}
+
+/// Deprecated alias kept so earlier call sites still name the measured field.
+pub const HANDLE_STATE_PTR: usize = handle::STATE_PTR;
 
 /// A subsystem gate: one flag per entry point, read and set under the same rules.
 #[derive(Debug, Default)]
@@ -172,6 +184,16 @@ mod tests {
         assert!(!g.is_set(flag::CAPTURE_BEGIN));
         assert!(!g.is_set(flag::CAPTURE_END));
         assert_eq!(HANDLE_STATE_PTR, 0x108);
+    }
+
+    #[test]
+    fn handle_has_distinct_ops_and_state_fields() {
+        // §13: measured on both cudaStreamSynchronize and cudaGraphInstantiate.
+        assert_eq!(handle::OPS_PTR, 0x100);
+        assert_eq!(handle::STATE_PTR, 0x108);
+        assert!(handle::OPS_PTR < handle::STATE_PTR);
+        // They are adjacent pointers, not the same field.
+        assert_eq!(handle::STATE_PTR - handle::OPS_PTR, 8);
     }
 
     #[test]

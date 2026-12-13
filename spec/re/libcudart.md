@@ -383,3 +383,54 @@ silently read a neighbouring API's flag.
 further. The plausible interpretation is a per-subsystem status table where each record holds a few
 small fields, and the flag read is one field of each record. Still an inference; the offsets are
 measured, the record contents are not.
+
+## 13. The handle layout — `+0x100` is the ops table, `+0x108` is the state
+
+`cudaStreamSynchronize@0x7fa80` and `cudaGraphInstantiate@0x70e60`, disassembled separately, both
+open with the same preamble as every other entry point, then both follow `0x108(%rbx)`.
+
+`cudaStreamSynchronize` additionally reads a **second** handle field just before dispatching:
+
+```
+7face: mov 0x108(%rbx),%rax   state object
+7fadb: test %edx,%edx         its flag
+7fb23: mov 0x100(%rbx),%rax   <-- OPS TABLE from the same handle
+7fb2a: call *0x10(%rax)       vtable slot 0x10
+7fb3c: call *0x20(%rax)       vtable slot 0x20
+```
+
+### Correction to §12
+
+§12 said `0x108` was specific to an *executable* handle because `cudaGraphLaunch` used it. Wrong:
+**a stream handle uses it too.** `0x108` is a generic field on every runtime handle.
+
+The full picture, all measured:
+
+| handle field | meaning | evidence |
+|---|---|---|
+| **`+0x100`** | **ops / dispatch table** | `Synchronize` calls `*0x10(%rax)` and `*0x20(%rax)` after loading it |
+| **`+0x108`** | **state object** | `GraphLaunch`, `Synchronize`, `GraphInstantiate` all follow it to reach a flag |
+
+And the vtable slots called through `+0x100` are **the same `0x10` / `0x20`** seen in `cudaMemcpy_ptds`
+(§9) and `cudaStreamBeginCapture` (§10). One ops interface, four families.
+
+### The clean-room consequence
+
+This is now a three-level model, and each level is a measured fact:
+
+```
+Handle { ops: &Ops, state: &State, .. }     +0x100 / +0x108
+Ops   { [0x8], [0x10], [0x18], [0x20], .. }  slots called by every family
+State { flags at 0x4dc/0x4ec/0x4fc/0x53c }   per-subsystem status records
+```
+
+Modelling it as three borrowed types means the compiler enforces the same separation the vendor
+enforces by convention — and a wrong slot or wrong flag cannot be written without naming the wrong
+type.
+
+### Coverage
+
+`cudaStreamSynchronize` and `cudaGraphInstantiate` are now body-level evidenced (preamble + handle
+traversal), but their **dispatch semantics after the vtable call are not yet recovered** — the calls
+are indirect, and following them requires resolving the ops table at run time. Recorded as a gap
+rather than filled in.
