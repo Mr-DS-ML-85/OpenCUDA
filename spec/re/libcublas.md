@@ -125,3 +125,56 @@ That has two consequences:
 Count which `libcuda` entry points `libcublas` actually resolves — the distinct `dlsym` string
 arguments. That number bounds what a native backend must provide, the same way §12 bounded the driver
 surface at 17 entry points for a minimal kernel run.
+
+## 7. `libcublas` names **495** driver entry points
+
+Distinct `cu*` strings recovered from the binary (the arguments a `dlsym` would use):
+
+| family | count |
+|---|---:|
+| `cuGraph*` | **88** |
+| `cuStream*` | 59 |
+| `cuMem*` | 53 |
+| `cuMemcpy*` | 50 |
+| `cuDevice*` | 29 |
+| `cuCtx*` | 25 |
+| `cuGraphics*` | 17 |
+| other `cu*` | ~174 |
+| **total distinct names** | **495** |
+
+Both `_v2` and unversioned spellings appear side by side (`cuArray3DCreate` and
+`cuArray3DCreate_v2`, `cuArrayGetDescriptor` and `cuArrayGetDescriptor_v2`), which is the `_v2` hazard
+from `spec/oc-0012` visible in the *string table* rather than inferred from the export list.
+
+### This is not a contradiction of the earlier 17 — it is a different question
+
+| measurement | what it answers |
+|---|---|
+| **17** (`spec/oc-0012` §6) | how many driver entry points a **minimal kernel run** binds — measured by `LD_DEBUG=bindings` |
+| **495** (here) | how many the **whole GEMM library** may name anywhere, including paths a small workload never walks |
+
+Both are correct. The gap between them is the real scope of a native backend: a backend that serves
+`llama.cpp`'s GEMM workload needs far fewer than 495, but the library will attempt resolutions across
+the whole set, and each missing name is a late, quiet failure (§6).
+
+### Bearing on the dependency-free goal
+
+This is the number that makes the ambition concrete. "Replace `libcuda`" is not 17 functions — for
+`libcublas` alone it is up to 495 names, of which the measured hot path uses a handful.
+
+Honest ordering for `openlibcuda`:
+
+1. Provide the **17** measured bindings — enough for a minimal kernel run to work.
+2. Add the families the GEMM path actually walks (`cuMem*`, `cuMemcpy*`, `cuStream*`, `cuModule*`).
+3. Treat `cuGraph*` (88) as the largest remaining block, and note `spec/oc-0013` already measured that
+   graphs are on `llama.cpp`'s real path, not speculative.
+4. `cuGraphics*` (17) is interop with D3D/OpenGL/Vulkan and is **not** used by `llama.cpp` — lowest
+   priority, and plausibly never required.
+
+### Status
+
+| measure | value |
+|---|---|
+| symbols profiled | 9 of 757 |
+| driver names bounded | **495** |
+| of which on the measured minimal path | 17 |
