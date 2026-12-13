@@ -123,3 +123,28 @@ the implementation is behind it.
 **Separating `cudaGraph*` from `cudaGraphics*` is the next single measurement** — it turns a
 misleading 104 into the real graph count, and that number is what `libocudart`'s graph support must
 match.
+
+## 7. Session interruption — REA tools dropped mid-campaign
+
+During the next measurement (separating `cudaGraph*` from `cudaGraphics*`) the REA tool set
+disappeared from the session: `mcp__rea__search_procedures` reported *"does not exist"* and
+`ALL_TOOLS` contains **0** entries matching `rea`.
+
+Most likely cause: editing `~/.free-pi/agent/mcp.json` to add `GHIDRA_INSTALL_DIR` and `JAVA_HOME`
+does not apply to an already-running MCP server, and the server connection was dropped — consistent
+with `rea doctor`'s own note that an aligned registration with no tools in the active session "needs
+a restart/reconnection; doctor cannot prove that the current agent has connected".
+
+**Remedy:** restart the session (`npx free-pi-cli@latest`). The configuration is already correct and
+persisted; the three Evidence records below were captured before the drop and are unaffected.
+
+| record | subject | what it answered |
+|---|---|---|
+| `ev_9976c180…` | overview | 3 segments, 2113 procedures, 1824 strings |
+| `ev_e8ba6388…` | `cudaMemcpy` search | 11 procedures + addresses |
+| `ev_715a3082…` | `cudaGraph` search | 104 matches (mixed with `cudaGraphics*`) |
+| `ev_596b0915…` | `_v2` search | exactly 1 of 2113 |
+
+The open question when the session ended is a single one: **how many of the 104 are `cudaGraph*`
+versus `cudaGraphics*`.** It is one search plus a prefix filter, and it is the last thing needed
+before the graph family can be specified for the clean team.
