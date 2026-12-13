@@ -188,3 +188,33 @@ and `spec/oc-0023` §9–29. Not in the build; nothing shipping depends on it.
 | `openlibcuda` native submission | both hosts run closed kernel drivers; `nouveau` rejected |
 | `otxas` loading | metadata content, not structure — every `readelf`-visible field matches |
 | pseudocode via revula | snap Ghidra needs JDK 25, revula launches JDK 21 |
+
+## `occublas-core` (Rust) — binary #2 implemented from its own RE
+
+Written from `spec/re/libcublas*.md` only. **16 tests.**
+
+| module | implemented from | key measured fact |
+|---|---|---|
+| `context` | §12 | **two** init guards, global state, `+0x4` compared against `1` |
+| `stream` | §8, §12 | `cublasSetStream_v2` is the top hub (12 forwarders) and records mode at bind time |
+| `sgemm` | §1, §2, §8 | forwarder pattern, leading dimension vs **transposed** extent, `m==0` is success |
+| `lib` | §1, §8 | every `Spelling` resolves to `V2`; only `V64` uses int64 dimensions |
+
+Both vendor libraries now have: a depth-complete RE document, a machine-readable artifact, and a
+clean-room Rust implementation derived from the spec alone.
+
+## RE depth — what "2 complete" means, precisely
+
+| | `libcudart` | `libcublas` |
+|---|---|---|
+| exports | 445 dynsym / 44 consumer | **757** |
+| mapped with address + profile | **44 / 44** consumer | **756 / 757** |
+| call graph | 11 symbols body-level | **175 rows, 230 edges** |
+| state architecture | per-context via handle (`+0xf8/+0x100/+0x108`) | **global flag-gated blocks** |
+| driver names | — | **495** (§7) |
+| hot internal entry | `2a800` dlsym resolver | `0x16fd50` thread-context getter (220 sites) |
+| clean-room impl | `ocudart-core`, 58 tests | `occublas-core`, 16 tests |
+| corrections recorded | 3 | 4 |
+
+**Complete as maps and as structures. Not complete as semantics**: neither document knows the
+arithmetic inside a vendor kernel, and both say so.
