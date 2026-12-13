@@ -57,3 +57,44 @@ the remaining 2497 are archived coverage, not work.
 
 - REA connected; first target opened; overview timed out → switch to per-symbol workflow.
 - **0 of 141 binaries written up.** Implementation has not started, by design and by instruction.
+
+## Why the first REA call failed — measured diagnosis
+
+`npx -y rea-agents@6.7.0 doctor --client pi --json` on this host:
+
+| provider | configured | available | reason |
+|---|---|---|---|
+| **ghidra** | ❌ | ❌ | **`GHIDRA_INSTALL_DIR` is not set** — `missing_analysis_engine` |
+| ida | ❌ | ❌ | `REA_IDA_MCP_CONFIG` not set |
+| kuna | ❌ | ❌ | `REA_KUNA_COMMAND` not set |
+| jadx | ❌ | ❌ | `REA_JADX_MCP_JAR` not set |
+| hopper | ✅ | ✅ | `/opt/hopper/bin/Hopper` 6.6.0 (Mach-O oriented) |
+
+Registration itself is fine: `registrations[pi] = aligned`, skill `42` aligned, 207 tools advertised.
+
+So `open_binary` succeeded because it only records identity (sha256/format/arch — a file read), while
+`binary_overview` needs a **native analysis engine** to build a program database. With no Ghidra,
+there is no engine to build one, and the call blocked until the MCP's 60 s transport timeout.
+
+Two independent causes, both real:
+
+1. **No analysis engine.** REA deliberately does not install Ghidra; it requires the caller to
+   provide an extracted release via `GHIDRA_INSTALL_DIR`. Nothing is broken — a prerequisite is
+   absent.
+2. **`libcublas.so.13.2.1.1` is 54 190 264 bytes** (54 MB). Even with Ghidra, whole-program
+   analysis of a library that size is minutes of work, not seconds. `binary_overview` on it is the
+   wrong first call regardless of engine.
+
+## The two ways forward
+
+**A. Provide Ghidra.** Download/extract Ghidra 12.1.x, `export GHIDRA_INSTALL_DIR=...`, restart the
+session. Gives REA its full 207-tool surface: pseudocode, call graphs, data types, xrefs.
+
+**B. Use radare2, which is already installed.** `/usr/bin/r2` and `/usr/bin/radare2` are present.
+r2 has no pseudocode by default but does symbol listing, disassembly, xrefs, strings, section/segment
+maps, and it opens a 54 MB library in seconds. Enough to enumerate the 90 llama.cpp symbols and
+recover call sequences — which is what the campaign actually needs.
+
+Recommended: **B to start, A in parallel** — the campaign's first deliverable (exported surface +
+call sequences per family) does not require decompilation, only symbol and disassembly evidence, and
+r2 gives that today.
