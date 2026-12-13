@@ -290,3 +290,36 @@ k-block advance rather than at repetition.
 The next probe is the same file with the loop count forced to 1 and 2 k-iterations, run
 against partial CPU sums. That distinguishes "each iteration adds the wrong thing" from
 "the iterations after the first add something else", and it is one rebuild plus one run.
+
+## 19. Defect 3 is inside one k-block, not in the k-advance
+
+Same probe, loop limit forced to one and two k-blocks:
+
+```
+1 k-block :  acc00 = 2.562500   cpu = 0.187500   ratio 13.67
+2 k-blocks:  acc00 = 3.937500   cpu = 0.875000   ratio  4.50
+```
+
+**One k-block alone is wrong by a factor of 13.67.** That kills the previous hypothesis:
+the k-block advance cannot be the cause of an error that is already present before any
+advance happens. The defect is inside the inner `acc` loop — 32 iterations that read one
+`As` cell and one `Bs` cell and add their product.
+
+It also rules out the two shapes a repetition bug would take: a double count would give an
+integer ratio, and a per-iteration reset would give a ratio *below* 1. 13.67 is neither.
+
+Note the ratios are not constant (13.67 then 4.50), so the wrong contribution is not
+proportional to the correct one either. Something is being accumulated that is not a
+scaled version of the right answer — most plausibly the inner loop reads a cell that
+advances with `kk` in a different way than the CPU reference walks `t`.
+
+## 20. Next probe, and it is the last one needed
+
+Limit the **inner** loop to `kk < 1` and compare `acc00` against `As[0][0] * Bs[0][0]`,
+which we already know how to compute exactly (`tests/accdump` verified both reads). One
+iteration removes every accumulation ambiguity: the accumulator must equal a single
+product.
+
+- equal → the addressing is right and the defect is in how `kk` advances within the block
+- not equal → one of the two reads inside the loop differs from the read `accdump` verified,
+  which would mean the `kk`-dependent address is wrong even at `kk = 0`
