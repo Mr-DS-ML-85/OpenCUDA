@@ -71,6 +71,8 @@ pub enum Instr {
     ShAddr { dst: String, name: String },          // address of a .shared array
     LdShared { ptr: String, dst: String },
     LdShared4 { ptr: String, dst: [String; 4] },   // 128-bit shared load
+    LdGlobal4 { ptr: String, dst: [String; 4] },   // 128-bit global load
+    StGlobal4 { ptr: String, val: [String; 4] },   // 128-bit global store
     StShared4 { ptr: String, val: [String; 4] },   // 128-bit shared store
     StShared { ptr: String, val: String },
     BarSync,
@@ -258,7 +260,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 need(1)?;
                 Instr::LdShared { ptr: args[0].clone(), dst: dst(&rhs)? }
             }
-            "ld.shared.v4" | "st.shared.v4" => {
+            "ld.shared.v4" | "st.shared.v4" | "ld.global.v4" | "st.global.v4" => {
                 need(1)?;
                 // four comma-separated destinations on the right-hand side
                 // Two spellings: `ld.shared.v4 ptr -> a,b,c,d` (values come out) and
@@ -276,10 +278,11 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                     return Err(ParseError { line: ln, msg: "v4 form needs 4 registers".into() });
                 }
                 let regs: [String; 4] = [names[0].clone(), names[1].clone(), names[2].clone(), names[3].clone()];
-                if op == "ld.shared.v4" {
-                    Instr::LdShared4 { ptr: args[0].clone(), dst: regs }
-                } else {
-                    Instr::StShared4 { ptr: args[0].clone(), val: regs }
+                match op {
+                    "ld.shared.v4" => Instr::LdShared4 { ptr: args[0].clone(), dst: regs },
+                    "st.shared.v4" => Instr::StShared4 { ptr: args[0].clone(), val: regs },
+                    "ld.global.v4" => Instr::LdGlobal4 { ptr: args[0].clone(), dst: regs },
+                    _ => Instr::StGlobal4 { ptr: args[0].clone(), val: regs },
                 }
             }
             "st.shared" => {
@@ -458,6 +461,14 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::ShAddr { dst, name } => {
                 s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), name));
+            }
+            Instr::LdGlobal4 { ptr, dst } => {
+                s.push_str(&format!("\tld.global.v4.f32\t{{{}, {}, {}, {}}}, [{}];\n",
+                    r(&dst[0]), r(&dst[1]), r(&dst[2]), r(&dst[3]), r(ptr)));
+            }
+            Instr::StGlobal4 { ptr, val } => {
+                s.push_str(&format!("\tst.global.v4.f32\t[{}], {{{}, {}, {}, {}}};\n",
+                    r(ptr), r(&val[0]), r(&val[1]), r(&val[2]), r(&val[3])));
             }
             Instr::LdShared4 { ptr, dst } => {
                 s.push_str(&format!("\tld.shared.v4.f32\t{{{}, {}, {}, {}}}, [{}];\n",
