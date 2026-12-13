@@ -361,7 +361,45 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
     if p.arch.is_empty() {
         p.arch = "sm_80".into();
     }
+    check_labels(&p.body)?;
     Ok(p)
+}
+
+/// Every branch must target a label the body actually defines.
+///
+/// Without this a kernel that branches to a label its author deleted still compiles and
+/// still emits PTX. The failure then surfaces much later as an opaque loader error - in one
+/// case `cuModuleGetFunction` returning NOT_FOUND for a symbol that was present in the PTX,
+/// which cost hours to trace back to a missing `label kdone` (spec/oc-0017 §34).
+///
+/// The project ships no NVIDIA toolchain, so this check has to exist here rather than being
+/// delegated to `ptxas`.
+fn check_labels(body: &[Instr]) -> Result<(), ParseError> {
+    use std::collections::HashSet;
+    let defined: HashSet<&str> = body
+        .iter()
+        .filter_map(|i| match i {
+            Instr::Label(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for ins in body {
+        let target = match ins {
+            Instr::Branch { label } => Some(label),
+            Instr::BranchIf { label, .. } => Some(label),
+            Instr::BranchUnless { label, .. } => Some(label),
+            _ => None,
+        };
+        if let Some(t) = target {
+            if !defined.contains(t.as_str()) {
+                return Err(ParseError {
+                    line: 0,
+                    msg: format!("branch to undefined label `{t}`"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

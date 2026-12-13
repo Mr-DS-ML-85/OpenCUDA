@@ -93,3 +93,55 @@ multiple of 4.
 At 4x fewer shared loads per FLOP, the instruction stream roughly halves. Reaching 60-70 % of the
 vendor's 8730.9 GFLOP/s (**5200-6100 GFLOP/s**) is the realistic outcome of step 1 alone. Beating
 8730.9 needs steps 1+2+3 together.
+
+## 7. Dependency discipline correction, and the compiler check it forced
+
+While drafting this kernel I validated its PTX with **`ptxas`**. That was a violation of the
+project's own rule: OpenCUDA ships no NVIDIA toolchain, so a correctness workflow whose oracle
+is `ptxas` has quietly made NVIDIA's compiler part of the development loop. If our PTX only
+works because `ptxas` accepted it, we have not replaced the toolchain — we have borrowed it.
+
+The reliance was removed, and the defect that made it tempting was fixed properly instead.
+
+### `ocgen` now rejects dangling branch targets
+
+The `rc=400` that cost hours in `spec/oc-0017` §34 was a branch to a `label kdone` that a probe
+had deleted. `ocgen` emitted the PTX anyway and the failure appeared later as an opaque loader
+error. That check now lives in the compiler:
+
+```rust
+fn check_labels(body: &[Instr]) -> Result<(), ParseError>
+```
+
+Every `branch`, `branch.if` and `branch.unless` target must be defined in the body. Verified:
+
+```
+$ ocgen compile bad.otx
+ocgen: bad.otx: .otx line 0: branch to undefined label `nowhere`
+```
+
+32 tests pass. This is the first validation in `ocgen` that replaces something we had been
+outsourcing, and the rule it establishes is the one that matters: **if a check is needed to
+trust our own output, that check belongs in our own compiler.**
+
+## 8. Step 1 draft: compiles, loads, runs — and is wrong
+
+The 64x64 / 8x8-accumulator kernel (`tests/gen_gemm_wide_otx.py` -> `oc_gemm_wide`) now
+compiles through `ocgen`, loads through the driver JIT, launches, and returns:
+
+```
+wide 64x64 tile, N=128  rc=0  16324 of 16384 wrong, worst 9.7188e+00
+C[0] = -0.1562   (reference 1.0312)
+```
+
+It is a first draft and it is wrong, which is the normal starting state for a new kernel — the
+32x32 kernel also started at 0/4096. It is **not** wired into the library and does not affect
+the shipping GEMM (3216 GFLOP/s, exact).
+
+Debug order for the next session, by elimination, using the same method that worked before:
+
+1. Dump the As and Bs tiles from `oc_gemm_wide` and compare cell-by-cell against the CPU —
+   `tests/gemm_fill2.otx` is the working template, and the stride here is **65 / 33**, both odd,
+   so every shared access must stay scalar.
+2. Only then check the accumulate reads.
+3. The store recomputes `ctaid` per cell and is the most likely place a first draft is wrong.
