@@ -178,3 +178,93 @@ Honest ordering for `openlibcuda`:
 | symbols profiled | 9 of 757 |
 | driver names bounded | **495** |
 | of which on the measured minimal path | 17 |
+
+## 8. Complete structural profile — all 757 exports
+
+Method: `objdump -d --no-show-raw-insn` over the whole binary (1 406 517 lines), split on **objdump's own
+`<label>:` lines**, never on fixed windows (`spec/re/libcudart.md` §23 records why windows are unsound).
+
+| measure | value |
+|---|---:|
+| dynamic symbols | **757** |
+| matched to an objdump label | **756** (1 has no body — data/alias) |
+| labelled functions total (incl. internal) | **1063** |
+| export→export calls at a symbol boundary | **230** edges |
+| calls landing **inside** a label (`label+0xN`) | **65 803** |
+
+### The shape: thin exports over a large internal body
+
+**65 803 of 66 033 calls target internal code**, not another export. Exports are entry points; the
+library's work is done by 1063−756 ≈ **307 internal functions** that are never exported. That is the
+same architecture `libcudart` showed in §23 ("every exported entry point is a thin body"), at 250× the
+scale.
+
+### The real wrapper graph (`spec/re/libcublas-graph.txt`, 175 rows)
+
+Most-forwarded-to exports, **exact symbol-boundary calls only**:
+
+| target | forwarders |
+|---|---:|
+| `cublasSetStream_v2` | **12** |
+| `cublasGetMathMode` | 6 |
+| `cublasCgemm_v2` / `cublasDgemm_v2` / `cublasZgemm_v2` | 4 each |
+| `cublasSgemm_v2` | 3 |
+| `cublasGetPointerMode_v2` | 3 |
+| `cublasCreate_v2` | 2 |
+
+This is the substitution pattern, measured: **[plain] → _v2**, **[_64] → _v2**, **[Ex] → _v2**. The
+`_v2` symbol is the implementation and every other spelling is a forwarder — exactly as §1 found for
+`cublasSgemm`.
+
+`cublasSetStream_v2` being the top target is the second finding: stream association is the most
+cross-cutting operation in the library, ahead of any GEMM.
+
+### An analysis bug I made and fixed, recorded
+
+My first pass reported `cublasZtrttp` as receiving **751** forwarders. That is an artifact: objdump
+labels a call into an unexported region as `<nearest_preceding_export+0xN>`, and `cublasZtrttp`
+(`0x56f2d0`) is the **last export by address**, so it absorbs every internal region after it.
+
+A second bug compounded it: I split the target on `@@` **before** testing for `+`, so
+`label@@ver+0x1a40` was classified as an exact call. Fixing that dropped the count from 751 to the
+correct graph (175 rows, 230 edges).
+
+Both bugs are the §23 failure mode in a new disguise: **attribution by adjacency**. The guard is the
+same — resolve what actually contains the target, do not infer it from distance.
+
+### Caveat on the "internal calls" ranking
+
+A ranking like "`cublasUint8gemmBias` makes 10 160 internal calls" is **not** a statement about that
+function. It means its label is followed by the largest unlabelled region. The `internal_calls` column
+in `spec/re/libcublas-exports.txt` is therefore a proxy for *region size*, not activity, and is
+labelled as such rather than presented as a hot-path measure.
+
+## 9. Status — binary #2 structurally complete
+
+| item | value |
+|---|---|
+| exports mapped with address + size + call counts | **756 / 757** |
+| export→export graph | **175 rows, 230 edges** (`spec/re/libcublas-graph.txt`) |
+| driver entry points named | **495** (§7) |
+| `dlsym` / `dlopen` sites | **507 / 78** (§6) |
+| families | `Sgemm` 11, `Cgemm` 9, `Dgemm` 9, `Gemm` 8, `Cgemv` 7, `Dgemv` 7, `Sgemv` 7, `Zgemm` 7, `Zgemv` 7, `Hgemm` 6 … |
+| functions body-read in full | 2 (`cublasSgemm`, `cublasSgemm_v2` partial) |
+
+**Structurally complete; semantically shallow.** Every export now has an address, an instruction count
+and a call profile, and the wrapper graph is known. What is *not* known is the arithmetic inside any
+kernel — that lives in the 307 internal functions and the embedded SASS.
+
+That is the correct stopping point for this binary, and the boundary is stated rather than blurred:
+`libocblas` already implements the public ABI and is verified exact against a ggml oracle, so these RE
+facts serve to check its *structure* (forwarding graph, stream centrality, `_v2` substitution) rather
+than to derive kernels that are already proven correct by measurement.
+
+### Next measurements, ordered
+
+1. `cublasShutdown`/`cublasGetError` were called by 153/150 functions in the **bogus** first pass, but
+   in the corrected pass they do not appear in the top targets — worth confirming whether they are
+   genuine per-call helpers or another adjacency artifact.
+2. Map the internal functions by finding their true entry points (the `+0xN` targets), which is the
+   only way to recover the real call graph beneath the export layer.
+3. The `cmp $0x1, 0x4(%rax)` selector from §2: find a second site reading `+0x4` to determine whether
+   the constant is a mode or a flag.
