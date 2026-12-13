@@ -1,0 +1,24 @@
+# libcuda.so.620.73.04 — argument widths for the 17 minimal-path entry points
+#
+# Method: the exported stubs are ~20 instructions and pass registers straight through, so widths
+# cannot be read from them. They are read from each IMPLEMENTATION's prologue register saves
+# (spec/re/libcuda.md §16). A width of 64 means a pointer or a size_t; 32 means an int.
+#
+# format: <export> <implementation> a1:width a2:width ...
+cuInit                       0x3d6e70 a1:32
+cuDeviceGetCount             0x3ced80 a1:64
+cuDeviceGetName              0x3cf030 a1:64 a2:32
+cuDeviceGetAttribute         0x3d8250 a1:64 a2:32
+cuCtxCreate_v2               0x43d780 a1:64 a2:32
+cuCtxSynchronize             0x3dbbe0 (none saved)
+cuMemAlloc_v2                0x3e3570 a1:64 a2:64
+cuMemFree_v2                 0x3e3c90 a1:64
+cuMemHostAlloc               0x3e4530 a1:64 a2:64 a3:32
+cuMemHostGetDevicePointer_v2 0x3e49b0 a1:64 a2:64 a3:32
+cuMemFreeHost                0x3e4790 a1:64
+cuMemcpyHtoD_v2              0x44eee0 a1:64 a2:64 a3:64
+cuMemcpyDtoH_v2              0x44f140 a1:64 a2:64 a3:64
+cuMemcpyDtoD_v2              0x44f3a0 a1:64 a2:64 a3:64
+cuModuleLoadData             0x3ddc00 a1:64 a2:64
+cuModuleGetFunction          0x3de5a0 a1:64 a2:64 a3:64
+cuLaunchKernel               0x458c00 a1:64 a2:32 a3:32 a4:32 a5:32 a6:32

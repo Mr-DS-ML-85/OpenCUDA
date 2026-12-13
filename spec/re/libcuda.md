@@ -676,3 +676,42 @@ overwrite error only on a determined outcome (§11)
 ```
 
 That is now a specification a clean-room driver can be built against, entry point by entry point.
+
+## 16. Argument widths for all 17 — measured from the implementations
+
+The exported stubs pass registers straight through (§9), so widths cannot be read from them. They were
+read from each implementation's prologue register saves. Full table in **`spec/re/libcuda-abi.txt`**.
+
+| export | args | reading |
+|---|---|---|
+| `cuInit` | `a1:32` | flags is an `int` |
+| `cuDeviceGetCount` | `a1:64` | `int *count` |
+| `cuDeviceGetName` | `a1:64 a2:32` | `char *name, int len` |
+| `cuDeviceGetAttribute` | `a1:64 a2:32` | `int *out, CUdevice_attribute, CUdevice` |
+| `cuCtxCreate_v2` | `a1:64 a2:32` | `CUcontext *, unsigned flags, CUdevice` |
+| `cuCtxSynchronize` | *(none saved)* | takes no argument that it stores |
+| `cuMemAlloc_v2` | `a1:64 a2:64` | `CUdeviceptr *, size_t` |
+| `cuMemFree_v2` | `a1:64` | `CUdeviceptr` |
+| `cuMemHostAlloc` | `a1:64 a2:64 a3:32` | `void **, size_t, unsigned flags` |
+| `cuMemHostGetDevicePointer_v2` | `a1:64 a2:64 a3:32` | `CUdeviceptr *, void *, unsigned` |
+| `cuMemFreeHost` | `a1:64` | `void *` |
+| `cuMemcpyHtoD_v2` / `DtoH` / `DtoD` | `a1:64 a2:64 a3:64` | `CUdeviceptr, ptr, size_t` |
+| `cuModuleLoadData` | `a1:64 a2:64` | `CUmodule *, const void *` |
+| `cuModuleGetFunction` | `a1:64 a2:64 a3:64` | `CUfunction *, CUmodule, const char *` |
+| `cuLaunchKernel` | `a1:64 a2:32 a3:32 a4:32 a5:32 a6:32` | `CUfunction *, grid.x/y/z, block.x/y/z` |
+
+### What this settles
+
+1. **`cuLaunchKernel`'s first six arguments are one pointer and five 32-bit ints** — the two `dim3`
+   values arrive flattened, not as structs. Further arguments (`sharedMemBytes`, `hStream`, `kernelParams`,
+   `extra`) are not in the measured six and were not read.
+2. **Every `CUdeviceptr *` output is 64-bit**, while the surrounding sizes are 64-bit and the flags are
+   32-bit — so a caller passing a 32-bit flag where a pointer is expected is caught by width alone.
+3. **`cuCtxSynchronize` saves nothing**, consistent with it reading its handle from a callee-provided
+   context rather than an argument it stores.
+
+### Limits
+
+Widths are the *stored* width in the prologue. A 64-bit register that is only ever read as 32-bit later
+would still appear as `a1:64` here if the first save was 64-bit. And no *semantics* is implied: this
+table fixes calling conventions, not behaviour.
