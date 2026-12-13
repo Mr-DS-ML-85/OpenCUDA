@@ -70,6 +70,17 @@ pub enum Instr {
     MulF32 { a: String, b: String, dst: String },
     Label(String),
     Ret,
+    // --- v2 additions: enough control flow for a persistent kernel ---------
+    SetImm { dst: String, imm: u32 },
+    MovU32 { dst: String, src: String },
+    AddU32 { a: String, b: String, dst: String },
+    CmpLt { a: String, b: String, p: String },
+    CmpNe { a: String, b: String, p: String },
+    CmpEq { a: String, b: String, p: String },
+    LdVolatile { ptr: String, dst: String },
+    StU32 { ptr: String, val: String },
+    Branch { label: String },
+    BranchUnless { p: String, label: String },
 }
 
 #[derive(Debug, Default)]
@@ -192,6 +203,22 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "mul.f32" => { need(2)?; Instr::MulF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "label" => { need(1)?; Instr::Label(args[0].clone()) }
             "ret" => Instr::Ret,
+            "set.imm" => {
+                need(1)?;
+                let imm: u32 = args[0]
+                    .parse()
+                    .map_err(|_| ParseError { line: ln, msg: "immediate must be u32".into() })?;
+                Instr::SetImm { dst: dst(&rhs)?, imm }
+            }
+            "mov.u32" => { need(1)?; Instr::MovU32 { dst: dst(&rhs)?, src: args[0].clone() } }
+            "add.u32" => { need(2)?; Instr::AddU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "cmp.lt" => { need(2)?; Instr::CmpLt { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "cmp.ne" => { need(2)?; Instr::CmpNe { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "cmp.eq" => { need(2)?; Instr::CmpEq { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "ld.volatile" => { need(1)?; Instr::LdVolatile { ptr: args[0].clone(), dst: dst(&rhs)? } }
+            "st.u32" => { need(2)?; Instr::StU32 { ptr: args[0].clone(), val: args[1].clone() } }
+            "branch" => { need(1)?; Instr::Branch { label: args[0].clone() } }
+            "branch.unless" => { need(2)?; Instr::BranchUnless { p: args[0].clone(), label: args[1].clone() } }
             other => return Err(ParseError { line: ln, msg: format!("unknown instruction '{other}'") }),
         };
         p.body.push(ins);
@@ -344,11 +371,83 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::Ret => {
                 s.push_str("\tret;\n");
             }
+            Instr::SetImm { dst, imm } => {
+                s.push_str(&format!("\tmov.u32\t{}, {};\n", r(dst), imm));
+            }
+            Instr::MovU32 { dst, src } => {
+                s.push_str(&format!("\tmov.u32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::AddU32 { a, b, dst } => {
+                s.push_str(&format!("\tadd.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::CmpLt { a, b, p } => {
+                s.push_str(&format!("\tsetp.lt.s32\t{}, {}, {};\n", pr(p), r(a), r(b)));
+            }
+            Instr::CmpNe { a, b, p } => {
+                s.push_str(&format!("\tsetp.ne.u32\t{}, {}, {};\n", pr(p), r(a), r(b)));
+            }
+            Instr::CmpEq { a, b, p } => {
+                s.push_str(&format!("\tsetp.eq.u32\t{}, {}, {};\n", pr(p), r(a), r(b)));
+            }
+            Instr::LdVolatile { ptr, dst } => {
+                s.push_str(&format!("\tld.volatile.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
+            }
+            Instr::StU32 { ptr, val } => {
+                s.push_str(&format!("\tst.global.u32\t[{}], {};\n", r(ptr), r(val)));
+            }
+            Instr::Branch { label } => {
+                s.push_str(&format!("\tbra\t$L_{};\n", label));
+            }
+            Instr::BranchUnless { p, label } => {
+                s.push_str(&format!("\t@!{} bra\t$L_{};\n", pr(p), label));
+            }
         }
     }
     s.push_str("}\n");
     s
 }
+
+/// Persistent kernel: launched once, services dispatches by polling a flag in
+/// host-mapped memory. No kernel launch per dispatch.
+///
+/// params: (u32* flag, u32* ack, u32 max_iters)
+/// The iteration cap guarantees termination even if the host never signals, so a
+/// misbehaving host cannot hang the GPU.
+pub const PERSIST_OTX: &str = "\
+.otx 1
+.arch sm_80
+.entry pring
+.param flag u64
+.param ack u64
+.param max_it u32
+.reg k u32
+.reg cur u32
+.reg last u32
+.reg one u32
+.reg sent u32
+.pred pge
+.pred pne
+.pred peq
+---
+set.imm 0          -> k
+set.imm 0          -> last
+set.imm 1          -> one
+set.imm 4294967295 -> sent
+label loop
+add.u32 k, one     -> k
+cmp.ge k, max_it   -> pge
+branch.if pge, end
+ld.volatile flag   -> cur
+cmp.ne cur, last   -> pne
+branch.unless pne, loop
+mov.u32 cur        -> last
+st.u32 ack, cur
+cmp.eq cur, sent   -> peq
+branch.if peq, end
+branch loop
+label end
+ret
+";
 
 pub const VADD_OTX: &str = "\
 .otx 1
@@ -444,8 +543,91 @@ mod tests {
     }
 
     #[test]
+    fn persistent_kernel_lowers_to_polling_loop() {
+        let p = parse(PERSIST_OTX).expect("parse persistent kernel");
+        assert_eq!(p.entry, "pring");
+        let ptx = to_ptx(&p);
+        // the three instructions that make it a persistent kernel
+        assert!(ptx.contains("ld.volatile.global.u32"), "must poll memory");
+        assert!(ptx.contains("st.global.u32"), "must acknowledge");
+        assert!(ptx.contains("bra\t$L_loop;"), "must loop");
+        // the safety cap must be present so a silent host cannot hang the GPU
+        assert!(ptx.contains("setp.ge.s32"), "must have the iteration cap check");
+        // unconditional + predicated exits
+        assert!(ptx.contains("@%p0 bra\t$L_end;") || ptx.contains("bra\t$L_end;"));
+    }
+
+    #[test]
     fn rejects_bad_op() {
         let bad = ".otx 1\n.entry k\n---\nfrobnicate\n";
         assert!(parse(bad).is_err());
+    }
+}
+
+/// Serialise an IR program back to `.otx` text (so `.cu` can emit either format).
+pub fn to_otx(p: &Program) -> String {
+    let mut s = String::from(".otx 1\n");
+    s.push_str(&format!(".arch {}\n", p.arch));
+    s.push_str(&format!(".entry {}\n", p.entry));
+    for (n, t) in &p.params {
+        s.push_str(&format!(".param {} {}\n", n, ptx_ty(*t)));
+    }
+    for (n, t) in &p.regs {
+        s.push_str(&format!(".reg {} {}\n", n, ptx_ty(*t)));
+    }
+    for pr in &p.preds {
+        s.push_str(&format!(".pred {}\n", pr));
+    }
+    s.push_str("---\n");
+    let a = |x: &[String]| x.join(", ");
+    for i in &p.body {
+        let line = match i {
+            Instr::Tidx { dst } => format!("tidx -> {dst}"),
+            Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
+            Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),
+            Instr::CmpNe { a, b, p } => format!("cmp.ne {}, {} -> {}", a, b, p),
+            Instr::CmpEq { a, b, p } => format!("cmp.eq {}, {} -> {}", a, b, p),
+            Instr::BranchIf { p, label } => format!("branch.if {}, {}", p, label),
+            Instr::BranchUnless { p, label } => format!("branch.unless {}, {}", p, label),
+            Instr::Branch { label } => format!("branch {}", label),
+            Instr::MulWide { src, imm, dst } => format!("mul.wide {}, {} -> {}", src, imm, dst),
+            Instr::AddPtr { base, off, dst } => format!("add.ptr {}, {} -> {}", base, off, dst),
+            Instr::LoadF32 { ptr, dst } => format!("load.f32 {} -> {}", ptr, dst),
+            Instr::StoreF32 { ptr, val } => format!("store.f32 {}, {}", ptr, val),
+            Instr::AddF32 { a, b, dst } => format!("add.f32 {}, {} -> {}", a, b, dst),
+            Instr::MulF32 { a, b, dst } => format!("mul.f32 {}, {} -> {}", a, b, dst),
+            Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
+            Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),
+            Instr::AddU32 { a, b, dst } => format!("add.u32 {}, {} -> {}", a, b, dst),
+            Instr::LdVolatile { ptr, dst } => format!("ld.volatile {} -> {}", ptr, dst),
+            Instr::StU32 { ptr, val } => format!("st.u32 {}, {}", ptr, val),
+            Instr::Label(l) => format!("label {l}"),
+            Instr::Ret => "ret".to_string(),
+            #[allow(unreachable_patterns)]
+            _ => { let _ = a; String::new() }
+        };
+        s.push_str(&line);
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod roundtrip_tests {
+    use super::*;
+
+    #[test]
+    fn otx_serialisation_round_trips() {
+        for src in [VADD_OTX, SCALE_OTX, PERSIST_OTX] {
+            let p1 = parse(src).expect("parse original");
+            let text = to_otx(&p1);
+            let p2 = parse(&text).expect("parse serialised");
+            assert_eq!(p1.entry, p2.entry);
+            assert_eq!(p1.arch, p2.arch);
+            assert_eq!(p1.params.len(), p2.params.len());
+            assert_eq!(p1.body.len(), p2.body.len(), "instruction count must survive round-trip");
+            // and the PTX must be identical
+            assert_eq!(to_ptx(&p1), to_ptx(&p2), "PTX must be identical after round-trip");
+        }
     }
 }

@@ -13,10 +13,11 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 | component | claim | evidence | honest status |
 |---|---|---|---|
 | `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD` | 🔨 **correct but naive**: 16×16 tiled SIMT kernel, no quantised path, no tuning, ~1 GFLOP/s class. It fixes *availability*, not *speed*. |
-| `ocgen` | emits PTX from our own `.otx` ISA | `ptxas` accepts output (exit 0); kernel executes and computes `c[i]=a[i]+b[i]` correctly on RTX 4060 | 🔨 **two kernels only** (`vadd`, `scale`). No control flow beyond one branch, no shared memory, no vectors, no atomics. |
+| `ocgen` | emits PTX from `.otx`, **and compiles a defined `.cu` subset** | `.cu -> .otx -> PTX -> .oc -> GPU` verified: `vadd.cu` computed `c[10]=30.0` correctly on RTX 4060 | 🔨 **defined subset**: pointers/float/int params, `threadIdx.x + blockIdx.x*blockDim.x`, `if`, `for`, array load/store, `+ - *`. No shared memory, vectors, atomics, float subtraction, or reg-reg integer multiply. `.ptx` is one backend, not the format. |
 | `ocmc` | `.oc` container with integrity | round-trip + CRC corruption detection, 3 tests | ✅ container works. 🧱 manifest is informational only; no signature/provenance verification. |
 | `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **single backend** (`libcuda` via dlopen). Errors not fully mapped, no streams/events/graphs, no error-string API. |
 | `ocring` | user-space submission ring | 5 tests; measured 2.1 ns push / 3.5 ns submit | 🧱 **doorbell is a mock atomic store.** Real MMIO doorbell and device consumer require L10a/L10b. Do not quote 338× as a real result. |
+| `ocbench` | persistent-kernel dispatch (ocsched) | one launch served 200 dispatches, 0 timeouts, latency p50 **1110 ns** vs launch **1174 ns** → tie | 🔨 mechanism proven; **not faster** because the doorbell is in host memory over PCIe. See `spec/oc-0003-persistent-dispatch.md` |
 | `ocdrm` | direct DRM UAPI probe | enumerated `amdgpu` + `nvidia-drm` nodes, caps, nouveau param rejection | ✅ read-only probe only. |
 | `ocbench` | measures driver dispatch behaviour | flat in arg count (1143→1203 ns for 0→16 args); rises with block count (1118 ns at 1 block → 17 µs at 16384); sync adds ~2.8 µs | ✅ measurement tool; results in `spec/oc-0002-driver-dispatch.md` |
 
@@ -37,6 +38,17 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 - persistent kernels (`ocsched`), slab allocator (`ocalloc`), fence sync (`ocstream`) — **specified only**
 - nouveau or `nvidiactl` backend (L10a / L10b)
 - SASS encoder (L11)
+
+## Formats
+
+| format | role | status |
+|---|---|---|
+| **`.otx`** | our own ISA — the source of record | ✅ parser, serializer, round-trip test |
+| **`.ptx`** | one optional backend (NVIDIA driver JITs it) | ✅ emitted; `ptxas` accepts |
+| **`.cu`** | CUDA C input, compiled by our own frontend | ✅ defined subset, verified on hardware |
+| **`.oc`** | container carrying all of the above | ✅ |
+
+None of these requires clang, LLVM, nvcc or cicc.
 
 ## Rule
 

@@ -11,6 +11,7 @@
 //! `.oc` containers carry the emitted `.ptx` section; `open-furylibcuda`
 //! hands it to `cuModuleLoadData`.
 
+pub mod cu;
 pub mod otx;
 
 /// Which PTX ISA revision to declare. 7.4 covers sm_80+.

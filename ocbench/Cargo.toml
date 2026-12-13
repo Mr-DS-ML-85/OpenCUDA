@@ -10,3 +10,7 @@ license = "GPL-3.0-or-later"
 [[bin]]
 name = "ocbench-launch"
 path = "src/main.rs"
+
+[[bin]]
+name = "ocsched-demo"
+path = "src/sched.rs"

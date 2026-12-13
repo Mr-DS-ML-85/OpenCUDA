@@ -16,8 +16,9 @@ fn usage() -> ! {
     eprintln!(
         "ocgen — OpenCUDA code generator (pure Rust, zero dependencies)\n\n\
          usage:\n  \
-         ocgen otx vadd|scale                 emit .otx\n  \
+         ocgen otx vadd|scale|persist           emit .otx\n  \
          ocgen compile <in.otx> [-o out.ptx]  .otx -> PTX\n  \
+         ocgen cu <in.cu> [-o out.ptx] [--otx out.otx]   .cu -> PTX/.otx\n  \
          ocgen ptx vadd|scale [-a ARCH] [-o FILE] [-n ENTRY]\n  \
          ocgen list\n"
     );
@@ -40,6 +41,7 @@ fn main() {
             let text = match which {
                 "vadd" => otx::VADD_OTX,
                 "scale" => otx::SCALE_OTX,
+                "persist" => otx::PERSIST_OTX,
                 _ => usage(),
             };
             print!("{text}");
@@ -63,6 +65,49 @@ fn main() {
                 prog.arch = ar;
             }
             let ptx = otx::to_ptx(&prog);
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, ptx.as_bytes()).unwrap_or_else(|e| {
+                        eprintln!("ocgen: cannot write {path}: {e}");
+                        exit(1);
+                    });
+                    println!(
+                        "ocgen: {src} -> {path} ({} bytes, entry={}, target={})",
+                        ptx.len(),
+                        prog.entry,
+                        prog.arch
+                    );
+                }
+                None => print!("{ptx}"),
+            }
+        }
+        "cu" => {
+            let src = a.get(1).unwrap_or_else(|| usage());
+            let out = a.iter().position(|s| s == "-o").and_then(|i| a.get(i + 1)).cloned();
+            let otx_out = a.iter().position(|s| s == "--otx").and_then(|i| a.get(i + 1)).cloned();
+            let arch = a.iter().position(|s| s == "-a").and_then(|i| a.get(i + 1)).cloned();
+            let text = std::fs::read_to_string(src).unwrap_or_else(|e| {
+                eprintln!("ocgen: cannot read {src}: {e}");
+                exit(1);
+            });
+            let mut prog = match ocgen::cu::compile(&text) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("ocgen: {src}: {e}");
+                    exit(1);
+                }
+            };
+            if let Some(ar) = arch {
+                prog.arch = ar;
+            }
+            if let Some(path) = otx_out {
+                std::fs::write(&path, ocgen::otx::to_otx(&prog).as_bytes()).unwrap_or_else(|e| {
+                    eprintln!("ocgen: cannot write {path}: {e}");
+                    exit(1);
+                });
+                println!("ocgen: {src} -> {path} (.otx)");
+            }
+            let ptx = ocgen::otx::to_ptx(&prog);
             match out {
                 Some(path) => {
                     std::fs::write(&path, ptx.as_bytes()).unwrap_or_else(|e| {

@@ -70,6 +70,9 @@ pub trait Backend: Send + Sync {
     fn htod(&self, dst: u64, src: *const c_void, bytes: usize) -> CuResult;
     fn dtoh(&self, dst: *mut c_void, src: u64, bytes: usize) -> CuResult;
     fn d2d(&self, dst: u64, src: u64, bytes: usize) -> CuResult;
+    fn host_alloc(&self, bytes: usize, flags: u32) -> Result<*mut c_void, CuResult>;
+    fn host_devptr(&self, host: *mut c_void) -> Result<u64, CuResult>;
+    fn host_free(&self, host: *mut c_void) -> CuResult;
     fn module_load(&self, image: &[u8]) -> Result<*mut c_void, CuResult>;
     fn function(&self, module: *mut c_void, name: &str) -> Result<*mut c_void, CuResult>;
     fn launch(&self, f: *mut c_void, grid: [u32; 3], block: [u32; 3],
@@ -96,6 +99,9 @@ pub struct NvidiaLibcuda {
     pub cuMemcpyHtoD_v2: unsafe extern "C" fn(u64, *const c_void, usize) -> CuResult,
     pub cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, u64, usize) -> CuResult,
     pub cuMemcpyDtoD_v2: unsafe extern "C" fn(u64, u64, usize) -> CuResult,
+    pub cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> CuResult,
+    pub cuMemHostGetDevicePointer_v2: unsafe extern "C" fn(*mut u64, *mut c_void, u32) -> CuResult,
+    pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CuResult,
 }
 
 unsafe impl Send for NvidiaLibcuda {}
@@ -131,6 +137,9 @@ impl NvidiaLibcuda {
             cuMemcpyHtoD_v2: f!("cuMemcpyHtoD_v2"),
             cuMemcpyDtoH_v2: f!("cuMemcpyDtoH_v2"),
             cuMemcpyDtoD_v2: f!("cuMemcpyDtoD_v2"),
+            cuMemHostAlloc: f!("cuMemHostAlloc"),
+            cuMemHostGetDevicePointer_v2: f!("cuMemHostGetDevicePointer_v2"),
+            cuMemFreeHost: f!("cuMemFreeHost"),
         })
     }
 }
@@ -173,6 +182,19 @@ impl Backend for NvidiaLibcuda {
     }
     fn d2d(&self, dst: u64, src: u64, bytes: usize) -> CuResult {
         unsafe { (self.cuMemcpyDtoD_v2)(dst, src, bytes) }
+    }
+    fn host_alloc(&self, bytes: usize, flags: u32) -> Result<*mut c_void, CuResult> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let r = unsafe { (self.cuMemHostAlloc)(&mut p, bytes, flags) };
+        if r == CUDA_SUCCESS { Ok(p) } else { Err(r) }
+    }
+    fn host_devptr(&self, host: *mut c_void) -> Result<u64, CuResult> {
+        let mut d: u64 = 0;
+        let r = unsafe { (self.cuMemHostGetDevicePointer_v2)(&mut d, host, 0) };
+        if r == CUDA_SUCCESS { Ok(d) } else { Err(r) }
+    }
+    fn host_free(&self, host: *mut c_void) -> CuResult {
+        unsafe { (self.cuMemFreeHost)(host) }
     }
     fn module_load(&self, image: &[u8]) -> Result<*mut c_void, CuResult> {
         let mut m: *mut c_void = std::ptr::null_mut();
@@ -363,6 +385,28 @@ pub extern "C" fn cuMemcpyDtoH_v2(dst: *mut c_void, src: u64, bytes: usize) -> C
 #[no_mangle]
 pub extern "C" fn cuMemcpyDtoD_v2(dst: u64, src: u64, bytes: usize) -> CuResult {
     match backend() { Ok(b) => b.d2d(dst, src, bytes), Err(e) => e }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostAlloc(p: *mut *mut c_void, bytes: usize, flags: u32) -> CuResult {
+    match backend().and_then(|b| b.host_alloc(bytes, flags).map_err(|e| e)) {
+        Ok(h) => { unsafe { *p = h }; CUDA_SUCCESS }
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemHostGetDevicePointer_v2(d: *mut u64, host: *mut c_void, flags: u32) -> CuResult {
+    let _ = flags;
+    match backend().and_then(|b| b.host_devptr(host).map_err(|e| e)) {
+        Ok(v) => { unsafe { *d = v }; CUDA_SUCCESS }
+        Err(e) => e,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemFreeHost(host: *mut c_void) -> CuResult {
+    match backend() { Ok(b) => b.host_free(host), Err(e) => e }
 }
 
 #[no_mangle]
