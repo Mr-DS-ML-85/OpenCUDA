@@ -214,3 +214,29 @@ kernels and the passing ones now differ in exactly one respect:
 The next experiment is therefore the smallest kernel with both properties: two threads, two distinct
 shared cells, fill-inside-loop, then accumulate and store. That is one kernel and one run away, and
 it is the only structural difference left.
+
+### That hypothesis is also dead (measured)
+
+`oc_tc2`: two threads, **distinct** shared cells, fill **inside** a loop, barrier, accumulate, store
+→ **C[0]=2.0, C[1]=2.0**. Correct.
+
+So "distinct cells + fill-inside-loop" is not the trigger either.
+
+### Where the bisection actually stands
+
+Every isolated behaviour passes. The failure only appears when they are combined inside a kernel with
+**eleven parameters and a multi-level index computation**. That pattern — many single-behaviour probes
+pass, every combination fails — is the signature of a defect in something the probes never vary:
+
+- parameter loading/aliasing when a kernel has 11 params (`m,n,k,lda,ldb,ldc,alpha,beta,...`)
+- the emitter's register allocation across many simultaneously live values
+- or the ordering of `ld.param` against first use in a kernel with large register pressure
+
+One-off probes cannot resolve this, because each new probe re-tests something already known good. The
+method has to change to **instrumenting the real kernel**: write intermediate values (row0, col0, k0,
+one accumulator, one shared read) into a debug buffer at fixed points of `oc_gemm_v2`, and read the
+whole trajectory back in one run instead of 12 separate kernels. That is one experiment that tests
+every intermediate at once, rather than the 14th guess.
+
+Recorded honestly: 14 probes have eliminated hypotheses without finding the cause. The defect is real,
+reproducible, and confined to kernels combining many parameters with tiled shared access.
