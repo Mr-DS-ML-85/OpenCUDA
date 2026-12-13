@@ -76,3 +76,33 @@ workload actually issues, then implement against the recording".
    how callers discover everything else.
 3. `_v2`/`_v3` spellings must be exported explicitly, with tests that call both.
 4. The next measurable artefact is a call recording from a real llama.cpp run on the GT 710.
+
+## 6. Measured call sequence (not estimated)
+
+Method with no code change and no extra tooling: `LD_DEBUG=bindings` makes glibc print each lazy
+symbol binding at its *first call*, so the binding order is the call order.
+
+```
+LD_DEBUG=bindings LD_LIBRARY_PATH=$RT /tmp/tc2 2>&1 \
+  | grep -oE "symbol \`cu[A-Za-z_0-9]+." | sed "s/symbol .//;s/.$//" | uniq
+```
+
+Result for one real kernel run (alloc, upload, load module, launch, sync, download, free):
+
+```
+cuInit            cuModuleLoadData       cuMemAlloc_v2
+cuDeviceGetCount  cuModuleGetFunction    cuMemcpyHtoD_v2
+cuDeviceGetName   cuLaunchKernel         cuMemcpyDtoH_v2
+cuDeviceGetAttribute                     cuMemcpyDtoD_v2
+cuCtxCreate_v2    cuCtxSynchronize       cuMemHostAlloc
+                                         cuMemHostGetDevicePointer_v2
+cuMemFree_v2                             cuMemFreeHost
+```
+
+**17 distinct entry points**, in this order, for the smallest complete workload. The §2 prediction
+of 11 core functions was low: the extras are device enumeration (`GetCount`/`GetName`/
+`GetAttribute`), pinned host memory (`MemHostAlloc`, `MemHostGetDevicePointer_v2`, `MemFreeHost`)
+and device-to-device copy.
+
+That 17 is the measurement-derived floor for an own driver. Any implementation that does not
+provide these seventeen in that order cannot run the workload that produced this list.
