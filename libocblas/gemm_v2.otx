@@ -134,9 +134,10 @@ branch.if p2, skipA
 add.u32 row0, idx -> tmp
 cmp.ge tmp, m -> p2
 branch.if p2, skipA
-mul.u32 cc, lda -> g
-add.u32 g, row0 -> g
-add.u32 g, idx -> g
+add.u32 k0, cc -> tmp
+mul.u32 tmp, lda -> g
+add.u32 row0, idx -> tmp
+add.u32 g, tmp -> g
 mul.wide g, 4 -> off
 add.ptr A, off -> ga
 ld.global.v4 ga -> a0, a1, a2, a3
@@ -184,7 +185,8 @@ cmp.ge tmp, k -> p2
 branch.if p2, skipB
 mul.u32 tmp, 0 -> tmp
 add.u32 k0, idx -> tmp
-mul.u32 cc, ldb -> g
+add.u32 col0, cc -> g
+mul.u32 g, ldb -> g
 add.u32 g, tmp -> g
 mul.wide g, 4 -> off
 add.ptr B, off -> ga

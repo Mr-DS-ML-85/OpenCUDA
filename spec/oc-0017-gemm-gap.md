@@ -323,3 +323,50 @@ product.
 - equal → the addressing is right and the defect is in how `kk` advances within the block
 - not equal → one of the two reads inside the loop differs from the read `accdump` verified,
   which would mean the `kk`-dependent address is wrong even at `kk = 0`
+
+## 21. Two bugs found by reading the code, not by probing
+
+The user's instruction — fix by analysing the codebase — was correct, and it found the
+defect in one pass. `gemm_v2.otx`'s tile fill computed its global index as:
+
+```
+A:  g = cc * lda + row0 + idx          B:  g = cc * ldb + (k0 + idx)
+```
+
+`cc` is the *tile-local* k index. Both indices are missing terms:
+
+| bug | effect |
+|---|---|
+| A fill omits `k0` | every k-iteration re-reads `k = 0..31`, so block 2 accumulates block 1's data again |
+| B fill omits `col0` | every column-block reads the same leftmost 32 columns |
+| B fill had `k0` but A did not | the two operands disagreed about which k they were on |
+
+Corrected to:
+
+```
+A:  g = (k0 + cc) * lda + (row0 + idx)
+B:  g = (col0 + cc) * ldb + (k0 + idx)
+```
+
+Effect on `C[0]` (reference 0.88 at N=64, 1.03 at N=128):
+
+```
+before either fix   2.94 / 3.09
+after A fix         2.94 / 3.09  (B still wrong)
+after both fixes    1.62 / 4.78
+```
+
+Still not correct — 4070 of 4096 wrong at N=64 — but the value has moved toward the
+reference rather than away from it, which is what a real fix looks like.
+
+## 22. Why probing never found this
+
+Fifteen probes and four dedicated dump kernels never touched it, because every one of them
+ran with a **single block** (`grid = 1`, or `ctaid` effectively zero) and, in the dump cases,
+with `k0 = 0`. At `ctaid = (0,0)` and `k0 = 0` the missing terms are exactly zero, so the
+bug is invisible by construction. The dump kernel proved the fill correct *for the
+configuration it ran in*, which was the one configuration where the code was correct.
+
+The lesson is not "probe less" — it is that a probe must vary the dimensions the code
+indexes over. A test that pins every block and k offset to zero cannot fail on block or k
+arithmetic.
