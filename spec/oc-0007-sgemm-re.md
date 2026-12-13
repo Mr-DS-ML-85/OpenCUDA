@@ -196,3 +196,21 @@ store.f32 C, acc                ; expect 2.0
 If this stores 2.0, the defect needs shared memory present. If it stores 0.0, the defect is in
 `add.f32` accumulation and has nothing to do with tiling — which would make every tiled attempt above
 a red herring, and explain why none of the shared-memory probes ever implicated shared memory.
+
+### Two suspects eliminated (measured, not argued)
+
+| experiment | kernel | result |
+|---|---|---|
+| two `add.f32` updates to one accumulator, **no shared memory** | `oc_acc3` | ✅ **2.0** — accumulation itself is correct |
+| shared write → `bar.sync` → read → accumulate, **inside a loop**, 64 threads | `oc_bar` | ✅ **2.0** — barrier-in-loop and shared-access-in-loop are correct |
+
+So neither accumulation nor `bar.sync` inside a loop is the trigger. Combined with §7, the failing
+kernels and the passing ones now differ in exactly one respect:
+
+- **passing**: every thread writes the *same* shared cell (`oc_bar`), or writes distinct cells with
+  **no** loop (`oc_shdump`), or reads a tile that was filled **once** (`oc_ti`, `oc_walk2`)
+- **failing**: threads write distinct shared cells **and** the fill happens inside the k-loop
+
+The next experiment is therefore the smallest kernel with both properties: two threads, two distinct
+shared cells, fill-inside-loop, then accumulate and store. That is one kernel and one run away, and
+it is the only structural difference left.
