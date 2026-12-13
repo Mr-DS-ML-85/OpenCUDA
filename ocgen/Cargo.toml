@@ -1,0 +1,17 @@
+[package]
+name = "ocgen"
+version = "0.1.0"
+edition = "2021"
+description = "ocgen — pure-Rust PTX emitter (replaces nvcc/cicc/clang/LLVM)"
+license = "GPL-3.0-or-later"
+
+# ZERO dependencies. No clang, no LLVM, no CUDA toolkit, no crates.
+[dependencies]
+
+[lib]
+name = "ocgen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ocgen"
+path = "src/main.rs"

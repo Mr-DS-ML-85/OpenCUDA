@@ -1,0 +1,14 @@
+[package]
+name = "open-furylibcuda"
+version = "0.1.0"
+edition = "2021"
+description = "open-furylibcuda — OpenCUDA driver-API runtime — clean-room, pluggable backend"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "open_furylibcuda"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          rustc --version || (curl -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env")
+          cargo --version
+
+      - name: build workspace (zero dependencies expected)
+        run: cargo build --workspace --release
+
+      - name: unit tests
+        run: cargo test --workspace
+
+      - name: assert no third-party crates
+        run: |
+          for f in Cargo.lock; do
+            n=$(grep -c '^name = ' "$f")
+            echo "workspace lock entries: $n"
+            # members only: ocgen ocmc open-furylibcuda ocring ocdrm
+            test "$n" -le 5 || { echo "::error::unexpected external dependencies in Cargo.lock"; exit 1; }
+          done
+
+      - name: .otx -> PTX (our ISA, our backend)
+        run: |
+          ./target/release/ocgen otx vadd > /tmp/v.otx
+          ./target/release/ocgen compile /tmp/v.otx -o /tmp/v.ptx
+          grep -q '.visible .entry vadd' /tmp/v.ptx
+          grep -q 'st.global.f32' /tmp/v.ptx
+          echo "PTX emitted OK"
+
+      - name: .oc container round-trip
+        run: |
+          ./target/release/ocmc pack /tmp/v.otx -o /tmp/v.oc
+          ./target/release/ocmc inspect /tmp/v.oc | tee /tmp/inspect.txt
+          grep -q 'valid .oc v1' /tmp/inspect.txt
+          grep -q '.otx' /tmp/inspect.txt
+
+      - name: submission ring throughput
+        run: ./target/release/ocring-bench
+
+      - name: DRM probe (informational, no GPU needed)
+        run: ./target/release/ocdrm-probe || true
+
+  # Hardware-dependent checks (L4-L6) cannot run on hosted runners:
+  # no GPU, no vendor driver, no libcuda. They are verified on real hardware and
+  # recorded in STATUS.md / spec/. Do not fake them here.

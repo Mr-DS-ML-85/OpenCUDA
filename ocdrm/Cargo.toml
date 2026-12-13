@@ -1,0 +1,12 @@
+[package]
+name = "ocdrm"
+version = "0.1.0"
+edition = "2021"
+description = "ocdrm — direct DRM device probe (entry point to L10 open driver backend)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[[bin]]
+name = "ocdrm-probe"
+path = "src/main.rs"

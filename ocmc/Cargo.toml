@@ -1,0 +1,17 @@
+[package]
+name = "ocmc"
+version = "0.1.0"
+edition = "2021"
+description = "OpenCUDA .oc container toolchain — clean-room"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "ocmc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ocmc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2

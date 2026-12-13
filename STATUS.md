@@ -1,0 +1,44 @@
+# OpenCUDA — component status (the honest table)
+
+**Read this before the README.** "Implemented" and "verified" are different claims. Each row states
+exactly what has been proven, on what hardware, and what is still a placeholder.
+
+Legend: ✅ verified on hardware · 🔨 real but unverified on this target · 🧱 interface only / stub ·
+⬜ not started
+
+---
+
+## Components
+
+| component | claim | evidence | honest status |
+|---|---|---|---|
+| `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD` | 🔨 **correct but naive**: 16×16 tiled SIMT kernel, no quantised path, no tuning, ~1 GFLOP/s class. It fixes *availability*, not *speed*. |
+| `ocgen` | emits PTX from our own `.otx` ISA | `ptxas` accepts output (exit 0); kernel executes and computes `c[i]=a[i]+b[i]` correctly on RTX 4060 | 🔨 **two kernels only** (`vadd`, `scale`). No control flow beyond one branch, no shared memory, no vectors, no atomics. |
+| `ocmc` | `.oc` container with integrity | round-trip + CRC corruption detection, 3 tests | ✅ container works. 🧱 manifest is informational only; no signature/provenance verification. |
+| `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **single backend** (`libcuda` via dlopen). Errors not fully mapped, no streams/events/graphs, no error-string API. |
+| `ocring` | user-space submission ring | 5 tests; measured 2.1 ns push / 3.5 ns submit | 🧱 **doorbell is a mock atomic store.** Real MMIO doorbell and device consumer require L10a/L10b. Do not quote 338× as a real result. |
+| `ocdrm` | direct DRM UAPI probe | enumerated `amdgpu` + `nvidia-drm` nodes, caps, nouveau param rejection | ✅ read-only probe only. |
+
+## Reverse engineering coverage
+
+| subsystem | RE depth | note |
+|---|---|---|
+| `cuBLAS` / `cuBLASLt` | **deep** | arch gate, SASS/PTX censuses, dispatch behaviour, interposition experiment with positive control |
+| `libcuda.so` | **interface only** | we call it; we have not reverse-engineered it |
+| `libnvidia-gpucomp` (130 MB) | none | the real PTX→SASS compiler; the largest target and untouched |
+| `nvcuvid`, `encode`, `glcore`, `eglcore`, `glvkspirv`, NVML, `nvidiactl` ABI | none | see `spec/ecosystem-re-coverage.md` (~6 % overall) |
+
+## What is NOT built
+
+- quantised GEMM (Q4_K/Q6_K/TQ) — the only thing that matters for real LLM speed
+- any performance work; no benchmark against cuBLAS exists yet
+- streams, events, graphs, streams-ordered allocator
+- persistent kernels (`ocsched`), slab allocator (`ocalloc`), fence sync (`ocstream`) — **specified only**
+- nouveau or `nvidiactl` backend (L10a / L10b)
+- SASS encoder (L11)
+
+## Rule
+
+A component moves from 🧱 to 🔨 only when a test on real hardware passes, and from 🔨 to ✅ only when
+its *performance* is measured against the vendor equivalent. No component is ✅ today except the
+container format and the DRM probe.
