@@ -148,3 +148,37 @@ persisted; the three Evidence records below were captured before the drop and ar
 The open question when the session ended is a single one: **how many of the 104 are `cudaGraph*`
 versus `cudaGraphics*`.** It is one search plus a prefix filter, and it is the last thing needed
 before the graph family can be specified for the clean team.
+
+## 8. Graph family separated — 91 `cudaGraph*` and 13 `cudaGraphics*`
+
+Doing the prefix separation matters because `^cudaGraph` also matches `cudaGraphics`. Plain `nm`,
+no MCP layer, on the same file:
+
+| measure | value |
+|---|---:|
+| dynamic symbols, defined | **445** |
+| names matching `^cudaGraph` | **104** |
+| of which `^cudaGraphics` | **13** |
+| **true `cudaGraph*`** | **91** |
+| `cudaGraphics*` | **13** |
+
+So the earlier "104 graph functions" was **two families added together**, exactly as predicted in §5,
+and the real graph count is **91**.
+
+`cudaGraph*` sample, names recovered from the dynamic symbol table:
+`cudaGraphAddChildGraphNode`, `cudaGraphAddDependencies`, `cudaGraphAddEmptyNode`,
+`cudaGraphAddEventRecordNode`, `cudaGraphAddEventWaitNode`,
+`cudaGraphAddExternalSemaphoresSignalNode`.
+
+This confirms `spec/oc-0013`'s measurement from the other direction: **91 graph procedures is 20 % of
+445 dynamic symbols** — a fifth of the runtime's public surface is graph machinery. For llama.cpp's
+actual requirement that reduces to the handful in `oc-0013` (`ExecUpdate`, `Launch`, `Instantiate`,
+plus the capture trio), which is why the clean-room implementation can be small while the coverage
+statement stays honest.
+
+### Method note — the MCP layer cost, the plain tool paid
+
+The same number took three failed REA-style calls (schema mismatches, then the server dropping) and
+one `nm` invocation. For **symbol tables**, `nm -D` is the right instrument: it is exact, instant, and
+has no transport. REA/Hopper earn their place for **disassembly and call relationships**, not for
+listing exported names. Recorded so the next session does not repeat the detour.
