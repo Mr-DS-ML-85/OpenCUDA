@@ -442,6 +442,25 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
     const float a = alpha ? *(const float *)alpha : 1.0f;
     const float b = beta ? *(const float *)beta : 0.0f;
 
+    // One transfer per operand instead of three per batch. The whole batched span is
+    // copied once, then indexed with absolute offsets, so a 64-batch transform costs
+    // the same number of copies as a single matrix.
+    const size_t aspan = (an && Adesc->batch_count > 1)
+        ? (size_t)(Adesc->batch_count - 1) * (size_t)Adesc->stride_batch + an : an;
+    const size_t bspan = (bn && Bdesc->batch_count > 1)
+        ? (size_t)(Bdesc->batch_count - 1) * (size_t)Bdesc->stride_batch + bn : bn;
+    const size_t cspan = (nb > 1)
+        ? (size_t)(nb - 1) * (size_t)Cdesc->stride_batch + cn : cn;
+    float *as = an ? (float *)malloc(aspan * sizeof(float)) : NULL;
+    float *bs = bn ? (float *)malloc(bspan * sizeof(float)) : NULL;
+    float *cs = (float *)malloc(cspan * sizeof(float));
+    if ((an && !as) || (bn && !bs) || !cs) {
+        free(ah); free(bh); free(ch); free(as); free(bs); free(cs);
+        return CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    if (an && oc_d2h(as, (oc_devptr)(uintptr_t)A, aspan * sizeof(float)) != 0) goto fail2;
+    if (bn && oc_d2h(bs, (oc_devptr)(uintptr_t)B, bspan * sizeof(float)) != 0) goto fail2;
+
     for (int batch = 0; batch < nb; batch++) {
         // A and B only advance when they are themselves batched; a batch_count of 1
         // means the same matrix is reused for every batch (standard broadcast).
@@ -449,32 +468,30 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
         const size_t boff = (use_b && Bdesc->batch_count > 1) ? (size_t)batch * (size_t)Bdesc->stride_batch : 0;
         const size_t coff = (nb > 1) ? (size_t)batch * (size_t)Cdesc->stride_batch : 0;
 
-        if (an && oc_d2h(ah, (oc_devptr)(uintptr_t)A + aoff * sizeof(float), an * sizeof(float)) != 0) goto fail;
-        if (bn && oc_d2h(bh, (oc_devptr)(uintptr_t)B + boff * sizeof(float), bn * sizeof(float)) != 0) goto fail;
-
         for (uint64_t c = 0; c < Cn; c++) {
             for (uint64_t r = 0; r < R; r++) {
                 float acc = 0.0f;
                 if (A) {
                     const uint64_t ar = tdesc->transa == CUBLAS_OP_N ? r : c;
                     const uint64_t ac = tdesc->transa == CUBLAS_OP_N ? c : r;
-                    acc += a * ah[elem_at(Adesc, ar, ac)];
+                    acc += a * as[aoff + elem_at(Adesc, ar, ac)];
                 }
                 if (use_b) {
                     const uint64_t br = tdesc->transb == CUBLAS_OP_N ? r : c;
                     const uint64_t bc = tdesc->transb == CUBLAS_OP_N ? c : r;
-                    acc += b * bh[elem_at(Bdesc, br, bc)];
+                    acc += b * bs[boff + elem_at(Bdesc, br, bc)];
                 }
-                ch[elem_at(Cdesc, r, c)] = acc;
+                cs[coff + elem_at(Cdesc, r, c)] = acc;
             }
         }
-
-        if (oc_h2d((oc_devptr)(uintptr_t)C + coff * sizeof(float), ch, cn * sizeof(float)) != 0) goto fail;
     }
 
-    free(ah); free(bh); free(ch);
+    if (oc_h2d((oc_devptr)(uintptr_t)C, cs, cspan * sizeof(float)) != 0) goto fail2;
+    free(ah); free(bh); free(ch); free(as); free(bs); free(cs);
     return CUBLAS_STATUS_SUCCESS;
 
+fail2:
+    free(as); free(bs); free(cs);
 fail:
     free(ah); free(bh); free(ch);
     return CUBLAS_STATUS_EXECUTION_FAILED;
