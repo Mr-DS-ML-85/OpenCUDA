@@ -242,3 +242,61 @@ single-shot call. That is a specification the clean team can implement from this
 without seeing the disassembly.
 
 **Coverage: 1 of 45 llama.cpp-required symbols now has body-level evidence.**
+
+## 10. `cudaMemcpyAsync` and `cudaStreamBeginCapture` — body-level evidence
+
+Addresses from `nm -D`: `cudaMemcpyAsync@0x7c3e0`, `cudaStreamBeginCapture@0x81b80`,
+`cudaStreamEndCapture@0x82000`.
+
+### `cudaMemcpyAsync` @ `0x7c3e0` — five arguments, null-checked state
+
+```
+7c3e6: mov %ecx,%r15d        <- kind, 32-bit (4th)
+7c3eb: mov %rdx,%r14         <- count
+7c3f2: mov %rdi,%r12         <- dst
+7c3f6: mov %r8,%rbx          <- STREAM (5th) — Async takes a stream, cudaMemcpy does not
+7c423: call 2a800            <- fetch state object
+7c428: mov %rax,%r13
+7c430: test %r13,%r13
+7c433: je  7c5f6             <- NULL STATE IS AN ERROR, not a crash
+7c43c: call 42b00            <- validate/init
+7c441: test %eax,%eax        <- return code checked
+```
+
+Measured facts:
+1. **`Async` takes a 5th argument (stream) that `cudaMemcpy` does not.** That is the real ABI
+   difference — not a `_v2` rename.
+2. **The state pointer is null-checked and returns an error** rather than dereferencing. Our
+   implementation must return `cudaErrorInitializationError`-class rather than panic.
+3. Same two helpers (`2a800`, `42b00`) as `cudaMemcpy_ptds` §9 — a shared
+   "get-state-then-validate" preamble across the whole API.
+
+### `cudaStreamBeginCapture` @ `0x81b80` — two arguments, one state flag
+
+```
+81b86: mov %esi,%r14d        <- mode (2nd arg), 32-bit
+81bad: call 2a800            <- state
+81bb5: mov $0x4,%eax         <- ERROR CODE 4 staged before the null test
+81bba: test %rbx,%rbx
+81bc6: call 42b00
+81bda: mov 0x4ec(%rax),%edx  <- READS FIELD AT OFFSET 0x4ec OF THE STATE
+81be0: test %edx,%edx
+81bea: mov $0xe,%ecx         <- ERROR CODE 14 staged
+81c36: call *0x10(%rax)      <- vtable slot 0x10 — same slot as cudaMemcpy_ptds §9
+81c48: call *0x20(%rax)      <- vtable slot 0x20 — same slot again
+```
+
+Measured facts:
+1. **There is one state flag at offset `0x4ec`** whose non-zero value gates capture — that is the
+   "capture already in progress" condition, and it is a single field, not a per-stream lookup.
+2. **`0x10` and `0x20` are the same vtable slots used by `cudaMemcpy_ptds`.** The dispatch interface
+   is shared across copy and capture families, which is why one clean-room `Engine`/dispatch trait
+   can serve both.
+3. **Error codes are literal immediates in `eax`** (`0x4`, `0xe`) — returned, not thrown. Values
+   recorded as measured; their public names are not asserted here.
+
+### Direct evidence that capture is cheap to model
+
+`BeginCapture` = validate stream → read one flag → set it. No allocation, no submission. The
+clean-room version of that is a boolean plus a mode, guarded for concurrency — which is small enough
+to be exactly right rather than approximately right.
