@@ -402,3 +402,52 @@ confirmation from this table (§8 confirmed 209 and 300).
 Resolve all 17 exports' `.data` pointers to their implementations — a table of 17 addresses, each
 readable directly from the file. That is the true minimal implementation set, and unlike the call graph
 it is reachable by static reading alone.
+
+## 10. The 17 minimal-path implementations, resolved from the file
+
+Following §9's method — read the `.data` pointer at each stub's `call *0xN(%rip)` site — all 17
+minimal-path bindings resolve to concrete implementations. Full table in
+**`spec/re/libcuda-minpath.txt`**.
+
+| export | via slot | implementation |
+|---|---|---:|
+| `cuMemAlloc_v2` | `0x0604d3f8` | `0x3e3570` |
+| `cuMemFree_v2` | `0x0604d408` | `0x3e3c90` |
+| `cuMemcpyHtoD_v2` | `0x0604d500` | `0x44eee0` |
+| `cuMemcpyDtoH_v2` | `0x0604d510` | `0x44f140` |
+| `cuMemcpyDtoD_v2` | `0x0604d520` | `0x44f3a0` |
+| `cuLaunchKernel` | `0x0604d5f8` | `0x458c00` |
+| `cuModuleLoadData` | `0x0604ccf8` | `0x3ddc00` |
+| `cuModuleGetFunction` | `0x0604cd18` | `0x3de5a0` |
+| `cuCtxCreate_v2` | `0x0604d3b8` | `0x43d780` |
+| … 8 more in the file | | |
+
+**17 of 17 resolved.** Note the slots are contiguous in `.data` (`0x604cc68`…`0x604d5f8`), so the
+implementation pointers form one array — the driver's own dispatch table, laid out by the linker.
+
+### What this is worth
+
+| before §9 | now |
+|---|---|
+| "the driver's work is in a 22 MB unlabelled region" | **17 named addresses**, each statically recoverable |
+| "a call graph finds nothing" | the graph is a pointer table, and it is in the file |
+| "the internal mass is unknown" | the minimal-path entries into it are identified |
+
+This is the point where binary #3 stops being inventory and becomes usable: a native backend has **17
+specific functions** to reproduce, and their addresses are known without executing anything.
+
+### Honest limits
+
+- The implementations are **located, not understood**. Nothing here says what any of the 17 does
+  beyond its name.
+- The remaining 749 exports' slots were not resolved; only the minimal path was, because that is the
+  set a backend must match.
+- The 5 628 discovered internal entries (§6) are still unnamed; the 17 are entry points *into* that
+  mass, not a partition of it.
+
+### Next
+
+Read the three smallest implementations first — `cuDeviceGetCount` (`0x3ced80`),
+`cuDeviceGetName` (`0x3cf030`), `cuCtxSynchronize` (`0x3dbbe0`) — because they are the least likely to
+depend on GPU hardware, and therefore the ones a clean-room driver can be validated against before any
+submission path exists.
