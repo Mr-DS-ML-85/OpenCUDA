@@ -71,3 +71,55 @@ Everything in this file is *evidence*: a name, an address, an evidence id, a cou
 implements `libocudart` from these facts and the external C ABI, never from decompiled output. When
 this document starts containing pseudo-C, the clean-room property is broken and the section must be
 moved to a separate dirty-team file.
+
+## 5. Family census — measured by `search_procedures`, not by export lists
+
+Three counts against the same Evidence subject (`libcudart.so.13.1.80`, sha256 `9955aa41…`):
+
+| pattern | matches | sample |
+|---|---:|---|
+| `cudaStream` | **42** | `cudaStreamCreate@0x51e40`, `cudaStreamCreateWithFlags@0x52020`, `cudaStreamCreateWithPriority@0x52220` |
+| `cudaGraph` (also matches `cudaGraphics*`) | **104** | `cudaGraphicsUnregisterResource@0x657b0`, `cudaGraphicsMapResources@0x65b90` |
+| `_v2` | **1** | `cudaGraphConditionalHandleCreate_v2@0x75780` |
+
+### The `_v2` trap does not apply to `libcudart` — and that is a real simplification
+
+`spec/oc-0012` documented that in **`libcuda`**, `cuMemAlloc` and `cuMemAlloc_v2` take **different
+argument widths**, so a shim that exports one spelling for the other corrupts the stack. That was a
+serious, general-looking hazard.
+
+Measured here: **`libcudart` contains exactly one `_v2` procedure in 2113.** So for the runtime the
+versioned-twin hazard is effectively **absent** — `cudaMemcpy` has no `cudaMemcpy_v2` competing with
+it. The `_v2` discipline is required for `libocuda` (the driver API), and **not** for
+`libocudart`. Getting this wrong in either direction costs a stack corruption in one case and
+unnecessary complexity in the other.
+
+### `cudaGraphics*` is a distinct family that shares the prefix
+
+The 104 count is not "104 graph functions". `cudaGraphics*` (interop with D3D/OpenGL/Vulkan
+resources) matches the same prefix and is a **different subsystem** from `cudaGraph*` (stream
+capture and graph execution). Any census that greps `cudaGraph` and reports 104 has merged two
+families. The clean team needs them separated:
+
+- `cudaGraph*` — capture, instantiate, launch, exec update (`spec/oc-0013`: 24 % of exports,
+  on llama.cpp's real path)
+- `cudaGraphics*` — external-resource interop; **not** used by llama.cpp, lowest priority
+
+### Stream family detail
+
+42 `cudaStream*` procedures at addresses `0x51e40`, `0x52020`, `0x52220` — again dense and
+sequential, ~480 bytes apart, the same thunk pattern as `cudaMemcpy`. `cudaStreamCreate*` forwards;
+the implementation is behind it.
+
+## 6. Updated coverage
+
+| family | procedures found | llama.cpp needs |
+|---|---:|---|
+| `cudaStream*` | 42 | `Create`, `CreateWithPriority`, `Destroy`, `Synchronize`, `GetPriority`, `Query`, `WaitEvent`, `BeginCapture`, `EndCapture`, `IsCapturing` |
+| `cudaGraph*` | (subset of 104, not yet separated) | `ExecUpdate`, `Launch`, `Instantiate`, + `cudaGraphExecUpdate` |
+| `cudaMemcpy*` | 11+ | `cudaMemcpyAsync`, `cudaMemcpy` |
+| `_v2` | 1 | none |
+
+**Separating `cudaGraph*` from `cudaGraphics*` is the next single measurement** — it turns a
+misleading 104 into the real graph count, and that number is what `libocudart`'s graph support must
+match.
