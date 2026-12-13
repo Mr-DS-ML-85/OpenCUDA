@@ -176,3 +176,84 @@ and "unread".
    smallest subgraph a native backend must reproduce.
 3. Whether `+0x220`'s array belongs to a device or a context object, which decides where our own block
    tracker lives.
+
+## 7. The other two hot internals, read
+
+### `0x609350` (23 934 calls) — dynamic-array growth with an inline-buffer sentinel
+
+```
+609351: lea -0x286e8(%rip),%rdx    # 0x5e0c70   a static address — the SENTINEL
+609367: mov 0x14(%rdi),%eax         object + 0x14  = element COUNT
+60936a: mov (%rdi),%rdi             object + 0x00  = data pointer
+60936d: lea 0x1(%rax),%ebx
+609370: sar $1,%ebx
+609372: add %eax,%ebx               ebx = count + ((count+1)>>1)   -> 1.5x growth
+609377: cmp %esi,%ebx
+609379: cmovl %esi,%ebx             never below the REQUESTED size
+60937c: mov 0x18(%rax),%rax         parent + 0x18
+609387: cmp %rdx,%rax
+60938a: jne 609468                  data pointer != sentinel -> already heap, reuse path
+609383: shl $0x5,%rsi               requested * 32   -> 32-byte elements
+609390: add $0x8,%rsi               + 8 header bytes
+609394: cmp $0x10,%rsi
+60939d: cmovb %rax,%rsi             floor of 16 bytes
+6093a1: call 5e0860                 allocate
+```
+
+Read together this is textbook **`std::vector`-style growth**:
+
+| measured | meaning |
+|---|---|
+| element size | **32 bytes** (`shl $0x5`) |
+| growth policy | **`count + ((count+1)>>1)`** — 1.5×, not 2× |
+| requested-size floor | `cmovl` keeps the caller's request when larger |
+| allocation floor | 16 bytes total including an 8-byte header |
+| inline-buffer test | compares the data pointer against the **static address `0x5e0c70`** |
+
+That last row is the distinctive one: an **inline / small-buffer sentinel**. The object's data pointer
+equals a static address until it outgrows the inline capacity, which is why 23 934 sites call this one
+function — every dynamic array in the driver grows through it.
+
+**Recorded reading:** growth-of-a-32-byte-element-array with SSO. Certain parts: element size, 1.5×
+policy, the sentinel comparison, the 16-byte floor. Uncertain: whether the 8-byte prefix is a length, a
+capacity or a guard.
+
+### `0x1853b50` (21 618 calls) — predicate-gated tail call
+
+```
+1853b5e: call e00070           test
+1853b63: test %al,%al
+1853b65: je   1853b80          false -> alternate path
+1853b67: mov %r13d,%esi        restore args
+1853b6a: mov %r12,%rdi
+1853b6f: pop %r13 ; pop %r12   unwind OUR frame before the tail call
+```
+
+A thin predicate wrapper: it saves two arguments, asks `e00070` a yes/no question, and on `true` unwinds
+its own frame **before** continuing — a tail call. Its 21 618 call sites therefore mostly cost one
+predicate test plus a jump, which is why a wrapper of a dozen instructions ranks third in call
+frequency.
+
+### What the top three share
+
+| entry | role | why it is hot |
+|---|---|---|
+| `0x963db0` | 64-byte block-bitmap range op | every residency/dirty update |
+| `0x609350` | 1.5×-growth dynamic array | every growing container |
+| `0x1853b50` | predicate-gated tail call | cheap, used everywhere |
+
+These are **infrastructure**, not CUDA semantics: a block tracker, a vector, and a dispatch shim. That
+is itself the finding — the driver's hottest code is generic runtime machinery, so none of the top three
+is a candidate for a clean-room reimplementation's *CUDA* layer. They matter as evidence about how the
+driver is built, not as behaviour `openlibcuda` must reproduce.
+
+### Revised reachability estimate
+
+| | before §6 | now |
+|---|---|---|
+| internal entries known | 0 | **5 628** |
+| hot entries identified | 0 | **3** |
+| character of the internal mass | unknown | **generic infrastructure over a device layer** |
+
+The next question is therefore sharper: not "what is in the 22 MB" but **"which of the 5 628 entries do
+the 17 minimal-path bindings actually reach?"** That is a graph query over data now on disk.
