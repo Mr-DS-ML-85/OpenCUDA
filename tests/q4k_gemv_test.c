@@ -1,14 +1,13 @@
 // GPU Q4_K matvec vs a CPU reference that uses the SAME decoder.
-// Checks the kernel (nibble order, sub-block indexing, reduction), while
-// tests/q4k_oracle.c independently checks the decoder itself against ggml.
-#include <cstdio>
-#include <cstdlib>
-#include <cmath>
-#include <cuda_runtime.h>
+// Plain C + our own runtime: no <cuda_runtime.h>, no cudaMalloc, no cudaMemcpy.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "ocrt.h"
 #include "ocquant.h"
 
-extern "C" int oc_q4k_matvec(const void *W, const float *x, float *y,
-                             int rows, int nb, int threads);
+int oc_q4k_matvec(uint64_t W, uint64_t x, uint64_t y, int rows, int nb, int threads);
 
 static uint32_t s = 0xC0FFEEu;
 static uint32_t rnd(void) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
@@ -20,7 +19,7 @@ int main(void) {
 
     oc_q4k_block *hW = (oc_q4k_block *)malloc(nblk * sizeof(oc_q4k_block));
     for (size_t i = 0; i < nblk; i++) {
-        hW[i].d    = (uint16_t)(0x2c00 + (rnd() % 0x300));  // small positive f16 scales
+        hW[i].d    = (uint16_t)(0x2c00 + (rnd() % 0x300));
         hW[i].dmin = (uint16_t)(0x2400 + (rnd() % 0x200));
         for (int j = 0; j < 12; j++)  hW[i].scales[j] = (uint8_t)(rnd() & 0xFF);
         for (int j = 0; j < 128; j++) hW[i].qs[j]     = (uint8_t)(rnd() & 0xFF);
@@ -28,41 +27,39 @@ int main(void) {
     float *x = (float *)malloc(cols * sizeof(float));
     for (int i = 0; i < cols; i++) x[i] = frnd();
 
-    // ---- CPU reference (double accumulation) ----
     double *ref = (double *)calloc(rows, sizeof(double));
     float *tmp = (float *)malloc(OC_QK_K * sizeof(float));
-    for (int r = 0; r < rows; r++) {
+    for (int r = 0; r < rows; r++)
         for (int b = 0; b < nb; b++) {
             oc_q4k_dequant(&hW[r * nb + b], tmp);
             for (int i = 0; i < OC_QK_K; i++) ref[r] += (double)tmp[i] * (double)x[b * OC_QK_K + i];
         }
-    }
 
-    // ---- GPU ----
-    oc_q4k_block *dW = NULL; float *dx = NULL, *dy = NULL;
-    cudaMalloc(&dW, nblk * sizeof(oc_q4k_block));
-    cudaMalloc(&dx, cols * sizeof(float));
-    cudaMalloc(&dy, rows * sizeof(float));
-    cudaMemcpy(dW, hW, nblk * sizeof(oc_q4k_block), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x, cols * sizeof(float), cudaMemcpyHostToDevice);
+    if (oc_init()) { printf("runtime: %s\n", oc_last_error()); return 1; }
+    oc_devptr dW, dx, dy;
+    oc_alloc(&dW, nblk * sizeof(oc_q4k_block));
+    oc_alloc(&dx, cols * sizeof(float));
+    oc_alloc(&dy, rows * sizeof(float));
+    oc_h2d(dW, hW, nblk * sizeof(oc_q4k_block));
+    oc_h2d(dx, x, cols * sizeof(float));
     int rc = oc_q4k_matvec(dW, dx, dy, rows, nb, 256);
     float *got = (float *)malloc(rows * sizeof(float));
-    cudaMemcpy(got, dy, rows * sizeof(float), cudaMemcpyDeviceToHost);
+    oc_d2h(got, dy, rows * sizeof(float));
 
-    int bad = 0;
-    double worst = 0.0;
+    int bad = 0; double worst = 0.0;
     for (int r = 0; r < rows; r++) {
         double denom = fabs(ref[r]) > 1e-12 ? fabs(ref[r]) : 1.0;
         double err = fabs((double)got[r] - ref[r]) / denom;
         if (err > worst) worst = err;
-        if (err > 1e-5) { bad++; printf("  row %d: gpu %.8f  ref %.8f  rel %.3e\n", r, got[r], ref[r], err); }
+        if (err > 1e-5) { bad++; printf("  row %d: gpu %.8f ref %.8f rel %.3e\n", r, got[r], ref[r], err); }
     }
     printf("  rows=%d cols=%d blocks=%zu\n", rows, cols, nblk);
     printf("  gpu[0]=%.8f  cpu[0]=%.8f\n", got[0], ref[0]);
     printf("  worst relative error: %.3e\n", worst);
     printf("\nRESULT: %s\n", (rc == 0 && bad == 0) ? "PASS (Q4_K matvec matches CPU reference)" : "FAIL");
+    if (rc) printf("  runtime error: %s\n", oc_last_error());
 
     free(hW); free(x); free(ref); free(tmp); free(got);
-    cudaFree(dW); cudaFree(dx); cudaFree(dy);
+    oc_free(dW); oc_free(dx); oc_free(dy);
     return bad == 0 && rc == 0 ? 0 : 1;
 }

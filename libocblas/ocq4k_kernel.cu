@@ -1,18 +1,18 @@
-// Q4_K quantised matrix-vector product — the op that dominates batch-1 LLM decode.
+// Q4_K matvec — DEVICE CODE ONLY.
 //
-//   y[row] = sum_i dequant(W[row][i]) * x[i]
+// No includes from NVIDIA. __global__ and threadIdx are compiler builtins, not
+// library types, so a kernel definition needs no header at all. This file is
+// compiled to PTX by nvcc acting purely as an assembler (see tests/build_q4k.sh);
+// the host side loads that PTX through our own runtime and never links libcudart.
 //
-// The weights never get dequantised into a temporary buffer: each 32-weight
-// sub-block is unpacked straight into the dot product, so peak working set is a
-// register, not a 256-float array (which would spill to local memory on sm_35).
+// The entries are `extern "C"`: nvcc compiles this file as C++, and a mangled
+// symbol name cannot be found by oc_module_fn(), which looks up a plain string.
 //
 // Written from spec/oc-0004-q4k-format.md; decoder verified bit-exactly against a
-// black-box oracle (tests/q4k_oracle.c), and this kernel is checked against a CPU
-// reference in tests/q4k_gemv_test.cu.
+// black-box oracle, kernel verified against a CPU reference.
 #include "ocquant.h"
-#include <cuda_runtime.h>
 
-__global__ void oc_q4k_matvec_kernel(const oc_q4k_block *__restrict__ W,
+extern "C" __global__ void oc_q4k_matvec_kernel(const oc_q4k_block *__restrict__ W,
                                      const float *__restrict__ x,
                                      float *__restrict__ y,
                                      int rows, int nb) {
@@ -69,11 +69,20 @@ __global__ void oc_q4k_matvec_kernel(const oc_q4k_block *__restrict__ W,
     if (tid == 0) y[row] = red[0];
 }
 
-// C ABI, matching the libocblas style: plain pointers, int status.
-extern "C" int oc_q4k_matvec(const void *W, const float *x, float *y,
-                             int rows, int nb, int threads) {
-    if (!W || !x || !y || rows <= 0 || nb <= 0) return 1;
-    if (threads <= 0 || threads > 256) threads = 256;
-    oc_q4k_matvec_kernel<<<rows, threads>>>((const oc_q4k_block *)W, x, y, rows, nb);
-    return (int)cudaDeviceSynchronize();
+
+// fp32 reference for the benchmark: same reduction, no decode work.
+extern "C" __global__ void oc_fp32_matvec_kernel(const float *__restrict__ W, const float *__restrict__ x,
+                                      float *__restrict__ y, int rows, int cols) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const float *wr = W + (size_t)row * cols;
+    float acc = 0.f;
+    for (int i = tid; i < cols; i += blockDim.x) acc += wr[i] * x[i];
+    __shared__ float red[256];
+    red[tid] = acc;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) y[row] = red[0];
 }

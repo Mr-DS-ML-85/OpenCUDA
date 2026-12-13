@@ -1,0 +1,130 @@
+// ocrt.c — implementation of ocrt.h on top of our own runtime.
+//
+// The only external symbols are the ones exported by libopen_furylibcuda.so,
+// which is our clean-room Rust runtime. It reaches the GPU through libcuda.so.1,
+// the one binary driver interface that cannot be replaced without our own kernel
+// driver (see spec/l10-open-driver-findings.md).
+//
+// Deliberately absent: libcudart. Nothing here needs it, and a binary that links
+// it has not really left NVIDIA's user-space stack.
+#define _POSIX_C_SOURCE 199309L
+#include "ocrt.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+// ---- our runtime's exported ABI (declared by us, not by a vendor header) ----
+extern int cuInit(unsigned flags);
+extern int cuDeviceGetCount(int *count);
+extern int cuCtxCreate_v2(void **ctx, unsigned flags, int dev);
+extern int cuMemAlloc_v2(uint64_t *ptr, size_t bytes);
+extern int cuMemFree_v2(uint64_t ptr);
+extern int cuMemcpyHtoD_v2(uint64_t dst, const void *src, size_t bytes);
+extern int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t bytes);
+extern int ocModuleLoad(void **module, const void *image, size_t len);
+extern int ocModuleGetFunction(void **f, void *module, const char *name);
+extern int ocLaunch(void *f, unsigned gx, unsigned gy, unsigned gz,
+                    unsigned bx, unsigned by, unsigned bz,
+                    unsigned shared, void **args);
+extern int ocSync(void);
+extern const char *ocVersion(void);
+extern const char *ocBackendName(void);
+
+static char g_err[192];
+static int  g_ready;
+
+static int fail(const char *what, int rc) {
+    snprintf(g_err, sizeof g_err, "%s failed (rc=%d)", what, rc);
+    return rc ? rc : 1;
+}
+
+const char *oc_last_error(void) { return g_err[0] ? g_err : "ok"; }
+
+int oc_init(void) {
+    if (g_ready) return 0;
+    int rc = cuInit(0);
+    if (rc) return fail("cuInit", rc);
+    int n = 0;
+    rc = cuDeviceGetCount(&n);
+    if (rc) return fail("cuDeviceGetCount", rc);
+    if (n < 1) return fail("no CUDA-capable device", 1);
+    void *ctx = NULL;
+    rc = cuCtxCreate_v2(&ctx, 0, 0);
+    if (rc) return fail("cuCtxCreate", rc);
+    g_ready = 1;
+    return 0;
+}
+
+int oc_alloc(oc_devptr *out, size_t bytes) {
+    if (!out) return fail("oc_alloc: null out", 1);
+    int rc = cuMemAlloc_v2(out, bytes);
+    return rc ? fail("cuMemAlloc", rc) : 0;
+}
+
+int oc_free(oc_devptr p) {
+    int rc = cuMemFree_v2(p);
+    return rc ? fail("cuMemFree", rc) : 0;
+}
+
+int oc_h2d(oc_devptr dst, const void *src, size_t bytes) {
+    int rc = cuMemcpyHtoD_v2(dst, src, bytes);
+    return rc ? fail("cuMemcpyHtoD", rc) : 0;
+}
+
+int oc_d2h(void *dst, oc_devptr src, size_t bytes) {
+    int rc = cuMemcpyDtoH_v2(dst, src, bytes);
+    return rc ? fail("cuMemcpyDtoH", rc) : 0;
+}
+
+int oc_memset(oc_devptr dst, int byte, size_t bytes) {
+    // No driver memset in our runtime yet, so fill a host staging buffer in
+    // chunks. Slower than a device memset and honest about it.
+    unsigned char buf[4096];
+    memset(buf, byte, sizeof buf);
+    size_t done = 0;
+    while (done < bytes) {
+        size_t n = bytes - done < sizeof buf ? bytes - done : sizeof buf;
+        int rc = cuMemcpyHtoD_v2(dst + done, buf, n);
+        if (rc) return fail("cuMemcpyHtoD (memset)", rc);
+        done += n;
+    }
+    return 0;
+}
+
+oc_module *oc_module_load(const char *ptx, size_t len) {
+    void *m = NULL;
+    int rc = ocModuleLoad(&m, ptx, len);
+    if (rc) {
+        fail("ocModuleLoad", rc);
+        return NULL;
+    }
+    return (oc_module *)m;
+}
+
+void *oc_module_fn(oc_module *m, const char *kernel_name) {
+    void *f = NULL;
+    int rc = ocModuleGetFunction(&f, (void *)m, kernel_name);
+    if (rc) {
+        fail("ocModuleGetFunction", rc);
+        return NULL;
+    }
+    return f;
+}
+
+int oc_run(void *fn, unsigned grid, unsigned block, unsigned shared, void **args) {
+    if (!fn) return fail("oc_run: null function", 1);
+    int rc = ocLaunch(fn, grid, 1, 1, block, 1, 1, shared, args);
+    return rc ? fail("ocLaunch", rc) : 0;
+}
+
+int oc_sync(void) {
+    int rc = ocSync();
+    return rc ? fail("ocSync", rc) : 0;
+}
+
+double oc_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}

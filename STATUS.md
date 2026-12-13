@@ -43,6 +43,21 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 
 |  Q4_K | quantised matvec (4.5 bits/weight) | **bit-exact** vs ggml oracle (1024/1024); GPU worst rel err **1.4e-06** on GT 710; **4.90 ms vs 5.27 ms fp32** carrying **7.1x less data** | 🔨 GEMV only (batch 1). Decode is ALU-bound on a 1-SM part (1.93 of ~14 GB/s), so this is a memory win, not a 7x speed win.  |
 
+## Vendor-API audit (2026-12)
+
+Every `.cu`/`.c` file was audited for NVIDIA includes and runtime calls. Two files still used the
+vendor stack; one is now clean and verified.
+
+| file | before | after | verified |
+|---|---|---|---|
+| `libocblas/ocq4k_kernel.cu` | `#include <cuda_runtime.h>` + `<<<>>>` | device-only, **zero includes** (`__global__` is a compiler builtin, not a library type) | ✅ |
+| `libocblas/ocq4k_host.c` | (was inside the .cu) | loads embedded PTX via `ocrt`, launches with `oc_run` | ✅ |
+| `tests/q4k_*` | `cudaMalloc`/`cudaMemcpy`/`cudaEvent` | `oc_alloc`/`oc_h2d`/`oc_now_ms` | ✅ `ldd`: no libcudart |
+| `libocblas/ocblas.cu` | `cuda_runtime.h`, `cuda_fp16.h`, `cublas_v2.h` | **not yet converted** | ❌ open |
+
+nvcc survives in exactly one role: `-ptx`, turning device code into PTX text, the same way an
+assembler is used. Everything a *program* links against is ours.
+
 ## Formats
 
 | format | role | status |

@@ -304,7 +304,9 @@ authoring only).
 | `clang -x cuda` + LLVM NVPTX | **`ocgen`** — native Rust `.cu` parser + PTX emitter | PTX is a *documented textual assembly*; a compiler is not needed to emit it. Existing `.cu` sources still compile (defined subset) |
 | `ptxas` (PTX→SASS) | **nothing** — the driver JITs our PTX directly | we only needed `ptxas` for ahead-of-time SASS; JIT removes it |
 | `cicc` / `nvcc` | `ocgen` + `ocmc` | same reason |
-| CUDA toolkit headers | not needed | we emit PTX text, we do not compile C against CUDA headers |
+| CUDA toolkit headers | **not needed — removed** | `ocrt.h` declares the runtime we use, and device code needs no header at all. Verified: `ldd` shows no `libcudart` |
+| `libcudart` (CUDA runtime) | **`ocrt.c` + `libopen_furylibcuda`** | `cudaMalloc`/`cudaMemcpy`/`cudaEvent`/`<<<>>>` all replaced by `oc_*` calls into our own runtime |
+| `cuda_fp16.h` | our own f16 decode in `ocquant.h` | a half is 16 bits and an exponent; the conversion is 15 lines |
 | CUTLASS | own tiled GEMM in `libocblas` | already done |
 | nouveau (C, GPL) | **pending**: own Rust `no_std` kernel module | the only remaining C dependency, and it is on the driver tier only |
 
@@ -316,6 +318,8 @@ ocgen            1 package in Cargo.lock (itself), 0 external
 open-furylibcuda 1 package in Cargo.lock (itself), 0 external
 libocblas        no crates; compiles to sm_35 with a C++ compiler free of third-party libs
 linked           libc.so.6, libgcc_s.so.1   (from Rust std — unavoidable on Linux)
+                 libopen_furylibcuda.so    (ours)
+verified         ldd on the Q4_K binaries shows no libcudart and no libcublas
 runtime          libcuda.so.1               (vendor binary interface, NOT open source)
 ```
 

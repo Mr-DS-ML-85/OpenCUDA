@@ -1,0 +1,58 @@
+// ocrt.h — OpenCUDA runtime ABI for host code.
+//
+// This header includes NOTHING from NVIDIA. No <cuda_runtime.h>, no <cublas_v2.h>.
+// Device code needs no header at all: __global__, threadIdx and friends are
+// compiler builtins, not library types.
+//
+// Everything here is implemented by ocrt.c on top of libopen_furylibcuda.so —
+// our own clean-room runtime — so a program built against this header links
+// against exactly one shared object, and that object is ours.
+//
+// Kernel launch replaces the `<<<grid, block>>>` syntax, which is an nvcc
+// extension that expands into NVIDIA runtime calls. Here the PTX module is loaded
+// explicitly and launched through oc_run().
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- device memory -------------------------------------------------------
+// Device addresses are opaque 64-bit values, not host pointers: dereferencing one
+// on the CPU is a bug, and the type makes that visible.
+typedef uint64_t oc_devptr;
+
+int  oc_init(void);                                    // 0 on success
+int  oc_alloc(oc_devptr *out, size_t bytes);
+int  oc_free(oc_devptr p);
+int  oc_h2d(oc_devptr dst, const void *src, size_t bytes);
+int  oc_d2h(void *dst, oc_devptr src, size_t bytes);
+int  oc_memset(oc_devptr dst, int byte, size_t bytes);
+int  oc_sync(void);
+
+// ---- modules and launch --------------------------------------------------
+typedef struct oc_module oc_module;
+
+// Load PTX. The bytes must be NUL-terminated (the driver API requires it); the
+// embedder adds the terminator, so callers pass the length excluding it.
+oc_module *oc_module_load(const char *ptx, size_t len);
+void      *oc_module_fn(oc_module *m, const char *kernel_name);
+
+// Grid/block are 1-D here: every kernel in this toolkit is 1-D by design, and a
+// 3-D API would be carrying surface we do not use.
+int oc_run(void *fn, unsigned grid, unsigned block, unsigned shared, void **args);
+
+// ---- timing --------------------------------------------------------------
+// Monotonic host clock. Replaces cudaEvent, which is only a GPU-side stopwatch
+// around work the host already knows it submitted.
+double oc_now_ms(void);
+
+// ---- diagnostics ---------------------------------------------------------
+const char *oc_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif

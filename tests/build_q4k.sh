@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Build the Q4_K matvec and its tests WITHOUT linking libcudart.
+#
+# nvcc appears here once, and only as an assembler: `-ptx` turns device code into
+# PTX text. The host program is plain C, linked against libopen_furylibcuda (ours).
+#
+#   usage: tests/build_q4k.sh [arch]
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ARCH=${1:-${OC_ARCH:-sm_35}}
+RT=${OC_RT_DIR:-$ROOT/target/release}
+CXXBIN=${OC_CXXBIN:-g++-10}
+BUILD=${OC_BUILD:-/tmp/oc-q4k-build}
+mkdir -p "$BUILD"
+
+echo "[1/4] device code -> PTX (nvcc as assembler, arch $ARCH)"
+nvcc -ptx -arch="$ARCH" -ccbin "$CXXBIN" -I"$ROOT/libocblas" \
+     "$ROOT/libocblas/ocq4k_kernel.cu" -o "$BUILD/ocq4k.ptx"
+
+echo "[2/4] embed PTX as a NUL-terminated C string"
+python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocq4k.ptx" "$BUILD/ocq4k_ptx.h" OC_Q4K_PTX
+
+echo "[3/4] host C -> binaries (no libcudart, no CUDA headers)"
+CFLAGS="-O2 -I$ROOT/libocblas -I$BUILD"
+LDFLAGS="-L$RT -lopen_furylibcuda -Wl,-rpath,$RT -lm"
+gcc $CFLAGS -o "$BUILD/q4k_gemv_test" "$ROOT/tests/q4k_gemv_test.c" \
+    "$ROOT/libocblas/ocq4k_host.c" "$ROOT/libocblas/ocrt.c" $LDFLAGS
+gcc $CFLAGS -o "$BUILD/q4k_bench" "$ROOT/tests/q4k_bench.c" \
+    "$ROOT/libocblas/ocq4k_host.c" "$ROOT/libocblas/ocrt.c" $LDFLAGS
+
+echo "[4/4] verify no NVIDIA runtime is linked"
+if ldd "$BUILD/q4k_gemv_test" | grep -qE "libcudart|libcublas"; then
+    echo "FAIL: a vendor runtime is linked"; ldd "$BUILD/q4k_gemv_test"; exit 1
+fi
+ldd "$BUILD/q4k_gemv_test" | grep -E "open_furylibcuda|libc\.so" | sed 's/^/      /'
+echo "ok: no libcudart / libcublas in the link line"
