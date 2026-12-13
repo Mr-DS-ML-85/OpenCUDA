@@ -73,3 +73,53 @@ over the accumulator, on a 64x64 matrix, compared cell by cell against a CPU ref
 Two passes, not 32: if two passes are zero the tile fill is wrong; if two passes are
 right and 32 are zero, the accumulator is being reset or aliased per iteration. Those are
 different bugs with different fixes, and one kernel separates them.
+
+## 6. The two-pass experiment was already run — and it failed
+
+Before writing a new kernel I re-read the existing results. `gemm_v2.otx` was tested on a
+**64x64 matrix with a 32-element k-block**, which is exactly **two** k-iterations. It
+returned zero everywhere:
+
+```
+rc=0 N=64  tiled v2: 4096 of 4096 wrong, worst abs err 4.6875e+00, C[0]=0.00 (ref 0.88)
+```
+
+`oc-0017` §5 said: *"if two passes are zero the tile fill is wrong"*. The test with two
+passes is zero. So by the tree I wrote one commit ago, the tile fill is the suspect, not
+the accumulator.
+
+That contradicts what the probes claimed — `oc_shdump` filled 256 shared cells and read
+them back correctly, and `oc_ti` read tile values inside the live k-loop and got the
+right product. Both said the fill is fine. The difference between those probes and the
+assembled kernel has to be in *which* cells each thread writes, or *when* it writes them
+relative to the barrier.
+
+## 7. The next probe, and it is a dump, not a guess
+
+Stop inferring. Write the filled tile back out:
+
+```
+after fillA + fillB + bar.sync, BEFORE any accumulation:
+    each thread copies the 4 As cells it filled and the 4 Bs cells it filled
+    into a global buffer at the same [k*33 + row] / [col*33 + k] offsets
+    then exit
+```
+
+Compare that dump against the CPU's own tile construction, cell by cell. Three outcomes,
+each pointing at a different defect:
+
+| dump result | meaning |
+|---|---|
+| correct | the fill is fine, and every remaining suspect is in accumulation — revisit §5's decision tree knowing two-pass is zero |
+| wrong cells, right values | the index arithmetic is off: a cell is being written where a different cell should be |
+| zeros in cells that should hold data | the loop never wrote them — the `gi` walk or the predicate is wrong |
+
+This is one kernel, one output buffer, and it converts three mutually exclusive hypotheses
+into one observation. Every previous attempt in this file spent a kernel per hypothesis;
+this one spends a kernel for all three.
+
+## 8. Where that leaves the 47x
+
+Unchanged and honestly stated: the gap is 46.6x on Ada, 53.6x on Kepler, it is structural,
+and the door to closing it is the shared-memory tile. We are now one dump away from knowing
+which of three defects blocks that door, instead of 14 probes away from knowing nothing.
