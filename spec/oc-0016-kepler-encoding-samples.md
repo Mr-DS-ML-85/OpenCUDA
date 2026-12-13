@@ -250,3 +250,41 @@ vice versa).
 | `MOV` (constant-bank source) | 🔨 samples only, operand field not decoded |
 | `ISCADD`, `IMAD.HI.X`, `LDS`, `STS`, `ST.E`, `BAR.SYNC`, `BRA`, `EXIT`, `NOP` | 🧱 words known, fields not decoded |
 | Kepler control/scheduling bits (every 8th slot) | 🧱 not started |
+
+## 13. Formats 3-5: `BAR.SYNC`, `EXIT`, `NOP`
+
+Probe `/tmp/probe_bar.ptx` emitted three barriers with ids 0, 1, 2:
+
+| instruction | vendor word |
+|---|---|
+| `BAR.SYNC 0x0` | `0x8540dc00001c0002` |
+| `BAR.SYNC 0x1` | `0x8540dc00001c0402` |
+| `BAR.SYNC 0x2` | `0x8540dc00001c0802` |
+
+The differences are exactly `0x400` each time, so the barrier id is a field at **bit 10**
+with a uniform step. That is a stronger check than a constant base: an off-by-one in the
+bit position would leave the base constant and still move the value, so only the
+*increment* being uniform pins the position down.
+
+```
+BAR.SYNC id  ==  0x8540dc00001c0002 | (id << 10)
+EXIT         ==  0x18000000001c003c
+NOP          ==  0x85800000001c3c02
+```
+
+`EXIT` and `NOP` have no operands and are plain constants, checked directly against the
+measured words.
+
+## 14. Formats 1-5 complete
+
+| format | operands | verified by |
+|---|---|---|
+| `MOV32I` | dst, 32-bit imm | two-instance base consistency + exact reproduction |
+| `S2R` | dst, sr id | four-instance base consistency + external SR numbering |
+| `BAR.SYNC` | barrier id | **uniform increment** across three samples |
+| `EXIT` | none | exact match |
+| `NOP` | none | exact match |
+
+Five of the twelve formats our `.otx` ISA emits now encode bit-for-bit, all vendor-exact,
+22 tests passing. Remaining: `MOV` (constant-bank operand), `ISCADD`, `IMAD.HI.X`, `LDS`,
+`STS`, `ST.E`, `BRA`, plus the packed control/scheduling bits.

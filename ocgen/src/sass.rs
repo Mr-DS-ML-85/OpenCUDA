@@ -96,6 +96,36 @@ pub fn decode_s2r(word: Word) -> Option<(u8, u32)> {
     ))
 }
 
+// ---- operand-free and immediate-only formats ---------------------------------
+
+/// `BAR.SYNC` fixed bits.
+pub const BAR_SYNC_BASE: Word = 0x8540_dc00_001c_0002;
+/// Barrier id, bits 10..=13. Three samples (`id` = 0, 1, 2) differ by exactly `0x400`
+/// each, so the field is bit 10 and the step is uniform — a stronger check than a
+/// constant base, because the *increment* is what an off-by-one would break.
+pub const BAR_ID_BIT: u32 = 10;
+pub const BAR_ID_WIDTH: u32 = 4;
+
+/// `BAR.SYNC id` — block-wide barrier.
+pub fn bar_sync(id: u8) -> Word {
+    insert(BAR_SYNC_BASE, id as u64, BAR_ID_BIT, BAR_ID_WIDTH)
+}
+
+/// Decode a word we believe is `BAR.SYNC`.
+pub fn decode_bar_sync(word: Word) -> Option<u8> {
+    let m = !(((1u64 << BAR_ID_WIDTH) - 1) << BAR_ID_BIT);
+    if word & m != BAR_SYNC_BASE & m {
+        return None;
+    }
+    Some(field(word, BAR_ID_BIT, BAR_ID_WIDTH) as u8)
+}
+
+/// `EXIT` — no operands.
+pub const EXIT: Word = 0x1800_0000_001c_003c;
+
+/// `NOP` — no operands; used for scheduling slots.
+pub const NOP: Word = 0x8580_0000_001c_3c02;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +196,37 @@ mod tests {
         // a MOV32I word must not decode as S2R, and vice versa
         assert_eq!(decode_s2r(VENDOR_R6_1P0), None);
         assert_eq!(decode_mov32i(V_S2R_TID), None);
+    }
+
+    // Measured from /tmp/probe_bar.ptx on sm_35: three BAR.SYNC ids 0,1,2 plus EXIT.
+    const V_BAR0: Word = 0x8540_dc00_001c_0002;
+    const V_BAR1: Word = 0x8540_dc00_001c_0402;
+    const V_BAR2: Word = 0x8540_dc00_001c_0802;
+    const V_EXIT: Word = 0x1800_0000_001c_003c;
+    const V_NOP: Word = 0x8580_0000_001c_3c02;
+
+    #[test]
+    fn bar_sync_reproduces_vendor_words() {
+        assert_eq!(bar_sync(0), V_BAR0);
+        assert_eq!(bar_sync(1), V_BAR1);
+        assert_eq!(bar_sync(2), V_BAR2);
+        // the increment is uniform, which is what proves the field position
+        assert_eq!(V_BAR1 - V_BAR0, 0x400);
+        assert_eq!(V_BAR2 - V_BAR1, 0x400);
+    }
+
+    #[test]
+    fn bar_sync_round_trips() {
+        for id in 0u8..16 {
+            assert_eq!(decode_bar_sync(bar_sync(id)), Some(id));
+        }
+        assert_eq!(decode_bar_sync(V_EXIT), None);
+    }
+
+    #[test]
+    fn operand_free_formats_match_vendor() {
+        assert_eq!(EXIT, V_EXIT);
+        assert_eq!(NOP, V_NOP);
     }
 
     #[test]
