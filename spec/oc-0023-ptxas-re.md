@@ -581,3 +581,61 @@ Verified and shipping from this line of work, independent of the packaging:
 - `.nv.info.<entry>` is **byte-identical** to the vendor's;
 - the `.cubin` ELF contract is now documented: `ET_EXEC`, `e_flags = 0x230523`, nine sections,
   per-kernel naming, measured attribute blocks.
+
+## 25. Bisection step 1 and 2 — text is innocent, and one more real field found
+
+**Step 1: our `.text` replaced with the vendor kernel's exact eight words.** Still SIGSEGV. So the
+instruction bytes are not the cause — the metadata is.
+
+**Step 2: the symbol table, compared entry by entry.** The vendor's entry symbol carries a flag
+no earlier diff could show because `readelf` prints it in a column most diffs drop:
+
+```
+4: 0000000000000000  64 FUNC  GLOBAL DEFAULT [<other>: 10]  8  mini
+```
+
+`[<other>: 10]` is octal 10 = **`st_other = 0x8` = `STO_CUDA_ENTRY`**. That bit is how the driver
+identifies a symbol as a kernel entry point rather than an ordinary function. Ours was `0`.
+It is now set. Result: **still SIGSEGV.**
+
+The symbol layout is also now matched exactly:
+
+| idx | vendor | ours |
+|---|---|---|
+| 1 | SECTION `.text.<e>` (ndx 8) | same |
+| 2 | SECTION `.nv.constant0.<e>` (ndx 7) | same |
+| 3 | SECTION `.nv.rel.action` (ndx 6) | same |
+| 4 | FUNC, `st_other = 8`, size 64 | same |
+
+## 26. What remains, precisely
+
+With text byte-identical, all five metadata blocks byte-identical, headers matching (`ET_EXEC`,
+`0x230523`), section order matching, and the symbol table now matching including `STO_CUDA_ENTRY` —
+the driver still faults inside `cuModuleLoadData`.
+
+Everything a cubin *shows* now matches. The remaining candidates are things that do not appear in
+any `readelf` column:
+
+1. **`.nv.info` attribute payload widths.** `EIATTR_*` records are not fixed-width; a parser reads
+   the attribute id, then consumes a width derived from it. We copied `mini`'s 48+20 bytes
+   verbatim, so a width error would have to be one we reproduced *identically* — possible only if
+   the driver's expectation depends on something else in our file.
+2. **`.shstrtab` string *order***. Our section-header string table is laid out in a different order
+   from the vendor's (ours starts `.text.<e>`, theirs starts `.nv.info`). String tables are
+   index-based, so this should be harmless — but it is one of the few remaining differences and it
+   is measurable rather than arguable.
+3. **Something the loader reads that `readelf` does not decode at all.**
+
+## 27. Honest position
+
+Ten attempts. The work has produced two results that stand on their own and one that does not:
+
+- **Stands:** `EXIT`/`NOP` bit-identical to executable vendor bytes; `.nv.info.<entry>`
+  byte-identical; the full cubin contract documented including `ET_EXEC`, `e_flags = 0x230523`,
+  per-kernel section naming, `STO_CUDA_ENTRY`.
+- **Does not stand:** `otxas` still cannot produce a cubin the driver loads. It now faults the
+  driver rather than being rejected, which is deeper but not success.
+
+Continuing to vary one field per attempt is the right method and it has a shrinking candidate list.
+It is not finished, and saying otherwise would be the one thing this project has consistently
+refused to do.

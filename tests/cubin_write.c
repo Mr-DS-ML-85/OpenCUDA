@@ -92,9 +92,11 @@ static size_t write_cubin(const char *path, const char *entry,
     // Real cubins carry STT_SECTION symbols and .nv.info attributes index them.
     sy[1].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[1].st_shndx=8;   // .text
     sy[2].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[2].st_shndx=7;   // .constant0
-    sy[3].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[3].st_shndx=5;   // .nv.info.<e>
+    sy[3].st_info=ELF64_ST_INFO(STB_LOCAL,STT_SECTION); sy[3].st_shndx=6;   // .nv.rel.action
     sy[4].st_name=1; sy[4].st_info=ELF64_ST_INFO(STB_GLOBAL,STT_FUNC);
     sy[4].st_shndx=8; sy[4].st_size=TEXT_SZ;
+    sy[4].st_other=0x8;   // STO_CUDA_ENTRY - marks this symbol as a kernel entry point.
+                          // readelf shows it as "[<other>: 10]" in a vendor cubin.
 
     Elf64_Shdr *sh=(Elf64_Shdr*)(b+off_sh);
     // 1 .shstrtab
@@ -132,8 +134,13 @@ static size_t write_cubin(const char *path, const char *entry,
 }
 
 int main(void) {
-    uint64_t words[3] = { mov32i(2,42), EXIT_W };
-    size_t n = write_cubin("/tmp/min.cubin","oc_min",words,2);
+    // BISECTION STEP 1 (spec/oc-0023 §23): use the vendor kernel's exact eight words.
+    // If this loads, our metadata is individually fine and the fault is code+metadata
+    // agreement. If it still faults, the metadata itself is inconsistent.
+    uint64_t words[8] = {
+        0x0800000000bc10c0ull, 0x64c03c00089c0006ull, 0xe4c03c007f9c03feull,
+        EXIT_W, 0x12007ffffc1c003cull, NOP_W, NOP_W, NOP_W };
+    size_t n = write_cubin("/tmp/min.cubin","oc_min",words,8);
     printf("wrote /tmp/min.cubin (%zu bytes, 9 sections, text 0x40)\n", n);
     oc_init();
     FILE *f=fopen("/tmp/min.cubin","rb"); static char buf[8192];
