@@ -31,6 +31,10 @@ pub mod flag {
     pub const CAPTURE_BEGIN: usize = 0x4ec;
     pub const CAPTURE_END: usize = 0x4fc;
     pub const GRAPH_EXEC_UPDATE: usize = 0x53c;
+    /// Event family — measured in `cudaEventRecord` (`spec/re/libcudart.md` §16).
+    /// `cudaStreamWaitEvent` shows no flag even at 0x280 bytes, so waiting needs none while
+    /// recording does.
+    pub const EVENT: usize = 0x5c8;
 }
 
 /// Measured handle fields. Correction recorded in `spec/re/libcudart.md` §13: `0x108` is a
@@ -58,6 +62,7 @@ pub struct Gate {
     begin: std::sync::atomic::AtomicBool,
     end: std::sync::atomic::AtomicBool,
     exec_update: std::sync::atomic::AtomicBool,
+    event: std::sync::atomic::AtomicBool,
 }
 
 use std::sync::atomic::Ordering;
@@ -73,6 +78,7 @@ impl Gate {
             flag::CAPTURE_BEGIN => Some(&self.begin),
             flag::CAPTURE_END => Some(&self.end),
             flag::GRAPH_EXEC_UPDATE => Some(&self.exec_update),
+            flag::EVENT => Some(&self.event),
             _ => None,
         }
     }
@@ -202,6 +208,29 @@ mod tests {
         assert_eq!(flag::CAPTURE_BEGIN - flag::GRAPH_LAUNCH, 0x10);
         assert_eq!(flag::CAPTURE_END - flag::CAPTURE_BEGIN, 0x10);
         assert_eq!(flag::GRAPH_EXEC_UPDATE - flag::CAPTURE_END, 0x40);
+    }
+
+    #[test]
+    fn event_flag_is_measured_and_distinct() {
+        // §16: cudaEventRecord reads 0x5c8 after handle[0x108].
+        let g = Gate::new();
+        g.claim(flag::EVENT, false, true).unwrap();
+        assert!(g.is_set(flag::EVENT));
+        assert!(!g.is_set(flag::CAPTURE_BEGIN));
+        assert_eq!(flag::EVENT, 0x5c8);
+    }
+
+    #[test]
+    fn layout_is_not_assumed_uniform() {
+        // Spacings are 0x10, 0x10, 0x40, 0x8c — so the "uniform 16-byte record" reading of §12 is
+        // WEAKENED by §16 and must not be encoded as a stride. Guard against someone deriving
+        // offsets arithmetically instead of using the measured constants.
+        let offs = [flag::GRAPH_LAUNCH, flag::CAPTURE_BEGIN, flag::CAPTURE_END,
+                    flag::GRAPH_EXEC_UPDATE, flag::EVENT];
+        assert_eq!(offs.len(), 5);
+        let spacings: Vec<usize> = offs.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(spacings, vec![0x10, 0x10, 0x40, 0x8c]);
+        assert_ne!(spacings[2], spacings[3], "not a uniform stride");
     }
 
     #[test]

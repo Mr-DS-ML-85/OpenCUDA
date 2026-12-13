@@ -518,3 +518,40 @@ smaller than capture, and it exercises exactly the model already written.
 **11 of the 45 llama.cpp-required symbols now have body-level evidence**, and all 11 sit in one
 recovered model. No clean-room code has been written for the event family yet — that waits on the
 window question above.
+
+## 16. Window widened — the event family has a flag at `0x5c8`
+
+§15 left one question open: does the event family have its own status flag, or none at all? Examining
+`0x280` bytes instead of `0xE0` answers it.
+
+`cudaEventRecord`:
+
+```
+7f268: mov 0x108(%rbx),%rax    state via the handle (as every family does)
+7f26f: mov 0x5c8(%rax),%edx    <-- FLAG AT 0x5c8
+```
+
+So the answer is the second reading: **the flag exists, it was simply beyond the earlier window.**
+That is now the fifth measured flag, and §15's "unresolved" is resolved in favour of "yes".
+
+| family | flag offset | first observed in |
+|---|---:|---|
+| graph launch | `0x4dc` | `cudaGraphLaunch` §12 |
+| capture begin | `0x4ec` | `cudaStreamBeginCapture` §10 |
+| capture end | `0x4fc` | `cudaStreamEndCapture` §11 |
+| graph exec update | `0x53c` | `cudaGraphExecUpdate` §11 |
+| **event** | **`0x5c8`** | **`cudaEventRecord` §16** |
+
+Spacings: `0x4dc → 0x4ec → 0x4fc` are `0x10` apart, `0x4fc → 0x53c → 0x5c8` are `0x40` and `0x8c`.
+The layout is no longer regular, which weakens (but does not refute) the "uniform 16-byte record
+table" reading of §12. Recorded as a weakened inference, not a fact.
+
+`cudaStreamWaitEvent` showed **no** flag read even at `0x280` bytes — so waiting on an event genuinely
+appears to need no subsystem flag, while *recording* one does. That is a meaningful asymmetry: it is
+now a measurement, not an assumption.
+
+### Method note
+
+Both §15's open question and this resolution came from the same one-line change: examine more of the
+function. The earlier "unresolved" was correct to stay unresolved — the alternative, picking the
+plausible reading, would have been wrong half the time and undetectable afterwards.
