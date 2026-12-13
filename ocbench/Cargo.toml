@@ -1,0 +1,12 @@
+[package]
+name = "ocbench"
+version = "0.1.0"
+edition = "2021"
+description = "ocbench — behavioural measurement of the CUDA driver API (RE by experiment)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[[bin]]
+name = "ocbench-launch"
+path = "src/main.rs"

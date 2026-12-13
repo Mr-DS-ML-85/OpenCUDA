@@ -6,6 +6,7 @@ members = [
     "open-furylibcuda",
     "ocring",
     "ocdrm",
+    "ocbench",
 ]
 
 [workspace.package]

@@ -18,13 +18,14 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 | `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **single backend** (`libcuda` via dlopen). Errors not fully mapped, no streams/events/graphs, no error-string API. |
 | `ocring` | user-space submission ring | 5 tests; measured 2.1 ns push / 3.5 ns submit | 🧱 **doorbell is a mock atomic store.** Real MMIO doorbell and device consumer require L10a/L10b. Do not quote 338× as a real result. |
 | `ocdrm` | direct DRM UAPI probe | enumerated `amdgpu` + `nvidia-drm` nodes, caps, nouveau param rejection | ✅ read-only probe only. |
+| `ocbench` | measures driver dispatch behaviour | flat in arg count (1143→1203 ns for 0→16 args); rises with block count (1118 ns at 1 block → 17 µs at 16384); sync adds ~2.8 µs | ✅ measurement tool; results in `spec/oc-0002-driver-dispatch.md` |
 
 ## Reverse engineering coverage
 
 | subsystem | RE depth | note |
 |---|---|---|
 | `cuBLAS` / `cuBLASLt` | **deep** | arch gate, SASS/PTX censuses, dispatch behaviour, interposition experiment with positive control |
-| `libcuda.so` | **interface only** | we call it; we have not reverse-engineered it |
+| `libcuda.so` | **behavioural** | dispatch cost measured as a function of arg count and grid size (`spec/oc-0002-driver-dispatch.md`); internals not reverse-engineered |
 | `libnvidia-gpucomp` (130 MB) | none | the real PTX→SASS compiler; the largest target and untouched |
 | `nvcuvid`, `encode`, `glcore`, `eglcore`, `glvkspirv`, NVML, `nvidiactl` ABI | none | see `spec/ecosystem-re-coverage.md` (~6 % overall) |
 
