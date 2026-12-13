@@ -451,3 +451,41 @@ Read the three smallest implementations first — `cuDeviceGetCount` (`0x3ced80`
 `cuDeviceGetName` (`0x3cf030`), `cuCtxSynchronize` (`0x3dbbe0`) — because they are the least likely to
 depend on GPU hardware, and therefore the ones a clean-room driver can be validated against before any
 submission path exists.
+
+## 11. The universal entry protocol — measured in 17 of 17 implementations
+
+Every resolved implementation (§10) opens the same way. Measured mechanically across all 17:
+
+```
+3ced80: push %rbp ; mov %rsp,%rbp ; push regs ; sub $frame,%rsp
+3ced91: cmpb $0x0,0x5c97b81(%rip)     # 0x6066919   <-- GLOBAL init byte
+3ced98: movl $0x3e7,-0xc0(%rbp)                     <-- error seeded to 999
+3ceda2: movq $0x0,-0xa0(%rbp)                       <-- zero output 1
+3cedad: movq $0x0,-0xa8(%rbp)                       <-- zero output 2
+```
+
+| measure | result |
+|---|---|
+| implementations that seed their error slot with `0x3e7` = **999** | **17 / 17** |
+| implementations that test a global initialisation byte first | **17 / 17** |
+
+**`0x3e7` is `CUDA_ERROR_UNKNOWN`** (`spec/re/libcuda-errors.txt`). So every API starts by assuming the
+worst and overwrites the value only on a real result. That is why `999` appeared as our very first
+`otxas` error: it is the driver's *default*, not a diagnosis.
+
+Each implementation also **zeroes its output parameters before doing anything**, so a failure path that
+returns early cannot leave a caller's pointer holding a stale value. §13 of `libcublas` recorded the
+same discipline in the state constructor (writing NULL on total failure).
+
+### This is the contract a native backend must reproduce
+
+It is a *behavioural* contract, cheap to state and easy to get wrong:
+
+1. consult device/global initialisation state first;
+2. default the result to `CUDA_ERROR_UNKNOWN` (999), not to `CUDA_SUCCESS`;
+3. zero every output parameter up front;
+4. overwrite the result only on a determined outcome.
+
+Reporting success-by-default is the natural implementation and it is **wrong** — the vendor's own
+library reports 999 on any path that never reached a conclusion. A drop-in that returned `CUDA_SUCCESS`
+for an unwalked path would silently pass failures up to `llama.cpp`.

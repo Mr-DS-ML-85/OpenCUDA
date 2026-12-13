@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "occublas-core",
+    "ocuda-core",
     "ocudart-core",
     "ocgen",
     "ocmc",
