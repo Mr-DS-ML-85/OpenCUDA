@@ -62,6 +62,7 @@ pub enum Instr {
     Tidx { dst: String },
     Ctaid { dst: String },          // blockIdx.x alone
     CtaidY { dst: String },         // blockIdx.y alone (column blocking)
+    CtaidZ { dst: String },         // blockIdx.z alone (batch dimension)
     Tid { dst: String },            // threadIdx.x alone
     MulWideR { a: String, b: String, dst: String },  // u32 * u32 -> u64
     MulU32 { a: String, b: String, dst: String },     // u32 * u32 -> u32
@@ -238,6 +239,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "tidx" => { need(0)?; Instr::Tidx { dst: dst(&rhs)? } }
             "ctaid.x" | "ctaid" => { need(0)?; Instr::Ctaid { dst: dst(&rhs)? } }
             "ctaid.y" => { need(0)?; Instr::CtaidY { dst: dst(&rhs)? } }
+            "ctaid.z" => { need(0)?; Instr::CtaidZ { dst: dst(&rhs)? } }
             "tid.x" | "tid" => { need(0)?; Instr::Tid { dst: dst(&rhs)? } }
             "shr.u32" => {
                 need(2)?;
@@ -448,6 +450,9 @@ pub fn to_ptx(p: &Program) -> String {
 
     for ins in &p.body {
         match ins {
+            Instr::CtaidZ { dst } => {
+                s.push_str(&format!("\tmov.u32\t{}, %ctaid.z;\n", r(dst)));
+            }
             Instr::CtaidY { dst } => {
                 s.push_str(&format!("\tmov.u32\t{}, %ctaid.y;\n", r(dst)));
             }
@@ -816,6 +821,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::Tidx { dst } => format!("tidx -> {dst}"),
             Instr::Ctaid { dst } => format!("ctaid.x -> {dst}"),
             Instr::CtaidY { dst } => format!("ctaid.y -> {dst}"),
+            Instr::CtaidZ { dst } => format!("ctaid.z -> {dst}"),
             Instr::Tid { dst } => format!("tid.x -> {dst}"),
             Instr::MulWideR { a, b, dst } => format!("mul.wide.r {}, {} -> {}", a, b, dst),
             Instr::MulU32 { a, b, dst } => format!("mul.u32 {}, {} -> {}", a, b, dst),

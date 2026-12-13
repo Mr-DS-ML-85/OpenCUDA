@@ -1,0 +1,139 @@
+.otx 1
+.arch sm_35
+.entry oc_transform
+.param A u64
+.param B u64
+.param C u64
+.param R u32
+.param flags u32
+.param ldA u32
+.param ldB u32
+.param ldC u32
+.param strideA u32
+.param strideB u32
+.param strideC u32
+.param alpha f32
+.param beta f32
+.reg t u32
+.reg r u32
+.reg c u32
+.reg b u32
+.reg ar u32
+.reg ac u32
+.reg idx u32
+.reg tmp u32
+.reg m u32
+.reg c32 u32
+.reg four u32
+.reg off u64
+.reg pA u64
+.reg pB u64
+.reg pC u64
+.reg acc f32
+.reg x f32
+.reg y f32
+.reg vt f32
+.pred p
+.pred pr
+.pred pt
+.pred prm
+---
+; C(r,c,batch) = alpha*op(A)(r,c,batch) + beta*op(B)(r,c,batch)
+;
+; 3-D grid keeps every index out of a division: ctaid.x tiles rows, ctaid.y is the
+; column, ctaid.z is the batch. The ISA has no div.u32 and this kernel needs none.
+set.imm 32 -> c32
+set.imm 4 -> four
+tid.x -> t
+ctaid.x -> ar
+mul.u32 ar, c32 -> ar
+add.u32 ar, t -> r
+cmp.lt r, R -> pr
+branch.unless pr, DONE
+ctaid.y -> c
+ctaid.z -> b
+zero.f32 -> acc
+
+; ---- A ----
+and.u32 flags, 32 -> m
+cmp.ne m, 0 -> p
+branch.unless p, SKIPA
+  and.u32 flags, 8 -> m
+  cmp.ne m, 0 -> pt
+  branch.unless pt, aNoT
+    mov.u32 c -> ar
+    mov.u32 r -> ac
+    branch aTdone
+  label aNoT
+    mov.u32 r -> ar
+    mov.u32 c -> ac
+  label aTdone
+  and.u32 flags, 1 -> m
+  cmp.ne m, 0 -> prm
+  branch.unless prm, aCol
+    mul.u32 ar, ldA -> idx
+    add.u32 idx, ac -> idx
+    branch aIdx
+  label aCol
+    mul.u32 ac, ldA -> idx
+    add.u32 idx, ar -> idx
+  label aIdx
+  mul.u32 b, strideA -> tmp
+  add.u32 idx, tmp -> idx
+  mul.wide idx, 4 -> off
+  add.ptr A, off -> pA
+  load.f32 pA -> x
+  mul.f32 x, alpha -> acc
+label SKIPA
+
+; ---- B ----
+and.u32 flags, 64 -> m
+cmp.ne m, 0 -> p
+branch.unless p, SKIPB
+  and.u32 flags, 16 -> m
+  cmp.ne m, 0 -> pt
+  branch.unless pt, bNoT
+    mov.u32 c -> ar
+    mov.u32 r -> ac
+    branch bTdone
+  label bNoT
+    mov.u32 r -> ar
+    mov.u32 c -> ac
+  label bTdone
+  and.u32 flags, 2 -> m
+  cmp.ne m, 0 -> prm
+  branch.unless prm, bCol
+    mul.u32 ar, ldB -> idx
+    add.u32 idx, ac -> idx
+    branch bIdx
+  label bCol
+    mul.u32 ac, ldB -> idx
+    add.u32 idx, ar -> idx
+  label bIdx
+  mul.u32 b, strideB -> tmp
+  add.u32 idx, tmp -> idx
+  mul.wide idx, 4 -> off
+  add.ptr B, off -> pB
+  load.f32 pB -> y
+  mul.f32 y, beta -> vt
+  add.f32 acc, vt -> acc
+label SKIPB
+
+; ---- store ----
+and.u32 flags, 4 -> m
+cmp.ne m, 0 -> prm
+branch.unless prm, cCol
+  mul.u32 r, ldC -> idx
+  add.u32 idx, c -> idx
+  branch cIdx
+label cCol
+  mul.u32 c, ldC -> idx
+  add.u32 idx, r -> idx
+label cIdx
+mul.u32 b, strideC -> tmp
+add.u32 idx, tmp -> idx
+mul.wide idx, 4 -> off
+add.ptr C, off -> pC
+store.f32 pC, acc
+label DONE
+ret

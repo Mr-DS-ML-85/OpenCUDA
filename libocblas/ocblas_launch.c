@@ -9,7 +9,7 @@
 #include "ocblas_ptx.h"
 
 static oc_module *g_mod;
-static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_tiled;
+static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_tiled, *g_tr;
 
 static int load_once(void) {
     if (g_mod) return 0;
@@ -30,6 +30,9 @@ static int load_once(void) {
     g_tiled = oc_module_fn(g_mod, "oc_gemm_tiled_ff");
     if (g_tiled && !getenv("OC_GEMM_TILED")) g_tiled = NULL;
     g_trsm = oc_module_fn(g_mod, "oc_trsm_kernel");
+    // Optional: if the container lacks the transform kernel the caller falls back to
+    // the host path, so a missing entry is not an error.
+    g_tr   = oc_module_fn(g_mod, "oc_transform");
     // Those four are optional; their absence is reported at call time as
     // NOT_SUPPORTED. Clear the error so a caller is not shown a 500 from a lookup
     // we deliberately tolerate.
@@ -116,4 +119,21 @@ int ocblas_trsm(const void *A, void *B, int m, int n, float alpha, int lda, int 
     args[9] = (void *)&lower; args[10] = (void *)&unit_diag; args[11] = (void *)&transpose;
     if (oc_run(g_trsm, (unsigned)batch, 64u, 0, args)) return 1;
     return 0;
+}
+
+// Device-side cublasLtMatrixTransform. Returns 0 when the kernel ran, non-zero when
+// the caller must fall back to the host path.
+int ocblas_transform_dev(const void *A, const void *B, void *C,
+                         unsigned R, unsigned Cn, unsigned nb, unsigned flags,
+                         unsigned ldA, unsigned ldB, unsigned ldC,
+                         unsigned strideA, unsigned strideB, unsigned strideC,
+                         float alpha, float beta) {
+    if (load_once()) return 1;
+    if (!g_tr) return 2;
+    unsigned gx = (R + 31u) / 32u;
+    unsigned rv = R, fv = flags, la = ldA, lb = ldB, lc = ldC;
+    unsigned sa = strideA, sb = strideB, sc = strideC;
+    void *args[13] = { (void *)&A, (void *)&B, (void *)&C, &rv, &fv, &la, &lb, &lc,
+                       &sa, &sb, &sc, &alpha, &beta };
+    return oc_run3(g_tr, gx ? gx : 1, Cn ? Cn : 1, nb ? nb : 1, 32, 1, 1, 0, args) ? 1 : 0;
 }

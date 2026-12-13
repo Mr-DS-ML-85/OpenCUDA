@@ -14,6 +14,17 @@
 
 #define LT_MAGIC 0x4f434c54u  // "OCLT"
 
+// Which path the last transform took: 1 = device kernel, 2 = host staging, 0 = none.
+// Without this an unnoticed fallback would make every device-path benchmark a lie.
+static int g_tr_path = 0;
+int ocblas_transform_path(void) { return g_tr_path; }
+
+int ocblas_transform_dev(const void *A, const void *B, void *C,
+                         unsigned R, unsigned Cn, unsigned nb, unsigned flags,
+                         unsigned ldA, unsigned ldB, unsigned ldC,
+                         unsigned strideA, unsigned strideB, unsigned strideC,
+                         float alpha, float beta);
+
 int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
                     int m, int n, int k, int lda, int ldb, int ldc,
                     float alpha, float beta, int dtype_a, int dtype_b);
@@ -441,6 +452,34 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
 
     const float a = alpha ? *(const float *)alpha : 1.0f;
     const float b = beta ? *(const float *)beta : 0.0f;
+
+    // Prefer the device path: it keeps the whole transform on the GPU and needs no
+    // host staging at all. The host path below stays as the fallback for containers
+    // that do not carry oc_transform. OC_TRANSFORM_HOST=1 forces the host path so the
+    // two can be compared instead of assumed.
+    g_tr_path = 2;
+    if (!getenv("OC_TRANSFORM_HOST")) {
+        unsigned flags = 0;
+        if (Adesc && ok_desc(Adesc, LT_MAGIC) && Adesc->order == CUBLASLT_ORDER_ROW) flags |= 1u;
+        if (use_b && Bdesc->order == CUBLASLT_ORDER_ROW) flags |= 2u;
+        if (Cdesc->order == CUBLASLT_ORDER_ROW) flags |= 4u;
+        if (tdesc->transa != CUBLAS_OP_N) flags |= 8u;
+        if (tdesc->transb != CUBLAS_OP_N) flags |= 16u;
+        if (A) flags |= 32u;
+        if (use_b) flags |= 64u;
+        const unsigned sa = (A && Adesc->batch_count > 1) ? (unsigned)Adesc->stride_batch : 0u;
+        const unsigned sb = (use_b && Bdesc->batch_count > 1) ? (unsigned)Bdesc->stride_batch : 0u;
+        const unsigned sc = (nb > 1) ? (unsigned)Cdesc->stride_batch : 0u;
+        const unsigned lda_dev = A ? (unsigned)Adesc->ld : 0u;
+        const unsigned ldb_dev = use_b ? (unsigned)Bdesc->ld : 0u;
+        if (ocblas_transform_dev(A, use_b ? B : NULL, C, (unsigned)R, (unsigned)Cn,
+                                 (unsigned)nb, flags, lda_dev, ldb_dev,
+                                 (unsigned)Cdesc->ld, sa, sb, sc, a, b) == 0) {
+            free(ah); free(bh); free(ch);
+            g_tr_path = 1;
+            return CUBLAS_STATUS_SUCCESS;
+        }
+    }
 
     // One transfer per operand instead of three per batch. The whole batched span is
     // copied once, then indexed with absolute offsets, so a 64-batch transform costs
