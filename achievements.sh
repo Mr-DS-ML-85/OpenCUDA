@@ -9,6 +9,11 @@ cd "$(dirname "$0")" || exit 1
 V=0; [ "${1:-}" = "--verbose" ] && V=1
 OK=0; TOTAL=0
 
+# The GT 710 box used for the sm_35 checks. Override in your environment:
+#   OC_GPU_USER=me OC_GPU_HOST=myhost ./achievements.sh
+GPU_USER="${OC_GPU_USER:-irfan}"
+GPU_HOST="${OC_GPU_HOST:-192.168.0.110}"
+
 pass() { OK=$((OK+1)); printf '  \033[32m[UNLOCKED]\033[0m L%-2s %s\n' "$1" "$2"; }
 fail() { printf '  \033[90m[  locked]\033[0m L%-2s %s  (%s)\n' "$1" "$2" "$3"; }
 note() { [ "$V" = 1 ] && printf '       %s\n' "$*"; return 0; }
@@ -52,11 +57,11 @@ if [ -x ocgen/target/release/ocgen ]; then
     # bonus: does a real assembler accept it?
     if command -v ptxas >/dev/null 2>&1 && ptxas -arch=sm_80 "$td/v.ptx" -o /dev/null 2>/dev/null; then
       pass 2 "Own backend — .otx lowers to assembler-valid PTX"
-    elif ssh -o BatchMode=yes -o ConnectTimeout=3 irfan@192.168.0.110 \
+    elif ssh -o BatchMode=yes -o ConnectTimeout=3 "$GPU_USER@$GPU_HOST" \
            'export PATH=$HOME/miniconda3/bin:$PATH; ptxas -arch=sm_80 /tmp/__probe.ptx -o /dev/null' \
            </dev/null >/dev/null 2>&1; then
-      timeout 60 scp -o BatchMode=yes -q "$td/v.ptx" irfan@192.168.0.110:/tmp/__probe.ptx 2>/dev/null
-      if timeout 60 ssh -o BatchMode=yes irfan@192.168.0.110 \
+      timeout 60 scp -o BatchMode=yes -q "$td/v.ptx" "$GPU_USER@$GPU_HOST":/tmp/__probe.ptx 2>/dev/null
+      if timeout 60 ssh -o BatchMode=yes "$GPU_USER@$GPU_HOST" \
            'export PATH=$HOME/miniconda3/bin:$PATH; ptxas -arch=sm_80 /tmp/__probe.ptx -o /dev/null' >/dev/null 2>&1; then
         pass 2 "Own backend — .otx lowers to assembler-valid PTX"
       else fail 2 "Own backend — .otx lowers to assembler-valid PTX" "ptxas rejected"; fi
@@ -152,7 +157,7 @@ fi
 
 # ---------------------------------------------------------------- L6 real bug
 check
-if timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 irfan@192.168.0.110 \
+if timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$GPU_USER@$GPU_HOST" \
      'cd ~/cublas-probe && LD_LIBRARY_PATH=$HOME/miniconda3/lib LD_PRELOAD=$PWD/libocblas.so ./probe 2>/dev/null | grep -c ": OK"' \
      </dev/null 2>/dev/null | grep -q '^7$'; then
   pass 6 "Fix a real bug — 7/7 cuBLAS calls OK on sm_35 with libocblas"
