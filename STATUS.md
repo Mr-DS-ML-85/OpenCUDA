@@ -218,3 +218,38 @@ clean-room Rust implementation derived from the spec alone.
 
 **Complete as maps and as structures. Not complete as semantics**: neither document knows the
 arithmetic inside a vendor kernel, and both say so.
+
+## `ocuda-core` (Rust) — all 17 minimal-path entry points implemented
+
+Written from `spec/re/libcuda*.md` only. **48 tests.** Every one of the 17 bindings measured in
+`spec/oc-0012` §6 now has a clean-room implementation.
+
+| module | covers | from |
+|---|---|---|
+| `entry` | the universal protocol: init check, error := 999, zero outputs, overwrite only on a conclusion | §11 |
+| `abi` | all 17 signatures as measured widths | §16, `libcuda-abi.txt` |
+| `state` | `0x3aa0d0` get-or-create accessor | §15 |
+| `device` | `cuDeviceGetCount`, `cuDeviceGetName` | §12, §13 |
+| `memory` | `cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemHostAlloc`, `cuMemHostGetDevicePointer_v2`, `cuMemcpy{HtoD,DtoH,DtoD}_v2` | §16 |
+| `module` | `cuModuleLoadData`, `cuModuleGetFunction`, `cuLaunchKernel` | §16 |
+| `context` | `cuCtxCreate_v2`, `cuCtxSynchronize`, `cuDeviceGetAttribute` | §16 |
+
+### Constraints the implementation encodes deliberately
+
+| rule | why |
+|---|---|
+| error defaults to **999**, never success | 17/17 implementations seed `0x3e7`; a drop-in returning success for an unwalked path passes failures to `llama.cpp` |
+| outputs zeroed **before** validation | measured `movq $0x0, out` up front, so an early return cannot leave a stale value |
+| per-API init bytes, not one global | §14: initialising device alloc must not make host alloc ready |
+| unknown attributes **refused**, not defaulted | defaulting is how a driver reports the wrong GPU |
+| `cuLaunchKernel` takes five separate `i32`, not two `Dim3` | §16: the measured arguments are flattened; a struct would overstate what is known |
+| zero-byte operations refused | nothing measured says they succeed; a silent success hides a bad size |
+
+## Complete test ledger
+
+| crate | tests | covers |
+|---|---:|---|
+| `ocudart-core` | 58 | `libcudart` |
+| `ocuda-core` | 48 | `libcuda`, all 17 entry points |
+| `occublas-core` | 23 | `libcublas` |
+| **total** | **129** | three binaries, four crates, `deny(unsafe_code)` |
