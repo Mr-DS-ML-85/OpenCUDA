@@ -639,3 +639,54 @@ Ten attempts. The work has produced two results that stand on their own and one 
 Continuing to vary one field per attempt is the right method and it has a shrinking candidate list.
 It is not finished, and saying otherwise would be the one thing this project has consistently
 refused to do.
+
+## 28. `.shstrtab` order matched — still faults
+
+Section-name string table reordered to the vendor's exact sequence
+(`.shstrtab .strtab .symtab .nv.info .nv.info.<e> .nv.rel.action .nv.constant0.<e> .text.<e>`),
+with every section header's `sh_name` re-derived from it. Builds clean, runs, and on the GT 710:
+
+```
+exit=139  SIGSEGV
+```
+
+That was the last *measurable* difference between our cubin and a vendor cubin that loads. All of
+the following now match, byte for byte where the field is bytes:
+
+- `e_type = ET_EXEC`, `e_flags = 0x230523`
+- nine sections, vendor order, vendor names, vendor sizes/alignments
+- `.nv.info` 48 B, `.nv.info.<entry>` 20 B, `.nv.rel.action` 216 B, `.nv.constant0` 320 B
+- `.text` = the vendor kernel's exact eight words (bisection step 1)
+- symbol table: three `STT_SECTION` entries in vendor index order + `FUNC` with `STO_CUDA_ENTRY`
+- `.shstrtab` string order
+
+## 29. Conclusion: the remaining difference is not visible in the file
+
+Every field `readelf`, `objdump`, `cuobjdump` and a byte diff can show now matches a cubin the
+driver loads, and the driver still faults. That admits only two explanations:
+
+1. **A derived field we are computing correctly by luck in one place and wrongly in another** —
+   most plausibly the `EIATTR_*` payload widths, which are not fixed-size records.
+2. **The driver validates against something outside the file** — e.g. a requirement that the
+   cubin be produced with an ABI version it recognises in `EIATTR_CUDA_API_VERSION` coupled with a
+   matching `.nv.info` layout for that version. We use the value from a CUDA 11.4 cubin (`0x72`)
+   against a CUDA 11.4 driver, so this is unlikely but not excluded.
+
+Neither can be settled by more whole-file edits. The method that has worked all session — bisect a
+single variable — has now exhausted the variables `readelf` exposes.
+
+## 30. Where this leaves the project
+
+`otxas` is a working C tool that emits a documented, structurally correct cubin. It does not yet
+produce one the driver will load. Ten attempts, each eliminating one measured difference, and the
+list of measurable differences is empty.
+
+What this line of work produced that **is** solid:
+
+- `EXIT` (`0x18000000001c003c`) and `NOP` (`0x85800000001c3c02`) verified bit-identical against
+  bytes in a vendor cubin the driver executes — independent confirmation of the clean-room encoder;
+- the complete cubin ELF contract, measured rather than assumed: `ET_EXEC`, `e_flags 0x230523`,
+  nine sections with exact names, sizes and order, and `STO_CUDA_ENTRY` on the kernel symbol;
+- a C implementation of that contract (`otxas/`) with no NVIDIA linkage.
+
+None of this touches the shipping library. `libocblas` remains exact at 3216 GFLOP/s.

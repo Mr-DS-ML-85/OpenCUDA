@@ -59,11 +59,14 @@ static const size_t TEXT_SZ = 0x40, CONST_SZ = 0x140;
 
 static size_t write_cubin(const char *path, const char *entry,
                           const uint64_t *words, size_t nwords) {
-    char nm[9][64];
-    snprintf(nm[0],64,".text.%s",entry);       snprintf(nm[1],64,".nv.info.%s",entry);
-    snprintf(nm[2],64,".nv.rel.action");       snprintf(nm[3],64,".nv.constant0.%s",entry);
-    strcpy(nm[4],".shstrtab"); strcpy(nm[5],".strtab"); strcpy(nm[6],".symtab");
-    strcpy(nm[7],".nv.info");
+    // String-table order copied from the vendor cubin: .shstrtab .strtab .symtab
+    // .nv.info .nv.info.<e> .nv.rel.action .nv.constant0.<e> .text.<e>
+    char nm[8][64];
+    strcpy(nm[0],".shstrtab");                 snprintf(nm[1],64,".strtab");
+    snprintf(nm[2],64,".symtab");
+    snprintf(nm[3],64,".nv.info");             snprintf(nm[4],64,".nv.info.%s",entry);
+    snprintf(nm[5],64,".nv.rel.action");       snprintf(nm[6],64,".nv.constant0.%s",entry);
+    snprintf(nm[7],64,".text.%s",entry);
     char shstr[512]; size_t o=0, on[8]; shstr[o++]=0;
     for (int i=0;i<8;i++){ on[i]=o; strcpy(shstr+o,nm[i]); o+=strlen(nm[i])+1; }
     const size_t shstr_sz=o;
@@ -109,32 +112,32 @@ static size_t write_cubin(const char *path, const char *entry,
 
     Elf64_Shdr *sh=(Elf64_Shdr*)(b+off_sh);
     // 1 .shstrtab
-    sh[1].sh_name=(uint32_t)on[4]; sh[1].sh_type=SHT_STRTAB;
+    sh[1].sh_name=(uint32_t)on[0]; sh[1].sh_type=SHT_STRTAB;
     sh[1].sh_offset=off_shs; sh[1].sh_size=shstr_sz; sh[1].sh_addralign=1;
     // 2 .strtab
-    sh[2].sh_name=(uint32_t)on[5]; sh[2].sh_type=SHT_STRTAB;
+    sh[2].sh_name=(uint32_t)on[1]; sh[2].sh_type=SHT_STRTAB;
     sh[2].sh_offset=off_str; sh[2].sh_size=strtab_sz; sh[2].sh_addralign=1;
     // 3 .symtab
-    sh[3].sh_name=(uint32_t)on[6]; sh[3].sh_type=SHT_SYMTAB;
+    sh[3].sh_name=(uint32_t)on[2]; sh[3].sh_type=SHT_SYMTAB;
     sh[3].sh_offset=off_sym; sh[3].sh_size=sym_sz; sh[3].sh_link=2; sh[3].sh_info=4;
     sh[3].sh_addralign=8; sh[3].sh_entsize=sizeof(Elf64_Sym);
     // 4 .nv.info  (module)
-    sh[4].sh_name=(uint32_t)on[7]; sh[4].sh_type=SHT_PROGBITS;
+    sh[4].sh_name=(uint32_t)on[3]; sh[4].sh_type=SHT_PROGBITS;
     sh[4].sh_offset=off_nv; sh[4].sh_size=sizeof NVINFO; sh[4].sh_addralign=4;
     sh[4].sh_link=3;
     // 5 .nv.info.<entry>
-    sh[5].sh_name=(uint32_t)on[1]; sh[5].sh_type=SHT_PROGBITS;
+    sh[5].sh_name=(uint32_t)on[4]; sh[5].sh_type=SHT_PROGBITS;
     sh[5].sh_offset=off_nvk; sh[5].sh_size=sizeof NVINFO_K; sh[5].sh_addralign=4;
     sh[5].sh_link=3;
     // 6 .nv.rel.action
-    sh[6].sh_name=(uint32_t)on[2]; sh[6].sh_type=SHT_PROGBITS;
+    sh[6].sh_name=(uint32_t)on[5]; sh[6].sh_type=SHT_PROGBITS;
     sh[6].sh_offset=off_rel; sh[6].sh_size=sizeof RELOC; sh[6].sh_addralign=8;
     // 7 .nv.constant0.<entry>
-    sh[7].sh_name=(uint32_t)on[3]; sh[7].sh_type=SHT_PROGBITS;
+    sh[7].sh_name=(uint32_t)on[6]; sh[7].sh_type=SHT_PROGBITS;
     sh[7].sh_flags=SHF_ALLOC; sh[7].sh_addr=0x7000005;
     sh[7].sh_offset=off_cst; sh[7].sh_size=CONST_SZ; sh[7].sh_addralign=8;
     // 8 .text.<entry>
-    sh[8].sh_name=(uint32_t)on[0]; sh[8].sh_type=SHT_PROGBITS;
+    sh[8].sh_name=(uint32_t)on[7]; sh[8].sh_type=SHT_PROGBITS;
     sh[8].sh_flags=SHF_ALLOC|SHF_EXECINSTR|0x100000;
     sh[8].sh_offset=off_txt; sh[8].sh_size=TEXT_SZ; sh[8].sh_addralign=0x40;
 
