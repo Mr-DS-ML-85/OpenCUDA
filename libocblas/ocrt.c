@@ -24,6 +24,7 @@ extern int cuMemHostGetDevicePointer_v2(uint64_t *pdptr, void *p, unsigned flags
 extern int cuMemFreeHost(void *p);
 extern int cuMemFree_v2(uint64_t ptr);
 extern int cuMemcpyHtoD_v2(uint64_t dst, const void *src, size_t bytes);
+extern int cuMemcpyDtoD_v2(uint64_t dst, uint64_t src, size_t bytes);
 extern int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t bytes);
 extern int ocModuleLoad(void **module, const void *image, size_t len);
 extern int ocModuleGetFunction(void **f, void *module, const char *name);
@@ -146,6 +147,15 @@ double oc_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+// Device-to-device copy. The driver has had this all along (oc-0012 lists
+// cuMemcpyDtoD_v2 in the measured call sequence); the runtime layer used to stage
+// these through host memory, which was two copies and a waste.
+int oc_d2d(oc_devptr dst, oc_devptr src, size_t bytes) {
+    if (!bytes) return 0;
+    int rc = cuMemcpyDtoD_v2(dst, src, bytes);
+    return rc ? fail("cuMemcpyDtoD", rc) : 0;
 }
 
 // ---- pinned host memory --------------------------------------------------

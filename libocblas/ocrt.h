@@ -31,6 +31,7 @@ int  oc_free(oc_devptr p);
 int  oc_h2d(oc_devptr dst, const void *src, size_t bytes);
 int  oc_d2h(void *dst, oc_devptr src, size_t bytes);
 int  oc_memset(oc_devptr dst, int byte, size_t bytes);
+int  oc_d2d(oc_devptr dst, oc_devptr src, size_t bytes);
 
 // ---- pinned host memory --------------------------------------------------
 // Page-locked host memory via cuMemHostAlloc. cudaHostAlloc returning malloc'd

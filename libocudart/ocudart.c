@@ -105,17 +105,11 @@ cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, int kind) {
         return oc_h2d((oc_devptr)(uintptr_t)dst, src, bytes) ? fail(cudaErrorInvalidValue) : good();
     case cudaMemcpyDeviceToHost:
         return oc_d2h(dst, (oc_devptr)(uintptr_t)src, bytes) ? fail(cudaErrorInvalidValue) : good();
-    case cudaMemcpyDeviceToDevice: {
-        // ocrt exposes h2d/d2h only; a D2D copy is staged through host memory.
-        // Correct for any size, one extra round trip. Documented, not hidden.
-        if (!bytes) return good();
-        void *tmp = malloc(bytes);
-        if (!tmp) return fail(cudaErrorMemoryAllocation);
-        int rc = oc_d2h(tmp, (oc_devptr)(uintptr_t)src, bytes) ||
-                 oc_h2d((oc_devptr)(uintptr_t)dst, tmp, bytes);
-        free(tmp);
-        return rc ? fail(cudaErrorInvalidValue) : good();
-    }
+    case cudaMemcpyDeviceToDevice:
+        // A real device-to-device copy through the driver. This used to stage through
+        // host memory, which was two transfers where one belongs.
+        return oc_d2d((oc_devptr)(uintptr_t)dst, (oc_devptr)(uintptr_t)src, bytes)
+                   ? fail(cudaErrorInvalidValue) : good();
     case cudaMemcpyHostToHost:
         memmove(dst, src, bytes); return good();
     default:

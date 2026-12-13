@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <string.h>
 #include "ocudart.h"
 #include "ocrt.h"
 
@@ -45,6 +46,25 @@ int main(void) {
 
     printf("pinned  H2D %.2f GB/s  D2H %.2f GB/s\n", gp, gp2);
     printf("malloc  H2D %.2f GB/s  D2H %.2f GB/s\n", up, up2);
+
+    // D2D: driver copy vs the host-staged path it used to take
+    {
+        void *s2 = NULL; CHK(cudaMalloc(&s2, bytes));
+        CHK(cudaMemset(s2, 7, bytes));
+        CHK(cudaDeviceSynchronize());          // let the memset land before timing
+        double a0 = now();
+        CHK(cudaMemcpy(d, s2, bytes, cudaMemcpyDeviceToDevice));
+        oc_sync();                             // time the WORK, not the submission
+        double a1 = now();
+        void *tmp = malloc(bytes), *chk = malloc(4096);
+        oc_d2h(tmp, (oc_devptr)(uintptr_t)s2, 4096);
+        oc_d2h(chk, (oc_devptr)(uintptr_t)d, 4096);
+        int ok = (memcmp(tmp, chk, 4096) == 0);
+        printf("d2d via driver: %.2f GB/s, correct: %s\n", bytes / (a1 - a0) / 1e9, ok ? "yes" : "NO");
+        free(tmp); free(chk);
+        CHK(cudaFree(s2));
+        if (!ok) return 1;
+    }
 
     CHK(cudaFreeHost(pin));
     CHK(cudaFree(d));

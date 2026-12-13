@@ -106,16 +106,9 @@ void oc_replay(const struct oc_graph *g) {
             switch (n->ival) {
             case 1: oc_h2d((oc_devptr)(uintptr_t)n->dst, n->src, n->bytes); break;
             case 2: oc_d2h(n->dst, (oc_devptr)(uintptr_t)n->src, n->bytes); break;
-            case 3: {
-                // staged D2D, same as the eager path
-                void *tmp = malloc(n->bytes ? n->bytes : 1);
-                if (tmp) {
-                    oc_d2h(tmp, (oc_devptr)(uintptr_t)n->src, n->bytes);
-                    oc_h2d((oc_devptr)(uintptr_t)n->dst, tmp, n->bytes);
-                    free(tmp);
-                }
+            case 3:  // device-to-device, straight through the driver
+                oc_d2d((oc_devptr)(uintptr_t)n->dst, (oc_devptr)(uintptr_t)n->src, n->bytes);
                 break;
-            }
             default: memmove(n->dst, n->src, n->bytes); break;
             }
             break;
