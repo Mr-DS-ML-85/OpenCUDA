@@ -68,3 +68,59 @@ The next step is the smallest useful one: decode the operand fields of `MOV` and
 (the two simplest), re-encode them, and check they reproduce the exact words above. If
 that holds, extend one instruction at a time. That is the same discipline that made the
 tiled-GEMM detour expensive to skip.
+
+## 5. Operand field positions — measured, not taken from the table
+
+`tests/sass_fields.py` decodes the same cubin and cross-checks each documented field
+against the operand text `cuobjdump` prints for that instruction. Result:
+
+```
+addr  instruction                        bits2-9  bits10-17  bits23-30  bits28-35
+0008  MOV R1, c[0x0][0x44]                   1        0         17         0
+0010  S2R R0, SR_TID.X                       0        0         33         1
+0018  MOV32I R6, 0x3f800000                  6      240          0         0
+0020  MOV32I R3, 0x4                         3      240          4         0
+0028  ISCADD R5, R0, c[0x0][0x20], 0x2       5        0          8         0
+0030  ISCADD R2.CC, R0, c[0x0][0x140], 0x2   2        0         80         2
+0038  STS [R5], R6                           6        5          0         0
+0048  IMAD.HI.X R3, R0, R3, c[0x0][0x144]    3        0         81         2
+0050  BAR.SYNC 0x0                           0        0          0         0
+0058  LDS R4, [R5]                           4        5          0         0
+0060  ST.E [R2], R4                          4        2          0         0
+0068  EXIT                                  15        0          0         0
+0070  BRA 0x70                              15        0        248       255
+0078  NOP                                   15→0      15         0         0
+```
+
+Two hypotheses confirmed against vendor output:
+
+| field | bits | evidence |
+|---|---|---|
+| destination register | **2–9** | 8 of 8 instructions with an `R<n>` destination match, 0 mismatches |
+| second source / address register | **10–17** | `STS [R5], R6`→5, `LDS R4, [R5]`→5, `ST.E [R2], R4`→2: 3 of 3 |
+
+Incidental observations, recorded as observations rather than conclusions:
+
+- `MOV32I` puts **240 (0xF0)** in bits 10–17, marking the immediate form where a register
+  would otherwise sit.
+- `EXIT`, `BRA` and `NOP` show **15 (0xF)** in bits 2–9 — not a register number, so for
+  those formats the low field belongs to the opcode, not to an operand. Any encoder must
+  know which format it is emitting before it can assume a register lives there.
+- `ISCADD R2.CC` and `IMAD.HI.X` both carry **2** at bit 28, alongside their `carry`
+  semantics — a flag field, not an operand.
+- `BRA` carries **255 (0xFF)** at bit 28, the same zig-zag seen for `RZ` at bit-level
+  elsewhere.
+
+## 6. Next, unchanged and smallest
+
+Re-encode `MOV` and `MOV32I` using only the two confirmed fields plus the measured base
+word, and require exact reproduction of:
+
+```
+MOV    R1, c[0x0][0x44]     -> 0x64c03c00089c0006
+MOV32I R6, 0x3f800000       -> (whichever word cuobjdump printed for addr 0018)
+```
+
+Everything else in those words is fixed bits from the base opcode, so if the destination
+field reproduces, the encoder works for those formats. One instruction at a time after
+that.
