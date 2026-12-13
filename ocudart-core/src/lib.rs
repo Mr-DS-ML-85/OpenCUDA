@@ -16,5 +16,6 @@ pub mod capture;
 pub mod event;
 pub mod gate;
 pub mod launch;
+pub mod lifecycle;
 pub mod handle;
 pub mod memcpy;
