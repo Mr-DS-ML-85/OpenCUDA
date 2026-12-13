@@ -211,3 +211,42 @@ bits that Kepler packs into every eighth slot are not encoded at all yet.
 
 An `.otx` kernel cannot be emitted as SASS by this file today. What it can do is encode
 one instruction, correctly, reproducibly, and refuse the rest.
+
+## 11. Format 2: `S2R`, and how an ambiguous bit position was resolved
+
+A dedicated probe (`/tmp/probe_s2r.ptx`, four `S2R` with distinct destination *and*
+distinct special register) gave the samples needed for a base-consistency check:
+
+| instruction | vendor word |
+|---|---|
+| `S2R R4, SR_TID.X` | `0x86400000109c0012` |
+| `S2R R5, SR_CTAID.X` | `0x86400000129c0016` |
+| `S2R R6, SR_CTAID.Y` | `0x86400000131c001a` |
+| `S2R R7, SR_CTAID.Z` | `0x86400000139c001e` |
+
+Searching every candidate selector field from bit 16 to 31 with widths 9-12 produced
+**five** positions that all yield a constant base and four distinct values: bits 20, 21, 22
+and 23 — plus wider variants of each. Self-consistency alone cannot choose between them.
+
+The tie was broken by a fact outside the samples: only **bit 23, width 9** yields selectors
+`0x21, 0x25, 0x26, 0x27`, which is the documented SASS special-register numbering for
+`TID.X`, `CTAID.X`, `CTAID.Y`, `CTAID.Z`. A field position that agrees with an independent
+source is worth more than one that only agrees with itself.
+
+```
+S2R dst, sr  ==  0x86400000001c0002 | (dst << 2) | (sr << 23)
+```
+
+Three tests: all four vendor words reproduced, base shared across all four, round-trip over
+35 combinations, and cross-format refusal (a `MOV32I` word does not decode as `S2R` and
+vice versa).
+
+## 12. Running total
+
+| format | state |
+|---|---|
+| `MOV32I` | ✅ encodes, vendor-exact |
+| `S2R` | ✅ encodes, vendor-exact |
+| `MOV` (constant-bank source) | 🔨 samples only, operand field not decoded |
+| `ISCADD`, `IMAD.HI.X`, `LDS`, `STS`, `ST.E`, `BAR.SYNC`, `BRA`, `EXIT`, `NOP` | 🧱 words known, fields not decoded |
+| Kepler control/scheduling bits (every 8th slot) | 🧱 not started |

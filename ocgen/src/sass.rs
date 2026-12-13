@@ -59,6 +59,43 @@ pub fn decode_mov32i(word: Word) -> Option<(u8, u32)> {
     Some((dst, imm))
 }
 
+/// `S2R` fixed bits.
+pub const S2R_BASE: Word = 0x8640_0000_001c_0002;
+
+/// Special-register selector, bits 23..=31.
+///
+/// Four samples leave this position ambiguous: offsets 20, 21, 22 and 23 all produce a
+/// constant base with four distinct selectors. The disambiguating fact is external to the
+/// samples: only bit 23 yields `0x21, 0x25, 0x26, 0x27` for `TID.X`, `CTAID.X`,
+/// `CTAID.Y`, `CTAID.Z`, which is the documented SASS special-register numbering. A field
+/// position that agrees with an independent source beats one that only agrees with itself.
+pub const SR_BIT: u32 = 23;
+pub const SR_WIDTH: u32 = 9;
+
+pub const SR_TID_X: u32 = 0x21;
+pub const SR_CTAID_X: u32 = 0x25;
+pub const SR_CTAID_Y: u32 = 0x26;
+pub const SR_CTAID_Z: u32 = 0x27;
+
+/// `S2R dst, sr` — read a special register.
+pub fn s2r(dst: u8, sr: u32) -> Word {
+    let w = insert(S2R_BASE, dst as u64, DST_BIT, DST_WIDTH);
+    insert(w, sr as u64, SR_BIT, SR_WIDTH)
+}
+
+/// Decode a word we believe is `S2R`. Refuses anything whose base bits differ.
+pub fn decode_s2r(word: Word) -> Option<(u8, u32)> {
+    let base_mask = !(((1u64 << DST_WIDTH) - 1) << DST_BIT)
+        & !(((1u64 << SR_WIDTH) - 1) << SR_BIT);
+    if word & base_mask != S2R_BASE & base_mask {
+        return None;
+    }
+    Some((
+        field(word, DST_BIT, DST_WIDTH) as u8,
+        field(word, SR_BIT, SR_WIDTH) as u32,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +131,41 @@ mod tests {
                 assert_eq!(decode_mov32i(w), Some((dst, imm)), "dst={dst} imm={imm:#x}");
             }
         }
+    }
+
+    // Measured from a ptxas cubin built for sm_35 from an explicit probe kernel
+    // (/tmp/probe_s2r.ptx), four S2R instructions with distinct dst and distinct sr.
+    const V_S2R_TID: Word = 0x8640_0000_109c_0012;
+    const V_S2R_CTAID_X: Word = 0x8640_0000_129c_0016;
+    const V_S2R_CTAID_Y: Word = 0x8640_0000_131c_001a;
+    const V_S2R_CTAID_Z: Word = 0x8640_0000_139c_001e;
+
+    #[test]
+    fn s2r_reproduces_vendor_words() {
+        assert_eq!(s2r(4, SR_TID_X), V_S2R_TID);
+        assert_eq!(s2r(5, SR_CTAID_X), V_S2R_CTAID_X);
+        assert_eq!(s2r(6, SR_CTAID_Y), V_S2R_CTAID_Y);
+        assert_eq!(s2r(7, SR_CTAID_Z), V_S2R_CTAID_Z);
+    }
+
+    #[test]
+    fn s2r_base_is_shared_across_all_four() {
+        let m = !(((1u64 << DST_WIDTH) - 1) << DST_BIT) & !(((1u64 << SR_WIDTH) - 1) << SR_BIT);
+        for w in [V_S2R_TID, V_S2R_CTAID_X, V_S2R_CTAID_Y, V_S2R_CTAID_Z] {
+            assert_eq!(w & m, S2R_BASE);
+        }
+    }
+
+    #[test]
+    fn s2r_round_trips_and_refuses_other_formats() {
+        for dst in [0u8, 4, 5, 6, 7, 100, 254] {
+            for sr in [SR_TID_X, SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z, 0x3f] {
+                assert_eq!(decode_s2r(s2r(dst, sr)), Some((dst, sr)));
+            }
+        }
+        // a MOV32I word must not decode as S2R, and vice versa
+        assert_eq!(decode_s2r(VENDOR_R6_1P0), None);
+        assert_eq!(decode_mov32i(V_S2R_TID), None);
     }
 
     #[test]
