@@ -245,8 +245,9 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
         return CUBLAS_STATUS_INVALID_VALUE;
     if (desc->epilogue != CUBLASLT_EPILOGUE_DEFAULT)
         return CUBLAS_STATUS_NOT_SUPPORTED;   // a fused bias/GELU we cannot apply
-    if (desc->pointer_mode != CUBLAS_POINTER_MODE_HOST)
-        return CUBLAS_STATUS_NOT_SUPPORTED;   // device-side scalars: not implemented
+    if (desc->pointer_mode != CUBLAS_POINTER_MODE_HOST &&
+        desc->pointer_mode != CUBLAS_POINTER_MODE_DEVICE)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
     if (Adesc->order != CUBLASLT_ORDER_COL || Cdesc->order != CUBLASLT_ORDER_COL)
         return CUBLAS_STATUS_NOT_SUPPORTED;   // row-major / blocked layouts
 
@@ -258,8 +259,20 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
     const int n = (int)(tb == CUBLAS_OP_N ? Bdesc->cols : Bdesc->rows);
     if (m <= 0 || n <= 0 || k <= 0) return CUBLAS_STATUS_INVALID_VALUE;
 
-    const float a = alpha ? *(const float *)alpha : 1.0f;
-    const float b = beta ? *(const float *)beta : 0.0f;
+    // Scalars may live in host or device memory; reading them from whichever the
+    // descriptor names is the whole point of pointer_mode. Reading device scalars is a
+    // 4-byte copy, so it costs one round trip and removes a hard refusal.
+    float a = 1.0f, b = 0.0f;
+    if (desc->pointer_mode == CUBLAS_POINTER_MODE_DEVICE) {
+        if (alpha && oc_d2h(&a, (oc_devptr)(uintptr_t)alpha, sizeof(float)) != 0)
+            return CUBLAS_STATUS_EXECUTION_FAILED;
+        if (beta && oc_d2h(&b, (oc_devptr)(uintptr_t)beta, sizeof(float)) != 0)
+            return CUBLAS_STATUS_EXECUTION_FAILED;
+    } else {
+        a = alpha ? *(const float *)alpha : 1.0f;
+        b = beta ? *(const float *)beta : 0.0f;
+    }
+
     int rc = ocblas_dispatch(A, ta, B, tb, D, m, n, k,
                              (int)Adesc->ld, (int)Bdesc->ld, (int)Cdesc->ld,
                              a, b, (int)Adesc->type, (int)Bdesc->type);
