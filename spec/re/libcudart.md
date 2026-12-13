@@ -300,3 +300,44 @@ Measured facts:
 `BeginCapture` = validate stream → read one flag → set it. No allocation, no submission. The
 clean-room version of that is a boolean plus a mode, guarded for concurrency — which is small enough
 to be exactly right rather than approximately right.
+
+## 11. The shared gate — every API has the same five-step preamble
+
+Three functions, disassembled independently, have the **same shape**:
+
+| API | state flag read at | error staged on null | error staged on flag |
+|---|---|---:|---:|
+| `cudaStreamBeginCapture` `0x81b80` | **`0x4ec`** | `$0x4` | `$0xe` |
+| `cudaStreamEndCapture` `0x82000` | **`0x4fc`** | `$0x4` | — |
+| `cudaGraphExecUpdate` `0x73740` | **`0x53c`** | `$0x4` | `$0xe` |
+
+Every one of them:
+
+```
+call 2a800              get state object
+mov $0x4,%eax          stage InvalidValue
+test %rbx,%rbx         null-check the user handle
+call 42b00             validate / lazy-init
+test %eax,%eax         check the return
+mov 0xNNN(%rax),%edx   READ A PER-SUBSYSTEM FLAG
+test %edx,%edx         ...
+call *0x10(%rax)       dispatch through vtable slot 0x10
+```
+
+### Two findings that change the design
+
+1. **The state object is a fixed-layout struct with per-subsystem flags at regular offsets.**
+   `0x4ec` → `0x4fc` is **`0x10` apart**; `0x4fc` → `0x53c` is **`0x40`**. So these are records in a
+   table, not unrelated globals. Each API reads its own field and nothing else.
+2. **The preamble is identical across copy, capture and graph families** — same helpers `2a800`
+   and `42b00`, same `$0x4` null-code, same `$0xe` state-code, same vtable slot `0x10`.
+
+Finding 2 is why the clean-room implementation should be **one gate, not twelve copies**. The
+vendor repeats the sequence because it is compiled per entry point; we can factor it, as long as the
+observable order is preserved (state fetch → null check → validate → flag check → dispatch).
+
+### What is *not* yet known
+
+The *meaning* of each flag is inferred from the API that reads it, not measured. `0x4ec` gates
+`BeginCapture` and `0x4fc` gates `EndCapture`, so the plausible reading is "capture active" and
+"capture complete", but nothing here proves it. Recorded as inference.

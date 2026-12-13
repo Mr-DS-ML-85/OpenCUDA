@@ -10,4 +10,5 @@
 #![forbid(unsafe_code)]
 
 pub mod capture;
+pub mod gate;
 pub mod memcpy;
