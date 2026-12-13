@@ -124,3 +124,49 @@ MOV32I R6, 0x3f800000       -> (whichever word cuobjdump printed for addr 0018)
 Everything else in those words is fixed bits from the base opcode, so if the destination
 field reproduces, the encoder works for those formats. One instruction at a time after
 that.
+
+## 7. MOV32I encodes — verified by reproduction, not by inspection
+
+The immediate field position was derived, not guessed. XOR of the two `MOV32I` words in
+the cubin differs in bit ranges `2, 4, 25, 46-52`. Reading those against the operands:
+
+- destination differs `R6` vs `R3` → bits 2 and 4 (6=0b110, 3=0b011)
+- immediate `0x4` has bit 2 set → word bit **25**
+- immediate `0x3f800000` has bits 23-29 set → word bits **46-52**
+
+Bit 25 = 2 + 23 and bit 46 = 23 + 23, so the immediate is a **32-bit field at bit 23**.
+
+Re-encoding with `word = base | (dst << 2) | (imm << 23)`:
+
+```
+0018  MOV32I R6, 0x3f800000   measured 0x741fc000001fc01a   re-encoded 0x741fc000001fc01a   OK
+0020  MOV32I R3, 0x4          measured 0x74000000021fc00e   re-encoded 0x74000000021fc00e   OK
+
+distinct bases across both instances: 0x74000000001fc002  -> CONSISTENT
+```
+
+**`MOV32I dst, imm  ==  0x74000000001fc002 | (dst << 2) | (imm << 23)`** reproduces both
+vendor words bit-for-bit.
+
+The consistency line is the part that matters. A single successful re-encode proves
+nothing — with a mask you can always reconstruct the word you masked. Two instances
+producing the *same* base constant is what shows the field split is the machine's, not
+an artifact of the sample.
+
+Reproduce with `tests/sass_encode.py`.
+
+## 8. Status after this
+
+| item | state |
+|---|---|
+| 64-bit word width | ✅ measured |
+| 12 opcode encodings | ✅ measured |
+| dst at bits 2-9 | ✅ measured, 8/8 cross-checked against operand text |
+| second operand at bits 10-17 | ✅ measured, 3/3 |
+| **MOV32I full encoder** | ✅ **reproduces vendor words exactly** |
+| MOV with a constant-bank source | 🔨 one sample only, no base-consistency check possible |
+| remaining formats (`LDG`, `FFMA`, `IMAD`, control codes) | 🧱 not decoded |
+| full 14-instruction round trip | 🧱 not run |
+
+One instruction format is now genuinely encoded. Eleven are not, and a single format is
+not an assembler.
