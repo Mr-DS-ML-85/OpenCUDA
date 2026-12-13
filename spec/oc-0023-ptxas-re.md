@@ -197,3 +197,57 @@ The container is right and the contents are not. Remaining, in order:
 Status: `otxas` stage 1 is a working ELF writer with correct section naming and arch flags. It has
 not yet produced a loadable binary; the `.nv.info` attribute set is the single remaining blocker
 and it is a measurement, not a design problem.
+
+## 11. The full attribute structure — measured, no truncation
+
+The `.nv.info` blocker is resolved as a *measurement*. A real `sm_35` cubin contains:
+
+| section | size | role |
+|---|---:|---|
+| `.nv.info` | `0x30` = **48 B** | module-wide attributes |
+| `.nv.info.<entry>` | `0x34` = **52 B** | **per-kernel attributes** — I omitted this entirely |
+| `.nv.rel.action` | `0xd8` | relocation actions |
+| `.nv.constant0.<entry>` | `0x148` | kernel parameter space, address `0x7000005` |
+| `.text.<entry>` | `0x80` | code, flags **`0x100006`**, align `0x40` |
+
+And the bytes:
+
+```
+.nv.info (48 B)
+  042f0800 05000000 07000000    <- third word is 07 here, 28 in the earlier kernel
+  04230800 05000000 00000000
+  04120800 05000000 00000000
+  04110800 05000000 00000000
+
+.nv.info.k_cvta (52 B)
+  04370400 72000000 040a0800 03000000
+  40010800 03190800 04170c00 00000000
+  00000000 00f02100 031bff00 041c0400
+  68000000
+```
+
+`cuobjdump -elf` names the attributes: `.nv.info` carries **`EIATTR_REGCOUNT`**;
+`.nv.info.<entry>` carries **`EIATTR_CUDA_API_VERSION`** (value `0x72`).
+
+Three things this corrects from §8:
+
+1. **There are two attribute sections, not one.** `.nv.info` alone is never enough — the
+   per-kernel block is required and was missing from `tests/cubin_write.c`.
+2. **`.text` flags are `0x100006`, not `0x6`.** The extra `0x100000` bit was absent from my
+   writer.
+3. **A payload word varies per kernel** (`07` vs `28` in the same position across two kernels),
+   so copying one kernel's block verbatim into another is not safe — that is what `300`
+   INVALID_SOURCE was telling us.
+
+## 12. Exact change list for the next build
+
+In `tests/cubin_write.c`:
+
+1. `.text.<entry>` `sh_flags = 0x100006`, `sh_addralign = 0x40`.
+2. Emit `.nv.info.<entry>` (52 B) from the measured block above, with its own string-table entry.
+3. Emit `.nv.constant0.<entry>` with `sh_flags = 0x100006`, `sh_addr = 0x7000005`,
+   `sh_addralign = 8`. A no-argument kernel likely needs it present and zero-length.
+4. Emit `.nv.rel.action` only if the loader still refuses after 1-3 — it describes relocations a
+   kernel with no symbols may not need.
+5. Re-test on the GT 710 (`sm_35`). The local 4060 cannot be used: it returns `209`
+   NO_BINARY_FOR_GPU by design, which is itself proof the container parses.
