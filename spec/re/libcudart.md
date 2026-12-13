@@ -473,3 +473,48 @@ is now the right default for the measured reason.
 
 Who *does* populate `+0x100` / `+0x108` is still unknown. It is reached only through the ops table,
 which is resolved at run time. Recording that as the next question rather than guessing an owner.
+
+## 15. The event family fits the same model — fourth subsystem, no new layout
+
+`cudaStreamWaitEvent@0x7f420`, `cudaEventRecord@0x7f000`, `cudaEventSynchronize@0x559c0`,
+disassembled separately over their first `0xE0` bytes:
+
+| API | `+0x108` state | `+0x100` ops |
+|---|---|---|
+| `cudaStreamWaitEvent` | ✅ `7f478` | ✅ `7f4f1` |
+| `cudaEventRecord` | ✅ `7f053` | ✅ `7f0c5` |
+| `cudaEventSynchronize` | ✅ `55a12` | (not in window) |
+
+So the **event family uses the identical handle layout** as copy, capture, graph and sync. Four
+subsystems, one model — the prediction in §13 held.
+
+### What did *not* appear
+
+No new per-subsystem flag offset was read in these windows: no `mov 0x4NN(%rax)/0x5NN(%rax)` beyond
+the ones already known. Two readings are possible and the evidence does not choose between them:
+
+1. the event family dispatches through `+0x100` and needs **no** status flag of its own, or
+2. its flag lives beyond the `0xE0`-byte window examined.
+
+Recorded as unresolved rather than asserted. Widening the window is the measurement that decides it.
+
+### Bearing on the clean-room model
+
+`cudaStreamWaitEvent` and `cudaEventRecord` are the first entry points that appear to need **only**
+`Handle { ops, state }` and the ops dispatch, with no `State` flag mutation. If that holds after the
+window widens, the event implementation in `ocudart-core` is a slot call plus argument validation —
+smaller than capture, and it exercises exactly the model already written.
+
+### Coverage after this pass
+
+| family | entry points body-level | shared model confirmed |
+|---|---|---|
+| copy | `cudaMemcpy_ptds`, `cudaMemcpyAsync` | ✅ |
+| capture | `BeginCapture`, `EndCapture` | ✅ |
+| graph | `GraphLaunch`, `GraphExecUpdate`, `GraphInstantiate` | ✅ |
+| sync | `cudaStreamSynchronize` | ✅ |
+| **event** | **`StreamWaitEvent`, `EventRecord`, `EventSynchronize`** | ✅ |
+
+**11 of the 45 llama.cpp-required symbols now have body-level evidence**, and all 11 sit in one
+recovered model. No clean-room code has been written for the event family yet — that waits on the
+window question above.
