@@ -35,7 +35,8 @@ pub mod flag {
     pub const COOPERATIVE_LAUNCH: usize = 0x434;
     /// Graph node enumeration — measured in `cudaGraphGetNodes` (§22).
     pub const GRAPH_NODES: usize = 0x508;
-    /// Event family — measured in `cudaEventRecord` (`spec/re/libcudart.md` §16).
+    /// Event family — measured in **`cudaEventRecordWithFlags`**, not `cudaEventRecord`
+    /// (`spec/re/libcudart.md` §23 corrects the §16 attribution).
     /// `cudaStreamWaitEvent` shows no flag even at 0x280 bytes, so waiting needs none while
     /// recording does.
     pub const EVENT: usize = 0x5c8;

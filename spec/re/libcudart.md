@@ -881,3 +881,71 @@ something.
 ### Coverage
 
 **30 of 44 consumer symbols** have measured evidence.
+
+## 23. Corrected attribution — `0x5c8` is `cudaEventRecordWithFlags`, not `cudaEventRecord`
+
+Resolving each flag address to the **function label that actually contains it**:
+
+| address | containing label | offset |
+|---|---|---|
+| `0x7f26f` | **`cudaEventRecordWithFlags`** (`0x7f210`) | `+0x5f` |
+| `0x7f053`, `0x7f0c5` | `cudaEventRecord` (`0x7f000`) | `+0x53`, `+0xc5` |
+| `0x81bda` | `cudaStreamBeginCapture` | `+0x5a` |
+| `0x7fadb` | `cudaStreamSynchronize` | `+0x5b` |
+| `0x7f478` | `cudaStreamWaitEvent` | `+0x58` |
+
+**§16 was wrong.** It attributed `0x5c8` to `cudaEventRecord` because the read at `0x7f26f` fell inside
+a fixed-size window starting at `cudaEventRecord`'s address. `cudaEventRecord` is only `0x210` bytes
+long; `0x7f26f` is past its end and belongs to the **next** function,
+`cudaEventRecordWithFlags`.
+
+The measured facts survive — the offset `0x5c8` is real and is read by *some* event-recording path —
+but the API→flag association is now `cudaEventRecordWithFlags`, and `cudaEventRecord` (the plain one)
+reads **no** event flag in its own body.
+
+### The method failure, named
+
+Two window-based scans produced three different answers for the same question:
+
+| method | `cudaMalloc` ops reads |
+|---|---:|
+| `objdump` over `0x120` bytes | **0** (§20) |
+| `objdump` over `0x140` bytes | **2** (§21 table) |
+| **labelled function extent** | **4** (below) |
+
+Fixed-size windows are not a sound instrument: the answer is a function of the window, which is
+exactly the failure mode that produced 15 degenerate GEMM probes. A count is only meaningful over a
+function's real extent, taken from `objdump`'s own labels.
+
+### Corrected profile — 44 of 44, by labelled extent
+
+| symbol | ops | state | flags |
+|---|---:|---:|---|
+| `cudaDeviceSynchronize` | 2 | 1 | `0x484` |
+| `cudaFuncSetAttribute` | 4 | 1 | `0x444` |
+| `cudaGraphKernelNodeGetAttribute` | 4 | 1 | `0x54c` |
+| `cudaGraphNodeGetType` | 4 | 1 | `0x4bc` |
+| `cudaGraphGetNodes` | 4 | 1 | `0x508` |
+| `cudaGraphExecUpdate` | 4 | 1 | `0x53c` |
+| `cudaGraphExecDestroy` | 2 | 1 | `0x4e4` |
+| `cudaGraphDestroy` | 2 | 1 | `0x4e8` |
+| `cudaLaunchCooperativeKernel` | 4 | 1 | `0x434` |
+| `cudaLaunchHostFunc` | 2 | 1 | `0x470` |
+| `cudaGraphLaunch` | 2 | 1 | `0x4dc` |
+| `cudaMemcpyAsync` | 5 | **11** | — |
+| `cudaMemcpy2DAsync` | 2 | 5 | — |
+| `cudaMemcpyPeerAsync` | 6 | 4 | — |
+| `cudaEventRecord` | 2 | 1 | — |
+| every other of the 44 | 2–4 | 1 | — |
+
+**Structural reading of the corrected table:** every *exported* entry point is a thin body —
+`2–4` ops reads, one state read — with the real work and the flag manipulation in internal callees.
+The four copy entry points are the only ones with elevated state reads (`11`, `5`, `4`, `4`), which is
+consistent with §21's note that per-dimension handling needs repeated state decisions.
+
+### Consequence for `ocudart-core`
+
+`gate.rs` documents `flag::EVENT = 0x5c8` as measured in `cudaEventRecord`. That comment is corrected
+to `cudaEventRecordWithFlags`. The constant itself is unchanged — the offset was measured correctly,
+only its owner was wrong. This is the third attribution in this document overturned by better
+evidence, and all three are kept rather than deleted.
