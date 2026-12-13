@@ -328,3 +328,77 @@ name".
 With the error lookup removed, the exported API is **not** centralised: the second-most-common target
 reaches only 10 exports. So `libcuda` exports are thin, largely independent entry points over the
 5 628-function internal mass — consistent with §2's forwarder finding (max 3).
+
+## 9. The driver's real architecture — stub exports into a statically-initialised pointer table
+
+With the error reporter set aside (§8), the 17 minimal-path exports showed **1 direct call each and 1
+indirect call each**, and **zero** direct edges to any implementation. Reading one in full explains it.
+
+### `cuMemAlloc_v2@0x3d4990` is ~20 instructions
+
+```
+3d4990: cmpl $0x321cba00,0x60543a0    ; MAGIC check against a global
+3d499a: je   3d49d0                   ; magic present -> alternate path
+3d499c: push %rbp
+3d49a4: call *0x604d3f8               ; <-- the ONLY call: indirect through .data
+3d49aa: test %eax,%eax
+3d49ac: jne  3d49b0
+3d49ae: leave ; ret                   ; success
+3d49b0: mov  %eax,%esi
+3d49b2: lea  0x559562f(%rip),%rdi     ; message string -> error reporting
+```
+
+### The pointer table is statically initialised, not filled at load
+
+`0x604d3f8` is in `.data` and its **file contents** already hold `0x3e3570`:
+
+```
+.data @0x604d3f8  ->  0x00000000003e3570
+```
+
+and `0x3e3570` is a real implementation (a `0xc8` stack frame, which walks device state):
+
+```
+3e3570: push %rbp ; ... ; sub $0xc8,%rsp
+3e3586: cmpb $0x0,0x6066a08           ; a global flag
+3e358d: movl $0x3e7,-0xd8(%rbp)       ; <-- 0x3e7 = 999
+```
+
+So the architecture is:
+
+```
+exported symbol  ->  stub (magic check + one indirect call)  ->  .data pointer  ->  real implementation
+```
+
+**This is why a symbol-based call graph found nothing:** every real edge goes through a global pointer,
+so no `call <label>` exists between an export and its implementation. The 22 MB internal mass is reached
+only by pointer dereference.
+
+### The 999 that started this whole investigation
+
+`0x3e7` is **999**, and the implementation initialises its error slot to that value before doing
+anything. Our very first `otxas` attempt returned exactly `rc=999`, and `spec/re/libcuda-errors.txt`
+now names it:
+
+```
+0x03e7  999  CUDA_ERROR_UNKNOWN
+```
+
+That closes a loop opened many sessions ago: the opaque `999` was the driver's *default/uninitialised*
+error value, not a code produced by our cubin. Recorded because it is the third independent
+confirmation from this table (§8 confirmed 209 and 300).
+
+### Consequences for `openlibcuda`
+
+| question | answer, measured |
+|---|---|
+| how do we find the implementation behind an export? | read the `.data` pointer at the `call *0xN(%rip)` site, not the call graph |
+| is the indirection dynamic? | **no** — statically initialised, so the mapping is recoverable without running |
+| why does the magic check exist? | it distinguishes the real library from the **stub** library (`CUDA_ERROR_STUB_LIBRARY` is code `0x22`, §8) |
+| what must a native backend reproduce? | the 17 entry points and their behaviour — not the indirection, which exists for the vendor's own stub/real selection |
+
+### Next measurement
+
+Resolve all 17 exports' `.data` pointers to their implementations — a table of 17 addresses, each
+readable directly from the file. That is the true minimal implementation set, and unlike the call graph
+it is reachable by static reading alone.
