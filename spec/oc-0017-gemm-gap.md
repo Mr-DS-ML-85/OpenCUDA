@@ -640,3 +640,43 @@ moving the `zero.f32` initialisation to immediately before the first FMA.
 
 Given the last four sections each reversed a previous conclusion, the next step is a single
 measurement of candidate 3 rather than an edit.
+
+## 39. THE ACCUMULATOR IS CORRECT — the defect is in the store
+
+`tests/gemm_acc4.otx` runs the complete k-loop and dumps four accumulators of thread (0,0)
+instead of storing them:
+
+```
+acc00 = 0.875000      <- reference C(0,0) for this input is 0.875000   EXACT
+acc01 = -2.750000
+acc10 =  1.656250
+acc11 =  1.343750
+```
+
+**`acc00` is exactly the right dot product.** Every conclusion in §25, §31 and §38 that the
+accumulation was wrong is thus corrected: it is not. The trajectory numbers in §25 were
+misread — I compared `acc00` after *n* iterations against a *running* CPU sum, which is a
+different quantity from the final sum, and drew a wrong conclusion from a correct measurement.
+
+The arithmetic, the tile, the reads, the bases, the multiply and now the full accumulation are
+all measured correct inside the failing kernel.
+
+## 40. What that leaves: the store, and the arithmetic points at it
+
+Full-kernel `C[0]` measured `1.62` while `acc00` measures `0.875` and `acc10` measures
+`1.65625`. `1.62` is far closer to `1.656` than to `0.875`.
+
+That is consistent with the store writing **`acc{c}{r}` where it should write `acc{r}{c}`** —
+a transposition at the store, not in the FMA chain. It would leave every accumulator correct
+and every output cell wrong, which is exactly the observed state, and it explains why reading
+the store index looked right: `(col0 + c) * ldc + row0 + r` is a correct address for the cell
+`(r, c)`; the question is which accumulator is paired with it.
+
+## 41. The fix, and how to verify it in one run
+
+Swap the accumulator index in the store section of `libocblas/gemm_v2.otx` — for each (r, c)
+store `acc{c}{r}` at cell `(r, c)` — then run `tests/gemm_v2_blocks_test.c`. If it reports
+4096/4096, the transposition was the entire remaining defect.
+
+Do not re-order the address arithmetic at the same time. One change, one test, so a second
+defect cannot hide behind a first.
