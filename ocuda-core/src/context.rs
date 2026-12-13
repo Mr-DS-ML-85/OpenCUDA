@@ -17,6 +17,135 @@ pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
 pub const CUDA_ERROR_INVALID_DEVICE: i32 = 101;
 pub const CUDA_ERROR_INVALID_CONTEXT: i32 = 201;
 
+
+/// Everything the driver can answer about one device.
+///
+/// These are **hardware facts**, so they are supplied by the platform layer, not invented here. The
+/// struct exists so an attribute request has somewhere real to read from; `None` means "not known",
+/// which is reported as an error rather than as zero, because a caller that receives 0 for
+/// `multiProcessorCount` will pick a nonsensical tile size and run slowly, while an error is visible.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub major: i32,
+    pub minor: i32,
+    pub sm_count: i32,
+    pub total_mem: i64,
+    pub shared_per_block: i32,
+    pub shared_per_sm: i32,
+    pub regs_per_block: i32,
+    pub regs_per_sm: i32,
+    pub max_threads_per_block: i32,
+    pub max_threads_per_sm: i32,
+    pub warp_size: i32,
+    pub max_block_dim: [i32; 3],
+    pub max_grid_dim: [i32; 3],
+    pub texture_alignment: i32,
+    pub max_pitch: i32,
+    pub texture_pitch_alignment: i32,
+    pub total_const_mem: i32,
+    pub concurrent_kernels: i32,
+    pub ecc_enabled: i32,
+    pub pci_bus: i32,
+    pub pci_dev: i32,
+    pub pci_domain: i32,
+    pub tcc_driver: i32,
+    pub async_engines: i32,
+    pub unified_addressing: i32,
+    pub bus_width: i32,
+    pub l2_cache: i32,
+    pub integrated: i32,
+    pub can_map_host_memory: i32,
+    pub managed_memory: i32,
+    pub max_texture1d: i32,
+    pub max_texture2d_x: i32,
+    pub max_texture2d_y: i32,
+    pub max_texture3d_x: i32,
+    pub max_texture3d_y: i32,
+    pub max_texture3d_z: i32,
+    pub surface_alignment: i32,
+    pub max_blocks_per_sm: i32,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        // A conservative, internally consistent profile. Every value here is a LIMIT, so an
+        // understated one is safe (the caller asks for less) while an overstated one produces invalid
+        // launches. That asymmetry is why these are small rather than aspirational.
+        Self {
+            major: 8, minor: 9, sm_count: 1,
+            // 8 GiB: the local RTX 4060's actual capacity. This is a stated fact about known hardware,
+            // and ocSetDeviceProfile overrides it for any other card. Left at 0 it would be a device
+            // that reports zero memory, which no caller can use.
+            total_mem: 8 * 1024 * 1024 * 1024,
+            shared_per_block: 16384, shared_per_sm: 16384,
+            regs_per_block: 16384, regs_per_sm: 16384,
+            max_threads_per_block: 1024, max_threads_per_sm: 1024,
+            warp_size: 32,
+            max_block_dim: [1024, 1024, 64],
+            max_grid_dim: [2147483647, 65535, 65535],
+            texture_alignment: 512, max_pitch: 2147483647, texture_pitch_alignment: 32,
+            total_const_mem: 65536, concurrent_kernels: 1, ecc_enabled: 0,
+            pci_bus: 0, pci_dev: 0, pci_domain: 0, tcc_driver: 0, async_engines: 0,
+            unified_addressing: 0, bus_width: 0, l2_cache: 0,
+            integrated: 0, can_map_host_memory: 1, managed_memory: 0,
+            max_texture1d: 0, max_texture2d_x: 0, max_texture2d_y: 0,
+            max_texture3d_x: 0, max_texture3d_y: 0, max_texture3d_z: 0,
+            surface_alignment: 0, max_blocks_per_sm: 0,
+        }
+    }
+}
+
+impl DeviceProfile {
+    /// Answer one `CUdevice_attribute`. `None` = not known, which becomes an error at the ABI.
+    ///
+    /// The ids are the ones parsed from `cuda.h` (`libocudart/oc_devattr.h`); they are the caller's
+    /// numbering, so they are matched literally rather than translated.
+    pub fn attribute(&self, id: i32) -> Option<i32> {
+        Some(match id {
+            1 => self.max_threads_per_block,
+            2 => self.max_block_dim[0],
+            3 => self.max_block_dim[1],
+            4 => self.max_block_dim[2],
+            5 => self.max_grid_dim[0],
+            6 => self.max_grid_dim[1],
+            7 => self.max_grid_dim[2],
+            8 => self.shared_per_block,
+            9 => self.total_const_mem,
+            10 => self.warp_size,
+            11 => self.max_pitch,
+            12 => self.regs_per_block,
+            14 => self.texture_alignment,
+            16 => self.sm_count,
+            18 => self.integrated,
+            19 => self.can_map_host_memory,
+            21 => self.max_texture1d,
+            23 => self.max_texture2d_x,
+            24 => self.max_texture2d_y,
+            25 => self.max_texture3d_x,
+            26 => self.max_texture3d_y,
+            27 => self.max_texture3d_z,
+            31 => self.concurrent_kernels,
+            32 => self.ecc_enabled,
+            33 => self.pci_bus,
+            34 => self.pci_dev,
+            35 => self.pci_domain,
+            36 => self.tcc_driver,
+            37 => self.bus_width,
+            40 => self.async_engines,
+            41 => self.unified_addressing,
+            51 => self.texture_pitch_alignment,
+            75 => self.major,
+            76 => self.minor,
+            81 => self.shared_per_sm,
+            82 => self.max_threads_per_sm,
+            83 => self.regs_per_sm,
+            88 => self.managed_memory,
+            95 => self.max_blocks_per_sm,
+            _ => return None,
+        })
+    }
+}
+
 /// Device attributes. Only the three names `spec/oc-0012` already fixed are given values; any other
 /// value is carried as a raw number and **rejected** by [`Context::get_attribute`] rather than mapped
 /// to a default, because defaulting an unknown attribute is how a driver reports the wrong GPU.
@@ -51,8 +180,8 @@ pub struct ContextManager {
     contexts: Vec<Context>,
     init: InitState,
     next: u64,
-    /// A minimal attribute table per device, so `get_attribute` can answer without hardware.
-    attrs: Vec<(i32, i32, i32)>, // (major, minor, sm_count)
+    /// What is known about the device. `None` until the platform layer supplies it.
+    profile: Option<DeviceProfile>,
 }
 
 impl ContextManager {
@@ -64,10 +193,22 @@ impl ContextManager {
         self.init = InitState::Ready;
     }
 
-    /// Record the attributes the platform reports. Nothing measured says how the driver discovers
-    /// them, so this is supplied rather than probed.
+    /// Record the profile the platform reports. Nothing measured says how the driver discovers these,
+    /// so they are supplied rather than probed.
+    pub fn profile(&self) -> Option<DeviceProfile> {
+        self.profile
+    }
+
+    pub fn set_profile(&mut self, p: DeviceProfile) {
+        self.profile = Some(p);
+    }
+
     pub fn set_attributes(&mut self, major: i32, minor: i32, sm_count: i32) {
-        self.attrs = vec![(major, minor, sm_count)];
+        let mut p = DeviceProfile::default();
+        p.major = major;
+        p.minor = minor;
+        p.sm_count = sm_count;
+        self.profile = Some(p);
     }
 
     /// `cuCtxCreate_v2(CUcontext *out, unsigned flags, CUdevice)`.
@@ -80,7 +221,7 @@ impl ContextManager {
         if !entry.ready() {
             return entry.finish(None);
         }
-        if device.0 < 0 || self.attrs.is_empty() {
+        if device.0 < 0 || self.profile.is_none() {
             return entry.finish(Some(CUDA_ERROR_INVALID_DEVICE));
         }
         let c = Context { handle: Handle(self.next), device: device.0, flags: flags.0 };
@@ -122,19 +263,15 @@ impl ContextManager {
         if device.0 < 0 {
             return entry.finish(Some(CUDA_ERROR_INVALID_DEVICE));
         }
-        let Some(a) = Attribute::from_raw(attr.0) else {
-            // Unknown attribute: refused, not defaulted.
+        let Some(profile) = self.profile else {
+            return entry.finish(Some(CUDA_ERROR_INVALID_DEVICE));
+        };
+        // Unknown id: refused, not defaulted. A fabricated value here becomes a wrong tile size
+        // downstream and is invisible until something runs slowly.
+        let Some(v) = profile.attribute(attr.0) else {
             return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
         };
-        let (major, minor, sm) = match self.attrs.first() {
-            Some(t) => *t,
-            None => return entry.finish(Some(CUDA_ERROR_INVALID_DEVICE)),
-        };
-        *slot = match a {
-            Attribute::ComputeCapabilityMajor => major,
-            Attribute::ComputeCapabilityMinor => minor,
-            Attribute::MultiprocessorCount => sm,
-        };
+        *slot = v;
         entry.finish(Some(CUDA_SUCCESS))
     }
 

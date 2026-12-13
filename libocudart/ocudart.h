@@ -13,6 +13,10 @@
 #define OCUDART_H
 
 #include <stddef.h>
+#include "cuda_device_prop.h"   /* our cudaDeviceProp, layout-verified against NVIDIA's */
+#include "oc_devattr.h"         /* attribute ids parsed from cuda.h */
+
+typedef struct oc_cudaDeviceProp cudaDeviceProp;
 #include <stdint.h>
 
 typedef int cudaError_t;
@@ -30,6 +34,7 @@ typedef void *cudaGraphNode_t;
 
 #define cudaSuccess 0
 #define cudaErrorInvalidValue 1
+#define cudaErrorUnknown 30   /* matches cuda_runtime_api.h, so a caller switch still works */
 #define cudaErrorMemoryAllocation 2
 #define cudaErrorInvalidResourceHandle 3
 #define cudaErrorNotSupported 9
@@ -57,6 +62,9 @@ cudaError_t cudaGetLastError(void);
 cudaError_t cudaPeekAtLastError(void);
 const char *cudaGetErrorString(cudaError_t e);
 const char *cudaGetErrorName(cudaError_t e);
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp *prop, int dev);
+cudaError_t cudaDeviceGetAttribute(int *v, int attr, int dev);
+cudaError_t cudaMemGetInfo(size_t *freeb, size_t *total);
 
 // device
 cudaError_t cudaGetDeviceCount(int *n);

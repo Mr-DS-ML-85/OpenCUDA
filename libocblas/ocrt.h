@@ -25,7 +25,13 @@ extern "C" {
 // on the CPU is a bug, and the type makes that visible.
 typedef uint64_t oc_devptr;
 
-int  oc_init(void);                                    // 0 on success
+int  oc_init(void);
+int  oc_device_count(int *out);
+int  oc_device_total_mem(size_t *out, int dev);
+int  oc_device_name(char *name, int len, int dev);
+int  oc_devattr(int attr, int dev, int *out);
+int  oc_set_profile(int major, int minor, int sm, long long total_mem,
+                    int shared_per_block, int warp_size, int max_threads_per_block);                                    // 0 on success
 int  oc_alloc(oc_devptr *out, size_t bytes);
 int  oc_free(oc_devptr p);
 int  oc_h2d(oc_devptr dst, const void *src, size_t bytes);

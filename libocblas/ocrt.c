@@ -19,6 +19,11 @@
 // ---- our runtime's exported ABI (declared by us, not by a vendor header) ----
 extern int cuInit(unsigned flags);
 extern int cuDeviceGetCount(int *count);
+extern int cuDeviceGetAttribute(int *out, int attr, int dev);
+extern int cuDeviceGetName(char *name, int len, int dev);
+extern int cuDeviceTotalMem_v2(size_t *bytes, int dev);
+extern int ocSetDeviceProfile(int major, int minor, int sm, long long total_mem,
+                              int shared_per_block, int warp_size, int max_threads_per_block);
 extern int cuCtxCreate_v2(void **ctx, unsigned flags, int dev);
 extern int cuMemAlloc_v2(uint64_t *ptr, size_t bytes);
 extern int cuMemHostAlloc(void **pp, size_t bytes, unsigned flags);
@@ -61,6 +66,46 @@ int oc_init(void) {
     if (rc) return fail("cuCtxCreate", rc);
     g_ready = 1;
     return 0;
+}
+
+int oc_device_count(int *out) {
+    if (!out) return fail("oc_device_count: null out", 1);
+    int n = 0;
+    // Implicit initialisation, because the vendor runtime does it too: cudaGetDeviceCount on a fresh
+    // process answers without the caller calling cudaFree(0) or similar first. Initialising is safe -
+    // it creates no context and allocates nothing.
+    cuInit(0);
+    int rc = cuDeviceGetCount(&n);
+    if (rc) { *out = 0; return fail("cuDeviceGetCount", rc); }
+    *out = n;
+    return 0;
+}
+
+int oc_device_total_mem(size_t *out, int dev) {
+    if (!out) return fail("oc_device_total_mem: null out", 1);
+    *out = 0;
+    int rc = cuDeviceTotalMem_v2(out, dev);
+    return rc ? fail("cuDeviceTotalMem", rc) : 0;
+}
+
+int oc_device_name(char *name, int len, int dev) {
+    if (!name || len <= 0) return fail("oc_device_name: bad buffer", 1);
+    name[0] = 0;
+    int rc = cuDeviceGetName(name, len, dev);
+    return rc ? fail("cuDeviceGetName", rc) : 0;
+}
+
+int oc_devattr(int attr, int dev, int *out) {
+    if (oc_init()) return 1;
+    int rc = cuDeviceGetAttribute(out, attr, dev);
+    return rc ? fail("cuDeviceGetAttribute", rc) : 0;
+}
+
+int oc_set_profile(int major, int minor, int sm, long long total_mem,
+                   int shared_per_block, int warp_size, int max_threads_per_block) {
+    int rc = ocSetDeviceProfile(major, minor, sm, total_mem,
+                                shared_per_block, warp_size, max_threads_per_block);
+    return rc ? fail("ocSetDeviceProfile", rc) : 0;
 }
 
 int oc_alloc(oc_devptr *out, size_t bytes) {

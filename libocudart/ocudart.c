@@ -47,7 +47,89 @@ const char *cudaGetErrorName(cudaError_t e) {
 // ---- device -------------------------------------------------------------
 // Our runtime drives one GPU. Reporting one device is a measurement, not a limit
 // we hid: the underlying ocrt opens a single context.
-cudaError_t cudaGetDeviceCount(int *n) { if (!n) return fail(cudaErrorInvalidValue); *n = 1; return good(); }
+cudaError_t cudaGetDeviceCount(int *n) {
+    // This used to return a hardcoded 1. That was a fabricated measurement: it made a machine with no
+    // usable GPU look like it had one, and it hid a driver that failed to enumerate. The count now
+    // comes from the driver, and 0 is a legitimate answer.
+    if (!n) return fail(cudaErrorInvalidValue);
+    int cnt = 0;
+    if (oc_device_count(&cnt)) { *n = 0; return fail(cudaErrorUnknown); }
+    *n = cnt;
+    return good();
+}
+
+// Fill a caller-owned cudaDeviceProp. Every value comes from the driver's attribute table; anything the
+// driver does not know stays ZERO rather than being invented.
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp *prop, int dev) {
+    if (!prop) return fail(cudaErrorInvalidValue);
+    memset(prop, 0, sizeof *prop);
+    extern int oc_devattr(int attr, int dev, int *out);
+    struct { int attr; int *slot; } map[] = {
+        {OC_ATTR_COMPUTE_CAPABILITY_MAJOR,   &prop->major},
+        {OC_ATTR_COMPUTE_CAPABILITY_MINOR,   &prop->minor},
+        {OC_ATTR_MULTIPROCESSOR_COUNT,       &prop->multiProcessorCount},
+        {OC_ATTR_MAX_THREADS_PER_BLOCK,      &prop->maxThreadsPerBlock},
+        {OC_ATTR_MAX_THREADS_PER_MULTIPROCESSOR, &prop->maxThreadsPerMultiProcessor},
+        {OC_ATTR_WARP_SIZE,                  &prop->warpSize},
+        {OC_ATTR_MAX_REGISTERS_PER_BLOCK,    &prop->regsPerBlock},
+        {OC_ATTR_CONCURRENT_KERNELS,         &prop->concurrentKernels},
+        {OC_ATTR_ECC_ENABLED,                &prop->ECCEnabled},
+        {OC_ATTR_PCI_BUS_ID,                 &prop->pciBusID},
+        {OC_ATTR_PCI_DEVICE_ID,             &prop->pciDeviceID},
+        {OC_ATTR_TCC_DRIVER,                 &prop->tccDriver},
+        {OC_ATTR_ASYNC_ENGINE_COUNT,         &prop->asyncEngineCount},
+        {OC_ATTR_UNIFIED_ADDRESSING,         &prop->unifiedAddressing},
+        {OC_ATTR_GLOBAL_MEMORY_BUS_WIDTH,    &prop->memoryBusWidth},
+        {OC_ATTR_L2_CACHE_SIZE,              &prop->l2CacheSize},
+        {OC_ATTR_INTEGRATED,                 &prop->integrated},
+        {OC_ATTR_MANAGED_MEMORY,             &prop->managedMemory},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        int v = 0;
+        if (oc_devattr(map[i].attr, dev, &v) == 0) *map[i].slot = v;
+    }
+    // The size_t-typed fields cannot share the int map: an attribute is a 32-bit int and a size_t is
+    // 64 bits with different alignment, so writing through the wrong pointer type is a real aliasing
+    // bug even where the value fits.
+    { int v = 0; if (oc_devattr(OC_ATTR_MAX_SHARED_MEMORY_PER_BLOCK, dev, &v) == 0) prop->sharedMemPerBlock = (size_t)(unsigned)v; }
+    { int v = 0; if (oc_devattr(OC_ATTR_TEXTURE_ALIGNMENT, dev, &v) == 0) prop->textureAlignment = (size_t)(unsigned)v; }
+    { int v = 0; if (oc_devattr(OC_ATTR_TEXTURE_PITCH_ALIGNMENT, dev, &v) == 0) prop->texturePitchAlignment = (size_t)(unsigned)v; }
+    { int v = 0; if (oc_devattr(OC_ATTR_TOTAL_CONSTANT_MEMORY, dev, &v) == 0) prop->totalConstMem = (size_t)(unsigned)v; }
+    { int v = 0; if (oc_devattr(OC_ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, dev, &v) == 0) prop->sharedMemPerMultiprocessor = (size_t)(unsigned)v; }
+
+    // Array-shaped attributes need the per-component ids.
+    int dim[3] = {0, 0, 0};
+    static const int block_ids[3] = {OC_ATTR_MAX_BLOCK_DIM_X, OC_ATTR_MAX_BLOCK_DIM_Y, OC_ATTR_MAX_BLOCK_DIM_Z};
+    static const int grid_ids[3]  = {OC_ATTR_MAX_GRID_DIM_X,  OC_ATTR_MAX_GRID_DIM_Y,  OC_ATTR_MAX_GRID_DIM_Z};
+    for (int i = 0; i < 3; i++) if (oc_devattr(block_ids[i], dev, &dim[i]) != 0) dim[i] = 0;
+    memcpy(prop->maxThreadsDim, dim, sizeof dim);
+    for (int i = 0; i < 3; i++) if (oc_devattr(grid_ids[i], dev, &dim[i]) != 0) dim[i] = 0;
+    memcpy(prop->maxGridSize, dim, sizeof dim);
+    // Sizes that are not attributes.
+    size_t tm = 0;
+    if (oc_device_total_mem(&tm, dev) == 0) prop->totalGlobalMem = tm;
+    if (oc_device_name(prop->name, (int)sizeof prop->name, dev) != 0) prop->name[0] = 0;
+    return good();
+}
+
+cudaError_t cudaDeviceGetAttribute(int *v, int attr, int dev) {
+    if (!v) return fail(cudaErrorInvalidValue);
+    *v = 0;
+    if (oc_devattr(attr, dev, v)) return fail(cudaErrorInvalidValue);
+    return good();
+}
+
+cudaError_t cudaMemGetInfo(size_t *freeb, size_t *total) {
+    // No allocator accounting exists in the clean-room driver, so free memory is not knowable. The
+    // total is real; reporting total as free would be a lie that lets a caller over-commit.
+    if (total) *total = 0;
+    if (freeb) *freeb = 0;
+    size_t tm = 0;
+    if (oc_device_total_mem(&tm, 0) != 0) return fail(cudaErrorUnknown);
+    if (total) *total = tm;
+    if (freeb) *freeb = 0;
+    return good();
+}
 cudaError_t cudaGetDevice(int *d) { if (!d) return fail(cudaErrorInvalidValue); *d = g_device; return good(); }
 cudaError_t cudaSetDevice(int d) {
     if (d != 0) return fail(cudaErrorInvalidValue);

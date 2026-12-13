@@ -311,6 +311,65 @@ pub extern "C" fn ocx_cu_device_get_attribute(out: *mut i32, attr: i32, dev: i32
     )
 }
 
+/// Supply the device profile. The platform layer calls this; nothing is probed.
+///
+/// Argument order follows the values a real host can read from sysfs or the driver: identity,
+/// capability, memory size, and the two limits that decide whether a launch is legal.
+#[no_mangle]
+pub extern "C" fn ocx_set_device_profile(
+    major: i32,
+    minor: i32,
+    sm_count: i32,
+    total_mem: i64,
+    shared_per_block: i32,
+    warp_size: i32,
+    max_threads_per_block: i32,
+) -> i32 {
+    with(
+        |d| {
+            let mut pr = crate::context::DeviceProfile::default();
+            pr.major = major;
+            pr.minor = minor;
+            pr.sm_count = sm_count;
+            pr.total_mem = total_mem;
+            pr.shared_per_block = shared_per_block;
+            pr.shared_per_sm = shared_per_block;
+            pr.warp_size = warp_size;
+            pr.max_threads_per_block = max_threads_per_block;
+            pr.max_threads_per_sm = max_threads_per_block;
+            pr.regs_per_block = pr.regs_per_block.max(1);
+            pr.regs_per_sm = pr.regs_per_block;
+            d.contexts.set_profile(pr);
+            // The device count follows the profile: reporting a device but no profile, or the reverse,
+            // are both states a caller cannot act on.
+            d.devices.set_count(if sm_count > 0 { 1 } else { 0 });
+            crate::entry::CUDA_SUCCESS
+        },
+        999,
+    )
+}
+
+/// `cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev)`.
+#[no_mangle]
+pub extern "C" fn ocx_cu_device_total_mem(out: *mut u64, _dev: i32) -> i32 {
+    with(
+        |d| {
+            if out.is_null() {
+                return 1;
+            }
+            let Some(p) = d.contexts.profile() else {
+                // SAFETY: non-null checked.
+                unsafe { *out = 0 };
+                return 101;
+            };
+            // SAFETY: non-null checked.
+            unsafe { *out = if p.total_mem > 0 { p.total_mem as u64 } else { 0 } };
+            if p.total_mem > 0 { crate::entry::CUDA_SUCCESS } else { 999 }
+        },
+        999,
+    )
+}
+
 /// Backend identity, so a caller can tell which implementation answered.
 #[no_mangle]
 pub extern "C" fn ocx_backend_name() -> *const i8 {

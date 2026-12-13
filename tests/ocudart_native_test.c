@@ -19,9 +19,24 @@ int main(void) {
     ck("cudaGetDeviceCount", cudaGetDeviceCount(&n) == cudaSuccess);
     printf("     devices = %d\n", n);
     ck("at least one device", n >= 1);
-    /* cudaGetDeviceProperties is NOT implemented yet - llama.cpp needs it (it reads
-       multiProcessorCount and sharedMemPerBlock to pick tile sizes), so its absence is recorded as a
-       gap rather than silently skipped. */
+    cudaDeviceProp prop;
+    ck("cudaGetDeviceProperties", cudaGetDeviceProperties(&prop, 0) == cudaSuccess);
+    printf("     name=%s cc=%d.%d sm=%d warp=%d maxthreads=%d shared/block=%zu\n",
+           prop.name, prop.major, prop.minor, prop.multiProcessorCount,
+           prop.warpSize, prop.maxThreadsPerBlock, prop.sharedMemPerBlock);
+    ck("compute capability is sane", prop.major >= 1 && prop.minor >= 0);
+    ck("multiProcessorCount >= 1", prop.multiProcessorCount >= 1);
+    ck("warpSize == 32", prop.warpSize == 32);
+    ck("maxThreadsPerBlock > 0", prop.maxThreadsPerBlock > 0);
+    ck("maxGridSize[0] huge", prop.maxGridSize[0] > 1000000);
+    ck("name is not empty", prop.name[0] != 0);
+    int attr = 0;
+    ck("cudaDeviceGetAttribute(16)", cudaDeviceGetAttribute(&attr, 16, 0) == cudaSuccess);
+    printf("     attr 16 = %d\n", attr);
+    ck("unknown attribute rejected", cudaDeviceGetAttribute(&attr, 9999, 0) != cudaSuccess);
+    cudaGetLastError();
+    size_t fr = 1, tot = 1;
+    ck("cudaMemGetInfo", cudaMemGetInfo(&fr, &tot) == cudaSuccess);
 
     printf("\n-- allocation --\n");
     void *d = NULL;
