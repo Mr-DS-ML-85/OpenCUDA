@@ -555,3 +555,64 @@ now a measurement, not an assumption.
 Both §15's open question and this resolution came from the same one-line change: examine more of the
 function. The earlier "unresolved" was correct to stay unresolved — the alternative, picking the
 plausible reading, would have been wrong half the time and undetectable afterwards.
+
+## 17. Where the handle comes from — and why it is not in any API we examined
+
+Following §14's open question ("who populates `+0x100`/`+0x108`?") down three levels:
+
+### 1. `cudaStreamCreate@0x51e40` — reads, does not write
+
+```
+51e92: mov 0x108(%rbx),%rax   state
+51f4e: mov 0x100(%rbx),%r14   ops
+51fb1: call 12930
+51fb6: mov 0x100(%rbx),%r12   ops again
+52013: call 12930
+```
+
+No store to either field. So a *stream* handle does not construct the layout either — it consumes it
+from `rbx`, which is the **runtime context**, not the new stream.
+
+### 2. The helper `12930` is a vtable trampoline
+
+```
+1293e: call 46710
+12953: call *(%rax)      <- first slot of something resolved at call time
+12965: ret
+```
+
+Three instructions of work: resolve, call slot 0, return. No layout construction.
+
+### 3. The every-API helper `2a800` is a **lazy `dlsym` resolver**
+
+```
+2a82a: call 2a800
+2a83d: call dlsym@plt
+2a849: mov %rax,(%r12)    <- cache the resolved pointer
+2a84d: test %rax,%rax
+2a86b: call *%rax         <- then call it
+```
+
+**`libcudart` binds the driver through `dlsym`, not through direct linkage.** That is why every
+disassembly reference reads `<__cudaGetProcAddress@@libcudart.so.13+0xNNNN>` — the surrounding
+offsets all belong to one dynamically-resolved region.
+
+### What this means for OpenCUDA, concretely
+
+1. **The context object is built once, lazily, on first API call**, and every entry point subsequently
+   reads `+0x100`/`+0x108` from it. Our `open-furylibcuda` `OnceLock<Box<dyn Backend>>`
+   (`lib.rs`) is the same pattern arrived at independently — that is a genuine convergence, not a
+   coincidence, because both are solving "one runtime object, many entry points".
+2. **A drop-in replacement must export the same entry points**, since they are resolved by name at
+   run time. A missing symbol is not a link error; it is a `dlsym` returning NULL, which the caller
+   tests (`2a84d`) and turns into an error. That explains the "silent drop-in gap" class from
+   `spec/oc-0010`.
+3. **`+0x100`/`+0x108` are context fields**, shared by every family. The per-subsystem flags
+   (`0x4dc`/`0x4ec`/`0x4fc`/`0x53c`/`0x5c8`) live in the state object those fields point at.
+   §12's "handle" and §17's "context" are the same object seen from two call sites.
+
+### Still open
+
+The actual constructor was not found in this pass: not in `StreamCreate`, not in `GraphInstantiate`,
+not in `12930`, and `2a800` only caches resolved pointers. It is either inside `46710` or in an
+`__cudaRegisterFatBinary`-driven initialiser. Recorded as the next target rather than assumed.
