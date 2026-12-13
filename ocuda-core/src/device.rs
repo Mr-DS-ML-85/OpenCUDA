@@ -8,9 +8,34 @@ use crate::entry::{Entry, InitState, CUDA_ERROR_UNKNOWN, CUDA_SUCCESS};
 
 /// `CUDA_ERROR_INVALID_VALUE` — returned for a null out-pointer, per the measured error path.
 pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
+/// `CUDA_ERROR_INVALID_DEVICE` — appropriate for a negative or unknown ordinal (§13).
+pub const CUDA_ERROR_INVALID_DEVICE: i32 = 101;
+
+/// One API's state slot, matching the measured per-API layout (§13): each API owns its own
+/// initialisation byte and its own 32-bit state, so one API's failure must not block another.
+#[derive(Debug)]
+pub struct ApiSlot {
+    pub init: InitState,
+    pub populated: bool,
+}
+
+impl Default for ApiSlot {
+    fn default() -> Self {
+        // `.bss`: zero at load means "not initialised, not populated".
+        Self { init: InitState::NotInitialised, populated: false }
+    }
+}
+
+impl ApiSlot {
+    pub fn ready(&mut self) {
+        self.init = InitState::Ready;
+    }
+}
 
 #[derive(Debug)]
 pub struct DeviceManager {
+    /// `0x606691a` — device name has its OWN init byte (§13), so GetName must not assume GetCount ran.
+    name_init: InitState,
     /// `0x6052570` — whether the device list has been populated.
     list_populated: bool,
     /// `0x60545b8` — the cached count.
@@ -21,7 +46,7 @@ pub struct DeviceManager {
 impl Default for DeviceManager {
     fn default() -> Self {
         // Every measured global is `.bss`: zero at load, flag unset.
-        Self { list_populated: false, count: 0, init: InitState::NotInitialised }
+        Self { list_populated: false, count: 0, init: InitState::NotInitialised, name_init: InitState::NotInitialised }
     }
 }
 
@@ -32,6 +57,39 @@ impl DeviceManager {
 
     pub fn initialise(&mut self) {
         self.init = InitState::Ready;
+    }
+
+    /// `cuDeviceGetName(char *name, int len, CUdevice ordinal)`.
+    ///
+    /// Measured signature (§13): `len` is a 32-bit `int` and the ordinal is **sign-extended**, so a
+    /// negative index is representable and must be rejected rather than wrapped.
+    ///
+    /// Returns the number of bytes to copy on success, or an error code. Truncation rules are **not**
+    /// measured, so this refuses rather than silently truncating — the caller decides.
+    pub fn get_name<F>(&mut self, ordinal: i64, buf_len: i32, probe: F) -> Result<String, i32>
+    where
+        F: FnOnce(i64) -> Option<String>,
+    {
+        let ready = self.name_init == InitState::Ready;
+        if ordinal < 0 || buf_len <= 0 {
+            return Err(CUDA_ERROR_INVALID_DEVICE);
+        }
+        if !ready {
+            // No conclusion: the 999 seed stands (§11). Never success.
+            return Err(crate::entry::CUDA_ERROR_UNKNOWN);
+        }
+        let name = probe(ordinal).ok_or(CUDA_ERROR_INVALID_DEVICE)?;
+        if name.len() + 1 > buf_len as usize {
+            // Would truncate. The measured code passes `len` straight to the copy, and what it does on
+            // overflow was not observed, so this refuses instead of guessing.
+            return Err(CUDA_ERROR_INVALID_VALUE);
+        }
+        Ok(name)
+    }
+
+    /// The device-name API's own init byte (§13) — deliberately separate from `initialise`.
+    pub fn initialise_name(&mut self) {
+        self.name_init = InitState::Ready;
     }
 
     pub fn is_populated(&self) -> bool {
@@ -105,6 +163,40 @@ mod tests {
         let mut n = 0u32;
         assert_eq!(m.get_count(Some(&mut n), || 1), CUDA_ERROR_UNKNOWN);
         assert_eq!(n, 0, "nothing must be written when the call did not proceed");
+    }
+
+    #[test]
+    fn get_name_has_its_own_init_byte() {
+        // §13: cuDeviceGetName checks 0x606691a, NOT the byte cuDeviceGetCount checks. Initialising
+        // one API must not make the other ready.
+        let mut m = DeviceManager::new();
+        m.initialise();
+        assert_eq!(m.get_name(0, 256, |_| Some("X".into())), Err(CUDA_ERROR_UNKNOWN));
+        m.initialise_name();
+        assert_eq!(m.get_name(0, 256, |_| Some("X".into())), Ok("X".into()));
+    }
+
+    #[test]
+    fn negative_ordinal_is_rejected_not_wrapped() {
+        // Measured: the ordinal is sign-extended (`movslq %edx,%rbx`), so negatives are representable.
+        let mut m = DeviceManager::new();
+        m.initialise_name();
+        assert_eq!(m.get_name(-1, 256, |_| Some("X".into())), Err(CUDA_ERROR_INVALID_DEVICE));
+    }
+
+    #[test]
+    fn name_that_would_truncate_is_refused_not_cut() {
+        let mut m = DeviceManager::new();
+        m.initialise_name();
+        assert_eq!(m.get_name(0, 4, |_| Some("verylongname".into())), Err(CUDA_ERROR_INVALID_VALUE));
+        assert_eq!(m.get_name(0, 16, |_| Some("short".into())), Ok("short".into()));
+    }
+
+    #[test]
+    fn zero_length_buffer_is_invalid() {
+        let mut m = DeviceManager::new();
+        m.initialise_name();
+        assert_eq!(m.get_name(0, 0, |_| Some("X".into())), Err(CUDA_ERROR_INVALID_DEVICE));
     }
 
     #[test]

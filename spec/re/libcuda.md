@@ -548,3 +548,56 @@ Its observable contract, from the listing:
 Whether `0x187b2a0` enumerates PCI devices, DRM nodes, or an internal table; and whether the `0x100`-byte
 buffer caps the device count at 32 (0x100 / 8 bytes per entry) or is a structure of another shape.
 Recorded as unknown rather than guessed — the buffer size is measured, its interpretation is not.
+
+## 13. `cuDeviceGetName@0x3cf030`, and the per-API state arrays it exposed
+
+```
+3cf038: mov %esi,%r13d          ; arg2 = buffer length (32-bit)
+3cf03d: mov %rdi,%r12           ; arg1 = name buffer
+3cf041: movslq %edx,%rbx        ; arg3 = device ordinal, SIGN-EXTENDED to 64-bit
+3cf04b: cmpb $0x0,0x5c978c8(%rip)   # 0x606691a   <-- init byte, ONE GREATER than GetCount's
+3cf052: movl $0x3e7,-0xd0(%rbp)     error seeded 999
+3cf05c: movq $0x0,-0xb0(%rbp)       four output slots zeroed
+3cf08e: mov 0x5c834e0(%rip),%eax    # 0x6052574   <-- state flag, FOUR MORE than GetCount's
+3cf0a9: call 3aa0d0                 same helper as GetCount
+```
+
+**Signature, measured:** `(char *name, int len, CUdevice ordinal)` — `len` is a 32-bit `int` and the
+ordinal is sign-extended, so a negative device index is representable and must be rejected rather than
+wrapped.
+
+### The interesting part: the offsets are not arbitrary
+
+| API | init byte | state slot |
+|---|---|---|
+| `cuDeviceGetCount` | `0x6066919` | `0x6052570` |
+| `cuDeviceGetName` | **`0x606691a`** | **`0x6052574`** |
+
+`+1` for the init byte and `+4` for the state slot. That is not coincidence, and scanning the whole
+binary confirms it:
+
+```
+init bytes : 0x6066916 0x6066917 0x6066918 ... 0x606691f   (consecutive, 2 references each)
+state slots: 0x6052570 0x6052574 0x6052578 ... 0x60525fc   (4-byte stride, 1+ reference each)
+```
+
+**Each API therefore owns one initialisation byte and one 32-bit state slot**, in two parallel arrays.
+The per-API parallelism is the driver's actual state design — not one shared context, and not a struct
+per API, but two dense tables indexed by API.
+
+### Why this matters for `openlibcuda`
+
+It gives an ordering the clean-room driver must not violate:
+
+1. **per-API** initialisation — two APIs can be independently initialised, so a failure in one must not
+   block another;
+2. **per-API** state — the cached device count and the cached name list are separate slots, so
+   `GetName` must not assume `GetCount` ran first (the measured code checks its *own* byte);
+3. the shared enumeration helper (`0x3aa0d0`) is called from both, so the *enumeration* is common while
+   the *caching* is per-API.
+
+### Not established
+
+Whether the two arrays are bounded (how many API slots exist), and what a *set* init byte means versus a
+cleared one beyond "already initialised". The `0x6066916`–`0x606691f` range is contiguous, but the
+binary contains no measured length for it, so no bound is claimed.
