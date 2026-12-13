@@ -123,3 +123,46 @@ this one spends a kernel for all three.
 Unchanged and honestly stated: the gap is 46.6x on Ada, 53.6x on Kepler, it is structural,
 and the door to closing it is the shared-memory tile. We are now one dump away from knowing
 which of three defects blocks that door, instead of 14 probes away from knowing nothing.
+
+## 9. ROOT CAUSE FOUND — misaligned 128-bit shared stores
+
+The dump probe answered it in one run. `tests/tiledump.otx` fills a 32x32 tile into
+stride-33 padded shared memory and writes it back out before any accumulation, so the fill
+can be compared cell-by-cell against the CPU's own construction.
+
+| shared fill | As | Bs |
+|---|---|---|
+| `st.shared.v4` (128-bit) | **964 / 1024 wrong**, all zero-where-data | **931 / 1024 wrong** |
+| 4 x `st.shared` (scalar) | **0 / 1024 wrong** | **0 / 1024 wrong** |
+
+**A 128-bit shared store requires 16-byte alignment. Stride 33 is odd.** The cell address is
+`(k*33 + row) * 4` bytes, which is 16-byte aligned only when `(k*33 + row) % 4 == 0` — one
+in four. Every other vector store was silently dropped, and the kernel then computed a
+correct GEMM over a mostly-empty tile and stored zeros.
+
+That single mistake explains all three failed tiled kernels, both compilers, and all 14
+probes: every probe tested either a contiguous shared array (`oc_shdump`, stride 32, where
+alignment holds) or one accumulator (`oc_ti`, `oc_ta`), and neither exercises the
+misalignment. The failure was never in accumulation, barriers, addressing or parameters.
+It was in the store width.
+
+## 10. The rule, and what it costs
+
+Stride-33 padding and 128-bit shared stores are **incompatible**. There are two valid
+combinations:
+
+| option | shared store | bank behaviour |
+|---|---|---|
+| stride 33 + scalar stores | scalar | conflict-free, more instructions |
+| stride 36 + 128-bit stores | vector | 36 % 32 = 4 -> 8-way conflicts for row-major walks |
+
+The vendor does both: `spec/oc-0007` measured 57 `STS.128` **and** 96 scalar `STS` in
+`sgemm_32x32x32_TT_vec`. That mixed profile is now explained — the vector stores go to the
+aligned parts of the layout and the scalar stores to the padded ones.
+
+## 11. Next
+
+Rebuild `gemm_v2.otx` with scalar shared stores on the stride-33 tile and re-run the 64x64
+and 128x128 correctness tests. Everything else in that kernel is already to the measured
+vendor spec. If it comes back exact, benchmark against the 46.6x gap — the first honest
+attempt at it.
