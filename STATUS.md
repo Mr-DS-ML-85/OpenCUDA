@@ -123,3 +123,20 @@ true at once and belong in the same sentence.
 `libcufft` ships **no embedded SASS at all** (`cuobjdump --list-elf` finds no `sm_*` image), so a
 FFT replacement cannot be derived from vendor SASS the way `oc-0007` derived SGEMM. It would have to
 be built from the literature — which is why it is out of scope rather than unfinished.
+
+## GEMM: tiled v2 is now the default, 16.7x faster than the previous kernel
+
+`spec/oc-0017` §42. The shared-memory tiled kernel is exact and ships by default:
+
+| kernel | 1024³ GFLOP/s | % of 15 114 peak |
+|---|---:|---:|
+| register-blocked 4x4 (`OC_GEMM_RB=1`) | 185.5 | 1.2 % |
+| **tiled v2 (default)** | **3094.0** | **20.5 %** |
+| vendor cuBLAS | 8730.9 | 57.8 % |
+
+Gap to cuBLAS: **46.6x -> 2.82x**. Correctness: 4096/4096 at 64x64 over a 2x2 block grid,
+worst error 0.0000e+00; 0 of 65536 wrong at 256³.
+
+Three defects were behind it, all found by measurement: misaligned 128-bit shared stores,
+misaligned 128-bit shared loads, and a tile fill that omitted the `k0` and `col0` offsets.
+Store pairing, accumulation, barriers and addressing were innocent.

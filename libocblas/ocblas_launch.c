@@ -29,7 +29,9 @@ static int load_once(void) {
     // (tests/gemm_v2_blocks_test.c, spec/oc-0020) but only under its shape
     // gate in ocblas_dispatch below; other shapes fall back, never miscompute.
     g_v2 = oc_module_fn(g_mod, "oc_gemm_v2");
-    if (g_v2 && !getenv("OC_GEMM_TILED")) g_v2 = NULL;
+    // v2 is the default now that it is exact (spec/oc-0017 section 42);
+    // OC_GEMM_RB=1 forces the old register-blocked kernel for comparison.
+    if (g_v2 && getenv("OC_GEMM_RB")) g_v2 = NULL;
     g_trsm = oc_module_fn(g_mod, "oc_trsm_kernel");
     // Optional: if the container lacks the transform kernel the caller falls back to
     // the host path, so a missing entry is not an error.
@@ -47,7 +49,7 @@ int ocblas_ready(void) { return load_once(); }
 // measure a fallback and be believed.
 const char *ocblas_gemm_kernel(void) {
     if (load_once()) return "none (module load failed)";
-    if (g_v2) return "tiled v2 (shared memory 32x32, OC_GEMM_TILED=1)";
+    if (g_v2) return "tiled v2 (shared memory 32x32, default; OC_GEMM_RB=1 for the old one)";
     if (g_ff) return "register-blocked (4x4)";
     return "none";
 }
