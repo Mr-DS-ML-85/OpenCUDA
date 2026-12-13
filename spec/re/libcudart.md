@@ -732,3 +732,53 @@ widths are measured here, not the field order within each `dim3`.
 
 **14 of 44 consumer symbols now have body-level evidence** (§18's table marks the rest with `—`).
 Names and addresses for all 44 remain in `spec/re/libcudart-symbols.txt`.
+
+## 20. The ops table is the *data-movement* path — and my first hypothesis was wrong
+
+Counting reads of `+0x100` in each entry point's first `0x100` bytes:
+
+| API | ops reads | class |
+|---|---:|---|
+| `cudaMemcpyPeer@0x5d200` | **7** | data movement |
+| `cudaMemcpy_ptds@0x5cfb0` | 5 (indirect calls, §9) | data movement |
+| `cudaStreamCreateWithFlags@0x52020` | 1 | lifecycle |
+| `cudaFree@0x59d80` | 1 | lifecycle |
+| `cudaMalloc@0x59490` | **0** | lifecycle |
+| `cudaEventCreate@0x54fe0` | **0** | lifecycle |
+| `cudaEventDestroy@0x55ba0` | **0** | lifecycle |
+| `cudaMallocHost@0x59690` | **0** | lifecycle |
+| `cudaHostAlloc@0x5a500` | **0** | lifecycle |
+| `cudaGetDevice@0x516a0` | **0** | query |
+| `cudaGetDeviceCount@0x4fbb0` | **0** | query |
+
+### The hypothesis I tested, and how it failed
+
+Guess: *"creating/allocating/querying needs no dispatch; operating on existing objects does."*
+`cudaEventDestroy` **refutes** it — destroying an object also reads `+0x100` zero times. Destruction is
+local, not dispatched.
+
+### The rule the data actually supports
+
+**The ops table is the data-movement dispatch.** Copy entry points read it heavily (7 and 5 times);
+everything else reads it zero or once. Lifecycle and query calls — create, destroy, alloc, free,
+`GetDevice`, `GetDeviceCount` — are answered locally.
+
+`cudaMemcpyPeer` reading it **seven** times also matches §14's finding that P2P is separately gated on
+GeForce (`spec/oc-0014`): the peer path has to negotiate more subsystems than a plain copy.
+
+### What this means for the clean-room design
+
+`ocudart-core` currently models `Ops` as a three-slot table (`Query 0x8`, `Submit 0x10`, `Wait 0x20`)
+and calls `dispatch` from copy, capture, sync and event paths. That is consistent with the counts
+above — but the counts say something sharper: **allocators and queries should not take an `Ops` at
+all.** In Rust terms, `cudaMalloc`/`cudaFree`/`cudaGetDevice`/`EventCreate`/`EventDestroy` should take
+`&State` only, and the compiler should refuse to give them an `&Ops`.
+
+That is a change worth making for the same reason as §13: a function that cannot reach the dispatch
+table cannot accidentally dispatch.
+
+### Coverage
+
+18 of 44 consumer symbols now have measured evidence (§18 marks them). The class column above is the
+first *systematic* classification in this document — earlier sections established individual facts,
+this one separates eleven entry points into two classes with a measured criterion.
