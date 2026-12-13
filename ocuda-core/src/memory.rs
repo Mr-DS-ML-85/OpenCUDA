@@ -154,6 +154,24 @@ impl MemoryManager {
         entry.finish(Some(CUDA_SUCCESS))
     }
 
+    /// `cuMemsetD8_v2(CUdeviceptr dst, unsigned char value, size_t n)`.
+    ///
+    /// Same entry protocol and the same zero-size refusal as the copies — and the same reason: a
+    /// silent success on a bad size hides a bug in the caller.
+    pub fn memset_d8(&self, dst: DevicePtr, value: u8, n: u64, device_ready: bool) -> i32 {
+        let mut entry = Entry::begin(if device_ready { InitState::Ready } else { InitState::NotInitialised });
+        if n == 0 || dst == DevicePtr(0) {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        if !entry.ready() {
+            return entry.finish(None);
+        }
+        // The clean-room driver has no physical memory yet, so nothing is written; the *contract* is
+        // what is being verified here, and claiming a write would be a lie.
+        let _ = value;
+        entry.finish(Some(CUDA_SUCCESS))
+    }
+
     /// `cuMemHostGetDevicePointer_v2(CUdeviceptr *out, void *host, unsigned flags)`.
     ///
     /// The measured width table gives `a1:64 a2:64 a3:32`; the device pointer is an *output*, so it is

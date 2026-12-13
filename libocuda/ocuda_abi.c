@@ -23,6 +23,7 @@ extern int  ocx_cu_mem_host_alloc(size_t *out, uint64_t bytes, uint32_t flags);
 extern int  ocx_cu_mem_host_get_device_pointer(uint64_t *out, size_t host, uint32_t flags);
 extern int  ocx_cu_mem_free_host(size_t ptr);
 extern int  ocx_cu_memcpy(uint64_t dst, uint64_t src, uint64_t count);
+extern int  ocx_cu_memset_d8(uint64_t dst, unsigned char value, uint64_t n);
 extern int  ocx_cu_module_load_data(uint64_t *out, const uint8_t *image, uint64_t len);
 extern int  ocx_cu_module_get_function(uint64_t *out, uint64_t module, const char *name);
 extern int  ocx_cu_launch_kernel(uint64_t func, int gx, int gy, int gz, int bx, int by);
@@ -61,6 +62,12 @@ int cuMemcpyDtoH_v2(void *dst, unsigned long long src, size_t count) {
 }
 int cuMemcpyDtoD_v2(unsigned long long dst, unsigned long long src, size_t count) {
     return ocx_cu_memcpy((uint64_t)dst, (uint64_t)src, (uint64_t)count);
+}
+int cuMemsetD8_v2(unsigned long long dst, unsigned char value, size_t n) {
+    return ocx_cu_memset_d8((uint64_t)dst, value, (uint64_t)n);
+}
+int cuMemsetD8(unsigned long long dst, unsigned char value, size_t n) {
+    return cuMemsetD8_v2(dst, value, n);
 }
 int cuModuleLoadData(void **module, const void *image) {
     // The length is not part of the measured signature; the vendor's loader reads its own header.

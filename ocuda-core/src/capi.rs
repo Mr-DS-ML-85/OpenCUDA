@@ -145,6 +145,12 @@ pub extern "C" fn ocx_cu_memcpy(dst: u64, src: u64, count: u64) -> i32 {
     with(|d| d.memory.copy(dst, src, count, d.initialised), 999)
 }
 
+/// `cuMemsetD8_v2(unsigned long long dst, unsigned char value, size_t n)`.
+#[no_mangle]
+pub extern "C" fn ocx_cu_memset_d8(dst: u64, value: u8, n: u64) -> i32 {
+    with(|d| d.memory.memset_d8(crate::abi::DevicePtr(dst), value, n, d.initialised), 999)
+}
+
 /// `cuMemHostAlloc(void **out, size_t bytes, unsigned flags)`.
 #[no_mangle]
 pub extern "C" fn ocx_cu_mem_host_alloc(out: *mut usize, bytes: u64, flags: u32) -> i32 {

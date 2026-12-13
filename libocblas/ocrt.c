@@ -14,6 +14,7 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <stdlib.h>
 
 // ---- our runtime's exported ABI (declared by us, not by a vendor header) ----
 extern int cuInit(unsigned flags);
@@ -91,15 +92,26 @@ int oc_memset(oc_devptr dst, int byte, size_t bytes) {
     // push it over PCIe in a loop, which measured 1.1 GB/s where the device can do an
     // order of magnitude more. Resolved from RTLD_DEFAULT so it comes from
     // libcuda.so.1 - the one binary interface this project does not replace.
-    static void *(*sym)(void) = NULL;
+    static int (*sym)(uint64_t, unsigned char, size_t) = NULL;
     static int tried = 0;
     if (!tried) {
         tried = 1;
-        sym = (void *(*)(void))0;
-        void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-        if (h) dlerror();
-        sym = (void *(*)(void))dlsym(RTLD_DEFAULT, "cuMemsetD8_v2");
-        if (!sym) sym = (void *(*)(void))dlsym(RTLD_DEFAULT, "cuMemsetD8");
+        // Resolve the PLAIN symbol first. If libocuda is the linked driver this binds to our own
+        // memset; if open-furylibcuda is linked it binds to its re-export. Only when neither is
+        // present AND the vendor shim was explicitly requested do we open libcuda.so.1 - opening it
+        // unconditionally was a hidden dependency on NVIDIA user-space in a "dependency free" build,
+        // and it defeated the OC_VENDOR_DRIVER gate (spec/oc-0024).
+        sym = (int (*)(uint64_t, unsigned char, size_t))dlsym(RTLD_DEFAULT, "cuMemsetD8_v2");
+        if (!sym) sym = (int (*)(uint64_t, unsigned char, size_t))dlsym(RTLD_DEFAULT, "cuMemsetD8");
+        if (!sym) {
+            const char *v = getenv("OC_VENDOR_DRIVER");
+            if (v && v[0] == '1') {
+                void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+                if (h) dlerror();
+                sym = (int (*)(uint64_t, unsigned char, size_t))dlsym(RTLD_DEFAULT, "cuMemsetD8_v2");
+                if (!sym) sym = (int (*)(uint64_t, unsigned char, size_t))dlsym(RTLD_DEFAULT, "cuMemsetD8");
+            }
+        }
     }
     if (sym && bytes) {
         int (*fn)(uint64_t, unsigned char, size_t) =

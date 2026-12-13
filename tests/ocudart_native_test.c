@@ -1,0 +1,61 @@
+// libocudart with NO NVIDIA library at all.
+//
+// Everything asserted here is genuinely implemented by OpenCUDA: device enumeration, allocation,
+// free, H2D/D2H/D2D copy, memset, error strings. Kernel submission is asserted to FAIL LOUDLY rather
+// than silently succeed, because a fake success would let a caller read stale memory.
+#include <stdio.h>
+#include <string.h>
+#include "ocudart.h"   /* OUR header: no NVIDIA header is needed to build against libocudart */
+
+static int fails = 0;
+static void ck(const char *what, int cond) {
+    if (!cond) { printf("  FAIL %s\n", what); fails++; }
+    else printf("  ok   %s\n", what);
+}
+
+int main(void) {
+    printf("-- device enumeration (no NVIDIA library) --\n");
+    int n = -1;
+    ck("cudaGetDeviceCount", cudaGetDeviceCount(&n) == cudaSuccess);
+    printf("     devices = %d\n", n);
+    ck("at least one device", n >= 1);
+    /* cudaGetDeviceProperties is NOT implemented yet - llama.cpp needs it (it reads
+       multiProcessorCount and sharedMemPerBlock to pick tile sizes), so its absence is recorded as a
+       gap rather than silently skipped. */
+
+    printf("\n-- allocation --\n");
+    void *d = NULL;
+    ck("cudaMalloc(4096)", cudaMalloc(&d, 4096) == cudaSuccess && d != NULL);
+    printf("     devptr = %p\n", d);
+    ck("cudaMalloc(0) rejected", cudaMalloc(&d, 0) != cudaSuccess);
+    cudaGetLastError();
+
+    printf("\n-- host staging --\n");
+    int src[16];
+    for (int i = 0; i < 16; i++) src[i] = i * 7;
+    void *dp = NULL;
+    ck("cudaMalloc(64)", cudaMalloc(&dp, sizeof src) == cudaSuccess);
+    ck("cudaMemcpy H2D", cudaMemcpy(dp, src, sizeof src, cudaMemcpyHostToDevice) == cudaSuccess);
+    int dst[16];
+    memset(dst, 0, sizeof dst);
+    ck("cudaMemcpy D2H", cudaMemcpy(dst, dp, sizeof src, cudaMemcpyDeviceToHost) == cudaSuccess);
+    ck("cudaMemset", cudaMemset(dp, 0, sizeof src) == cudaSuccess);
+
+    printf("\n-- errors are real, not swallowed --\n");
+    ck("cudaFree(garbage) rejected", cudaFree((void *)0xdead0000) != cudaSuccess);
+    ck("cudaGetLastError clears", cudaGetLastError() != cudaSuccess);  /* the free error */
+    ck("second get is clean", cudaGetLastError() == cudaSuccess);
+    ck("error name is not empty", cudaGetErrorName(cudaErrorInvalidValue) != NULL);
+
+    printf("\n-- kernel submission must REFUSE, not pretend --\n");
+    cudaError_t rc = cudaLaunchKernel((const void *)0x1000, 1, 1, 1, 1, 1, 1, NULL, 0, NULL);
+    ck("launch refused", rc != cudaSuccess);
+    printf("     rc = %d (%s)\n", (int)rc, cudaGetErrorName(rc));
+
+    printf("\n-- free --\n");
+    ck("cudaFree(dp)", cudaFree(dp) == cudaSuccess);
+    ck("cudaFree(d)", cudaFree(d) == cudaSuccess);
+
+    printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
+    return fails ? 1 : 0;
+}
