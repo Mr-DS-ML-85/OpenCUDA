@@ -489,3 +489,62 @@ It is a *behavioural* contract, cheap to state and easy to get wrong:
 Reporting success-by-default is the natural implementation and it is **wrong** — the vendor's own
 library reports 999 on any path that never reached a conclusion. A drop-in that returned `CUDA_SUCCESS`
 for an unwalked path would silently pass failures up to `llama.cpp`.
+
+## 12. `cuDeviceGetCount@0x3ced80` — read past the prologue
+
+```
+3cedd0: mov 0x6052570,%eax        ; is the device LIST populated?
+3cedd6: test %eax,%eax
+3cedd8: je  3cedf8                ; not yet -> probe
+3cedeb: call 3aa0d0               ; populated -> use the existing list
+3cedf8: lea -0x80(%rbp),%rdi
+3cedfc: mov $0x100,%esi           ; probe buffer = 0x100 bytes
+3cee09: call 187b2a0              ; device enumeration
+3cee12: test %rbx,%rbx
+3cee15: je  3cefa8                ; NULL out-pointer -> error path
+3cee1b: mov 0x60545b8,%edx        ; GLOBAL device count
+3cee21: mov %edx,(%rbx)           ; *count = that value
+3cee23: mov %eax,-0xc0(%rbp)      ; error = enumeration result
+```
+
+So `cuDeviceGetCount(int *count)` is:
+
+1. a **global list-populated flag** at `0x6052570`;
+2. if unset, enumerate into a **`0x100`-byte stack buffer** via `0x187b2a0`;
+3. write the **global device count** at `0x60545b8` into `*count`;
+4. a **null out-pointer is an error path**, not a crash;
+5. the error slot is seeded 999 (§11) and overwritten with the enumeration result.
+
+### The globals are all `.bss` — zero at load
+
+| symbol | address | section | initial value |
+|---|---|---|---|
+| list-populated flag | `0x6052570` | **`.bss`** (NOBITS) | **0** |
+| device count | `0x60545b8` | **`.bss`** | **0** |
+| init byte | `0x6066919` | **`.bss`** | **0** |
+| **stub magic** | `0x60543a0` | **`.bss`** | **0** |
+
+The last row completes §9: `cmpl $0x321cba00, 0x60543a0` compares against a **zero-initialised `.bss`
+slot**, so in the real library the magic never matches and the stub branch is never taken. The magic
+exists only so a *stub* build can mark itself.
+
+### Why this is the right first implementation to reproduce
+
+`cuDeviceGetCount` needs no GPU: it reports a cached count, enriched by enumeration. A clean-room driver
+can therefore implement it, and be validated, **before any submission path exists** — which is exactly
+what an open driver needs first.
+
+Its observable contract, from the listing:
+
+| input | behaviour |
+|---|---|
+| valid pointer | writes the count, returns the enumeration result |
+| **NULL pointer** | error path — must not write, must not fault |
+| first call | enumerates, then caches |
+| later calls | served from the cache |
+
+### Not established
+
+Whether `0x187b2a0` enumerates PCI devices, DRM nodes, or an internal table; and whether the `0x100`-byte
+buffer caps the device count at 32 (0x100 / 8 bytes per entry) or is a structure of another shape.
+Recorded as unknown rather than guessed — the buffer size is measured, its interpretation is not.
