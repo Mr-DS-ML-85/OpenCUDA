@@ -549,3 +549,53 @@ single value rather than a hypothesis.
 The earlier attempt to dump from the real kernel failed on `ocModuleGetFunction rc=400` in the
 probe harness (§29). That harness bug must be fixed first — it is the only thing standing
 between this file and the answer.
+
+## 34. Two bugs in the probe harness, both found by validating the PTX
+
+The `rc=400` from §29 was never a kernel bug. `ptxas` gave the answer in one line:
+
+```
+ptxas /tmp/fd.ptx, line 76; error : Unknown symbol '$L_kdone'
+```
+
+The probe cut the source at the accumulate section, which removed `label kdone` while the
+k-loop still branched to it. **`ocgen` emitted PTX with a dangling label reference without
+complaining** — a compiler defect in its own right, and the reason a load failure surfaced
+as a missing symbol rather than a diagnostic.
+
+Second harness bug, mine: the Bs dump computed `(4224 + lt2) * 4` instead of `4224 + lt2*4`,
+so it wrote past the output buffer and reported 931/1024 wrong for a tile that was fine. That
+single bad address produced the false conclusion in §32 that "the reads were never verified
+in the failing kernel".
+
+## 35. The fill in the failing kernel is exact
+
+With both harness bugs fixed, `tests/gemm_fill2.otx` dumps the patched tile from `gemm_v2`
+itself:
+
+```
+rc=0  PATCHED fill: As 0/1024 wrong, Bs 0/1024 wrong
+As[0..3] = -1.00000 -0.87500 -0.75000 -0.62500   (exact)
+```
+
+So the `k0`/`col0` patch is not merely innocent (§31) — it is **correct**, and the tile it
+produces matches the CPU construction cell for cell.
+
+## 36. The defect is now confined to the accumulate read addressing
+
+The facts that survive:
+
+| fact | evidence |
+|---|---|
+| tile fill exact in the failing kernel | this section, 0/1024 both tiles |
+| first product wrong: 0.1875 vs 1.25 | trajectory probe |
+| As[0] must be −1.0, Bs[0] must be −1.25 | dumped from the same kernel |
+| product of those two is 1.25 | arithmetic |
+
+`acc00 += a0 * b0` should therefore be 1.25 and is 0.1875. With the tile proven correct and
+the FMA lines read and verified, the only remaining stage is **how the accumulate loop
+addresses `sa` and `sb`** — including whether those two base registers survive the fill
+section intact.
+
+That is one dump: write `a0` and `b0` to `C[8]`/`C[9]` at `kk = 0`, next to the tile dump
+that already works.

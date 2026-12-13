@@ -217,6 +217,7 @@ branch fillB
 label fillBdone
 bar.sync
 
+label kdone
 set.imm 1056 -> k1056
 mov.u32 lt -> lt2
 label dA
@@ -237,8 +238,7 @@ branch.if p, dBd
 mul.wide lt2, 4 -> off
 add.ptr sb, off -> pa
 ld.shared pa -> vt
-set.imm 4224 -> g
-add.u32 g, lt2 -> g
+add.u32 k1056, lt2 -> g
 mul.wide g, 4 -> off
 add.ptr C, off -> pb
 store.f32 pb, vt
