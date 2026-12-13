@@ -466,3 +466,53 @@ boundary instead:
 
 > `otxas` can encode instructions correctly — proven by matching vendor bytes.
 > It cannot yet package them into a cubin the driver accepts.
+
+## 20. The header fix — `ET_EXEC` and `e_flags = 0x230523`
+
+`readelf -h` on the vendor minimal cubin versus ours showed the fault that every section-level
+comparison had missed, because it lives in the ELF header, not in any section:
+
+| field | vendor `mini.cubin` | ours (before) |
+|---|---|---|
+| `e_type` | **`EXEC` (2)** | `REL` (1) |
+| `e_flags` | **`0x230523`** | `0x35` |
+
+`0x230523`'s low byte is `0x23` = 35 = `sm_35`; the high bits carry toolkit identity. Our `0x35`
+set only the architecture and left the rest of the word zero. And the file is an **executable**,
+not a relocatable object — a distinction no section header reveals.
+
+Simultaneously our `.nv.info.<entry>` became **byte-identical** to the vendor's:
+
+```
+vendor  04370400 72000000 031bff00 041c0400 18000000
+ours    04370400 72000000 031bff00 041c0400 18000000
+```
+
+### Effect
+
+The failure changed class on the GT 710:
+
+```
+before  rc=300  INVALID_SOURCE  (rejected cleanly)
+after   SIGSEGV                 (driver accepted it far enough to fault the process)
+```
+
+A clean rejection turning into a fault is not success, and it is not a regression to be hidden:
+it means the loader now gets **past** the structural validation that produced `300` and proceeds
+further into the binary than before. The crash is the next thing to diagnose, not the last thing.
+
+## 21. Honest closing state for `otxas` stage 1
+
+Eight build attempts. Each one eliminated exactly one measured difference:
+
+1. flat section names → per-kernel names
+2. missing `e_flags` → `209`, proving the arch flag is read
+3. missing `.nv.info.<entry>`, `.nv.constant0`, `.nv.shared` → `300`
+4. wrong `sh_link`, wrong `.constant0` type/size → `300`
+5. invented `.nv.rel.action` body → measured, `300`
+6. fat-kernel attribute block → 20-byte block, `300`
+7. missing `STT_SECTION` symbols → added, `300`
+8. **`ET_REL` + `e_flags 0x35` → `ET_EXEC` + `0x230523` → SIGSEGV**
+
+That last step is the first change in six attempts to move the *class* of failure rather than
+just its constant. It is where the next session starts.

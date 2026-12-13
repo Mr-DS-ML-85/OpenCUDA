@@ -77,8 +77,8 @@ static size_t write_cubin(const char *path, const char *entry,
     memcpy(eh->e_ident,ELFMAG,SELFMAG);
     eh->e_ident[EI_CLASS]=ELFCLASS64; eh->e_ident[EI_DATA]=ELFDATA2LSB;
     eh->e_ident[EI_VERSION]=EV_CURRENT;
-    eh->e_type=ET_REL; eh->e_machine=190; eh->e_version=EV_CURRENT;
-    eh->e_flags=0x35; eh->e_shoff=off_sh; eh->e_ehsize=sizeof(Elf64_Ehdr);
+    eh->e_type=ET_EXEC; eh->e_machine=190; eh->e_version=EV_CURRENT;
+    eh->e_flags=0x230523;  // low byte 0x23 = 35 = sm_35, high bits = toolkit eh->e_shoff=off_sh; eh->e_ehsize=sizeof(Elf64_Ehdr);
     eh->e_shentsize=sizeof(Elf64_Shdr); eh->e_shnum=NSEC; eh->e_shstrndx=1;
 
     memcpy(b+off_shs,shstr,shstr_sz); memcpy(b+off_str,strtab,strtab_sz);
