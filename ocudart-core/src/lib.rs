@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod capture;
+pub mod event;
 pub mod gate;
 pub mod handle;
 pub mod memcpy;

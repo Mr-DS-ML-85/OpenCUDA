@@ -70,6 +70,7 @@ pub struct State {
     cap_begin: std::sync::atomic::AtomicBool,
     cap_end: std::sync::atomic::AtomicBool,
     exec_update: std::sync::atomic::AtomicBool,
+    event: std::sync::atomic::AtomicBool,
 }
 
 use std::sync::atomic::Ordering;
@@ -85,6 +86,7 @@ impl State {
             o if o == flag::CAPTURE_BEGIN => Some(&self.cap_begin),
             o if o == flag::CAPTURE_END => Some(&self.cap_end),
             o if o == flag::GRAPH_EXEC_UPDATE => Some(&self.exec_update),
+            o if o == flag::EVENT => Some(&self.event),
             _ => None,
         }
     }
