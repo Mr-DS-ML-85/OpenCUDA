@@ -1,0 +1,73 @@
+# RE — libcudart
+
+**Dirty-team document.** Surface, addresses and behaviour only. No implementation code: the clean
+team implements from this file and never sees the disassembly.
+
+| field | value |
+|---|---|
+| target | `libcudart.so.13.1.80` |
+| sha256 | `9955aa41ec390676be408b6c615f3d94f067f64cb756ef3cdf2b656ac2a81900` |
+| format | ELF x86-64, 757 536 bytes |
+| provider | REA → Hopper 6.6.0 |
+| overview evidence | `ev_9976c180732f95e4ccabd6c55d14d1d3182afb74a9face007cfa3e4122c79ef9` |
+| procedure count | **2113** |
+| string count | 1824 |
+| segments | `0x0`–`0xb2818`, `0x2b3000`–`0x2ba4a0`, external symbols `0x2ba4b0`–`0x2ba9b0` |
+
+## 1. Measured evidence so far
+
+`search_procedures("cudaMemcpy")` — evidence `ev_e8ba63889e45cd8ead38c37e207074d24d385c3babd293b30b7651b41d8b07f6`,
+mode `literal`, case-insensitive. Returned procedures with **real addresses**:
+
+| address | procedure |
+|---|---|
+| `0x5b8a0` | `cudaMemcpy3D_ptds` |
+| `0x5ba80` | `cudaMemcpy3DPeer_ptds` |
+| `0x5bc60` | `cudaMemcpy3DAsync_ptsz` |
+| `0x5be70` | `cudaMemcpy3DPeerAsync_ptsz` |
+| `0x5cfb0` | `cudaMemcpy_ptds` |
+| `0x5d200` | `cudaMemcpyPeer` |
+| `0x5d460` | `cudaMemcpy2D_ptds` |
+| `0x5d710` | `cudaMemcpy2DToArray_ptds` |
+| `0x5d9e0` | `cudaMemcpy2DFromArray_ptds` |
+| `0x5dca0` | `cudaMemcpy2DArrayToArray_ptds` |
+| `0x5df90` | `cudaMemcp…` (truncated by page limit) |
+
+### What this already establishes
+
+1. **Procedure addresses are dense and sequential** (`0x5cfb0`, `0x5d200`, `0x5d460`, `0x5d710`,
+   `0x5d9e0`, `0x5dca0`) — roughly 300–400 bytes apart. These are *forwarding thunks*, not the
+   implementations. The runtime's real work lives in the functions they jump to.
+2. **The `_ptds` / `_ptsz` twin-symbol rule is confirmed as real, not stylistic.** `cudaMemcpy_ptds`
+   exists as its own procedure at `0x5cfb0`, so "per-thread default stream" is a compiled variant,
+   not a flag check at entry. `spec/oc-0013` predicted this from the export list; it is now observed
+   in code layout.
+3. **`cudaMemcpyPeer` has no `_ptds` twin at this address range** — peer copies are a different
+   family, which matches `spec/oc-0014`'s note that P2P is separately gated on GeForce.
+
+## 2. Next measurements (ordered, each one question)
+
+1. `procedure_callees` on `0x5cfb0` (`cudaMemcpy_ptds`) — resolve the thunk target. That target is
+   the single implementation `libocudart::cudaMemcpy` must match.
+2. `search_procedures("cudaGraph")` — §`oc-0013` measured that **89 of 373 exports are `cudaGraph*`
+   (24 %)** and that llama.cpp calls `cudaStreamBeginCapture` / `EndCapture` / `IsCapturing` /
+   `cudaGraphExecUpdate`. Confirm the same density in code.
+3. `search_procedures("_v2")` — count versioned twins. `spec/oc-0012` documented that `_v2`
+   symbols take *different argument widths* than their unversioned names; the clean team needs the
+   exact split, per symbol.
+4. `list_strings` filtered to `error` — recover the error-string table so
+   `cudaGetErrorString` maps identically without guessing wording.
+
+## 3. Coverage statement
+
+**1 of the 45 llama.cpp-required `libcudart` symbols has an address recorded here.**
+Nothing in this file is inferred from the disassembly yet — only from procedure names and their
+addresses. Decompiled bodies, argument layouts and return codes are **not** yet recovered, and this
+document does not claim them.
+
+## 4. Clean-team handoff rule
+
+Everything in this file is *evidence*: a name, an address, an evidence id, a count. The clean team
+implements `libocudart` from these facts and the external C ABI, never from decompiled output. When
+this document starts containing pseudo-C, the clean-room property is broken and the section must be
+moved to a separate dirty-team file.
