@@ -31,6 +31,13 @@ int  oc_free(oc_devptr p);
 int  oc_h2d(oc_devptr dst, const void *src, size_t bytes);
 int  oc_d2h(void *dst, oc_devptr src, size_t bytes);
 int  oc_memset(oc_devptr dst, int byte, size_t bytes);
+
+// ---- pinned host memory --------------------------------------------------
+// Page-locked host memory via cuMemHostAlloc. cudaHostAlloc returning malloc'd
+// memory would make cudaHostGetDevicePointer impossible to answer honestly.
+int  oc_host_alloc(void **host, size_t bytes, unsigned flags);
+int  oc_host_free(void *host);
+int  oc_host_devptr(void **dev, void *host, unsigned flags);
 int  oc_sync(void);
 
 // ---- modules and launch --------------------------------------------------

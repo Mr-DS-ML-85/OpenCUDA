@@ -19,6 +19,9 @@ extern int cuInit(unsigned flags);
 extern int cuDeviceGetCount(int *count);
 extern int cuCtxCreate_v2(void **ctx, unsigned flags, int dev);
 extern int cuMemAlloc_v2(uint64_t *ptr, size_t bytes);
+extern int cuMemHostAlloc(void **pp, size_t bytes, unsigned flags);
+extern int cuMemHostGetDevicePointer_v2(uint64_t *pdptr, void *p, unsigned flags);
+extern int cuMemFreeHost(void *p);
 extern int cuMemFree_v2(uint64_t ptr);
 extern int cuMemcpyHtoD_v2(uint64_t dst, const void *src, size_t bytes);
 extern int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t bytes);
@@ -143,4 +146,32 @@ double oc_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+// ---- pinned host memory --------------------------------------------------
+// Page-locked through the driver, so the pointer is real pinned memory and
+// cuMemHostGetDevicePointer can map it. Refusing is better than silently handing
+// back ordinary malloc'd memory, which is what the runtime layer used to do.
+int oc_host_alloc(void **host, size_t bytes, unsigned flags) {
+    if (!host) return fail("oc_host_alloc", -1);
+    void *p = 0;
+    int rc = cuMemHostAlloc(&p, bytes, flags);
+    if (rc) return fail("cuMemHostAlloc", rc);
+    *host = p;
+    return 0;
+}
+
+int oc_host_free(void *host) {
+    if (!host) return 0;
+    int rc = cuMemFreeHost(host);
+    return rc ? fail("cuMemFreeHost", rc) : 0;
+}
+
+int oc_host_devptr(void **dev, void *host, unsigned flags) {
+    if (!dev || !host) return fail("oc_host_devptr", -1);
+    uint64_t d = 0;
+    int rc = cuMemHostGetDevicePointer_v2(&d, host, flags);
+    if (rc) return fail("cuMemHostGetDevicePointer", rc);
+    *dev = (void *)(uintptr_t)d;
+    return 0;
 }

@@ -33,3 +33,7 @@ echo "--- ocudart_kernel_capture_test ---"
 ./target/release/ocgen compile tests/vadd_capture.otx -o "$OUT/vadd.ptx" >/dev/null
 gcc $CFLAGS_TEST -o "$OUT/ocudart_kcap_test" tests/ocudart_kernel_capture_test.c $LIBS
 "$OUT/ocudart_kcap_test" "$OUT/vadd.ptx"
+
+echo "--- ocudart_pinned_test ---"
+gcc $CFLAGS_TEST -o "$OUT/ocudart_pinned_test" tests/ocudart_pinned_test.c $LIBS
+"$OUT/ocudart_pinned_test"

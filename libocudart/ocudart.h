@@ -71,6 +71,7 @@ cudaError_t cudaFree(void *p);
 cudaError_t cudaMallocHost(void **p, size_t bytes);
 cudaError_t cudaHostAlloc(void **p, size_t bytes, unsigned flags);
 cudaError_t cudaFreeHost(void *p);
+cudaError_t cudaHostGetDevicePointer(void **dev_ptr, void *host_ptr, unsigned flags);
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, int kind);
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t bytes, int kind, cudaStream_t s);
 cudaError_t cudaMemset(void *dst, int value, size_t bytes);

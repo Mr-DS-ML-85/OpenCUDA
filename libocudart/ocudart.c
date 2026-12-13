@@ -66,20 +66,37 @@ cudaError_t cudaMalloc(void **p, size_t bytes) {
 }
 cudaError_t cudaFree(void *p) { return oc_free((oc_devptr)(uintptr_t)p) ? fail(cudaErrorInvalidValue) : good(); }
 
-// Pinned host memory: real host allocation. Our transfers are synchronous, so the
-// "pinned" part buys nothing yet, and that is stated rather than implied.
+// Pinned host memory is genuinely page-locked through the driver (ocrt ->
+// cuMemHostAlloc). This used to call malloc, which made cudaHostGetDevicePointer
+// unanswerable and made every "pinned" transfer a lie.
 cudaError_t cudaMallocHost(void **p, size_t bytes) {
     if (!p) return fail(cudaErrorInvalidValue);
-    void *m = malloc(bytes ? bytes : 1);
-    if (!m) return fail(cudaErrorMemoryAllocation);
-    *p = m; return good();
+    void *m = NULL;
+    if (oc_host_alloc(&m, bytes ? bytes : 1, 0) != 0) return fail(cudaErrorMemoryAllocation);
+    *p = m;
+    return good();
 }
 cudaError_t cudaHostAlloc(void **p, size_t bytes, unsigned flags) {
-    if (flags & ~(cudaHostAllocPortable | cudaHostAllocMapped | cudaHostAllocWriteCombined))
-        return fail(cudaErrorInvalidValue);
-    return cudaMallocHost(p, bytes);
+    if (!p) return fail(cudaErrorInvalidValue);
+    // CU_POINTER_ATTRIBUTE / host flags: pass portable (+1) and mapped (+2) through,
+    // drop write-combined (+4) which the driver treats as advisory.
+    unsigned drv_flags = 0;
+    if (flags & cudaHostAllocPortable) drv_flags |= 1u;
+    if (flags & cudaHostAllocMapped) drv_flags |= 2u;
+    void *m = NULL;
+    if (oc_host_alloc(&m, bytes ? bytes : 1, drv_flags) != 0) return fail(cudaErrorMemoryAllocation);
+    *p = m;
+    return good();
 }
-cudaError_t cudaFreeHost(void *p) { free(p); return good(); }
+cudaError_t cudaHostGetDevicePointer(void **dev, void *host, unsigned flags) {
+    if (!dev || !host) return fail(cudaErrorInvalidValue);
+    if (oc_host_devptr(dev, host, flags) != 0) return fail(cudaErrorInvalidValue);
+    return good();
+}
+cudaError_t cudaFreeHost(void *p) {
+    if (!p) return fail(cudaErrorInvalidValue);
+    return oc_host_free(p) ? fail(cudaErrorInvalidValue) : good();
+}
 
 cudaError_t cudaMemcpy(void *dst, const void *src, size_t bytes, int kind) {
     if (!dst || !src) return fail(cudaErrorInvalidValue);
