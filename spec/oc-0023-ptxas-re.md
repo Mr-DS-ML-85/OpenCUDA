@@ -351,3 +351,64 @@ is the signal to stop guessing at section bodies and **measure two things**:
 
 Both are single commands. Neither is a design decision. Until they are taken, `otxas` stage 1
 stays incomplete and says so.
+
+## 17. Both measurements taken — the attribute shapes were wrong, and still `300`
+
+Vendor `ptxas` was run on the smallest possible kernel (`.visible .entry mini() { ret; }`,
+`-arch sm_35`) purely as an **RE sample**, giving the true minimal-cubin shapes:
+
+| section | fat kernel (`k_cvta`) | **minimal kernel (`mini`)** |
+|---|---:|---:|
+| `.nv.info` | `0x30` | **`0x30`**, but size fields are `04` not `05` |
+| `.nv.info.<entry>` | `0x34` | **`0x14` (20 bytes)** |
+| `.nv.rel.action` | `0xd8` | `0xd8` (identical shape) |
+| `.nv.constant0.<entry>` | `0x148` | `0x140` |
+| `.text.<entry>` | `0x80` | `0x40` |
+| `.nv.shared.<entry>` | `0x400` | **absent** |
+
+So my 52-byte `.nv.info.<entry>` was copied from a *fat* kernel. A minimal one is 20 bytes:
+
+```
+04370400 72000000      EIATTR_CUDA_API_VERSION = 0x72
+031bff00               attr 0x1b = 0xff
+041c0400 18000000      attr 0x1c = 0x18  (24 registers)
+```
+
+And `.nv.rel.action` is now **fully measured**, `0xd8` bytes: a `4b000000` count header, then
+24 records of `{group, offset, 0x08, size}` covering `0x00..0x38` for groups `0..2`, ending
+`00000014 2c000000`. Note the `k_cvta` `.nv.info.<entry>` REGCOUNT was `0x68` (104), not `0x28`.
+
+All of this is now in `tests/cubin_write.c` — 9 sections, `0x40` text with `NOP` padding, real
+`RELOC` body, 20-byte per-kernel attributes.
+
+**Result: `209` locally (arch, as designed) and `300` on the GT 710. Unchanged.**
+
+### What that rules out
+
+Six attempts have eliminated every section-level explanation:
+
+| hypothesis | verdict |
+|---|---|
+| flat section names | eliminated (§13) |
+| missing `e_flags` | eliminated (§13) — `209` proved it is read |
+| missing per-kernel sections | eliminated (§13) |
+| wrong `.text` flags/align | eliminated (§13) |
+| wrong `sh_link` | eliminated (§16) |
+| invented `.nv.rel.action` body | eliminated (§17) — now measured |
+| fat-kernel `.nv.info.<entry>` | eliminated (§17) — now 20 bytes |
+
+Since every *structural* field now matches a vendor cubin that loads, and `300` persists, the
+remaining difference is either in the **record contents** (the attribute payloads reference
+kernel-specific data we have not modelled) or in a **section we still do not emit at all**
+(`.nv.constant0` body is `0x140` zeros — a real one contains kernel parameters and the
+`EIATTR_KPARAM_INFO` offsets).
+
+### Honest conclusion for stage 1
+
+The container is understood at the *layout* level and not at the *semantic* level. Producing a
+cubin the driver accepts requires modelling `.nv.constant0` parameter records, which is a
+different piece of work from ELF layout and was not attempted here.
+
+Six build attempts, each removing a measured difference, none producing a load. The right next
+step is not a seventh guess: it is to **diff the `.nv.constant0` body** of `mini` against our
+zeros, the same way §16 diffed the headers. That comparison has not been made.
