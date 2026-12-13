@@ -341,3 +341,45 @@ observable order is preserved (state fetch → null check → validate → flag 
 The *meaning* of each flag is inferred from the API that reads it, not measured. `0x4ec` gates
 `BeginCapture` and `0x4fc` gates `EndCapture`, so the plausible reading is "capture active" and
 "capture complete", but nothing here proves it. Recorded as inference.
+
+## 12. `cudaGraphLaunch` — the state is reached *through the handle*
+
+`cudaGraphLaunch@0x81970`:
+
+```
+8199d: call 2a800            get runtime state
+819a5: mov $0x4,%eax        stage InvalidValue
+819aa: test %rbx,%rbx       null-check the USER HANDLE (r8/3rd arg)
+819b6: call 42b00           validate
+819bb: test %eax,%eax
+819c3: mov 0x108(%rbx),%rax  <-- DE-REFERENCE THE HANDLE at offset 0x108
+819ca: mov 0x4dc(%rax),%edx  <-- flag lives in the object found there
+819d0: test %edx,%edx
+```
+
+### Why this matters
+
+The flags in §11 are **not** at fixed offsets in one global block. They are at fixed offsets in an
+object **reached through the handle**: `handle -> [0x108] -> state`, then `[0x4dc]`.
+
+| API | access path | flag |
+|---|---|---|
+| `cudaGraphLaunch` | `handle[0x108]` → object | **`0x4dc`** |
+| `cudaStreamBeginCapture` | state object directly | `0x4ec` |
+| `cudaStreamEndCapture` | state object directly | `0x4fc` |
+| `cudaGraphExecUpdate` | state object directly | `0x53c` |
+
+So the four flags are neighbours in **one object layout** (`0x4dc`, `0x4ec`, `0x4fc`, `0x53c` —
+spacings `0x10`, `0x10`, `0x40`), and which route reaches it depends on the entry point.
+`cudaGraphLaunch` takes an *executable* handle, so it must first follow the handle's back-pointer.
+
+That is the kind of detail a clean-room type system gets right by construction: a
+`GraphExec -> State -> flags` path is a borrow, not an offset calculation, and an offset typo cannot
+silently read a neighbouring API's flag.
+
+### Revised reading of the flag table
+
+`0x4dc`, `0x4ec`, `0x4fc` are `0x10` apart — three consecutive **16-byte records**. `0x53c` is `0x40`
+further. The plausible interpretation is a per-subsystem status table where each record holds a few
+small fields, and the flag read is one field of each record. Still an inference; the offsets are
+measured, the record contents are not.

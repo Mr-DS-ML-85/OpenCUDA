@@ -27,14 +27,22 @@ pub enum GateError {
 /// table**, not unrelated globals. We model that as data so the layout knowledge lives in one
 /// place.
 pub mod flag {
+    pub const GRAPH_LAUNCH: usize = 0x4dc;
     pub const CAPTURE_BEGIN: usize = 0x4ec;
     pub const CAPTURE_END: usize = 0x4fc;
     pub const GRAPH_EXEC_UPDATE: usize = 0x53c;
 }
 
+/// Measured back-pointer inside an executable handle: `handle[0x108]` gives the state object.
+///
+/// `cudaGraphLaunch` follows this before reading its flag (§12), which is why its flag offset is
+/// not interchangeable with the others even though they share one layout.
+pub const HANDLE_STATE_PTR: usize = 0x108;
+
 /// A subsystem gate: one flag per entry point, read and set under the same rules.
 #[derive(Debug, Default)]
 pub struct Gate {
+    launch: std::sync::atomic::AtomicBool,
     begin: std::sync::atomic::AtomicBool,
     end: std::sync::atomic::AtomicBool,
     exec_update: std::sync::atomic::AtomicBool,
@@ -49,6 +57,7 @@ impl Gate {
 
     fn slot(&self, offset: usize) -> Option<&std::sync::atomic::AtomicBool> {
         match offset {
+            flag::GRAPH_LAUNCH => Some(&self.launch),
             flag::CAPTURE_BEGIN => Some(&self.begin),
             flag::CAPTURE_END => Some(&self.end),
             flag::GRAPH_EXEC_UPDATE => Some(&self.exec_update),
@@ -152,6 +161,25 @@ mod tests {
         g.claim(flag::CAPTURE_BEGIN, false, true).unwrap();
         assert_eq!(g.consume(flag::CAPTURE_BEGIN, false, true), Ok(true));
         assert!(!g.is_set(flag::CAPTURE_BEGIN));
+    }
+
+    #[test]
+    fn launch_flag_is_distinct_and_follows_the_handle_path() {
+        // §12: cudaGraphLaunch reads 0x4dc after handle[0x108], not a capture flag.
+        let g = Gate::new();
+        g.claim(flag::GRAPH_LAUNCH, false, true).unwrap();
+        assert!(g.is_set(flag::GRAPH_LAUNCH));
+        assert!(!g.is_set(flag::CAPTURE_BEGIN));
+        assert!(!g.is_set(flag::CAPTURE_END));
+        assert_eq!(HANDLE_STATE_PTR, 0x108);
+    }
+
+    #[test]
+    fn all_four_flags_are_neighbours_in_one_layout() {
+        // Measured spacings: 0x4dc -> 0x4ec = 0x10, 0x4ec -> 0x4fc = 0x10, 0x4fc -> 0x53c = 0x40.
+        assert_eq!(flag::CAPTURE_BEGIN - flag::GRAPH_LAUNCH, 0x10);
+        assert_eq!(flag::CAPTURE_END - flag::CAPTURE_BEGIN, 0x10);
+        assert_eq!(flag::GRAPH_EXEC_UPDATE - flag::CAPTURE_END, 0x40);
     }
 
     #[test]
