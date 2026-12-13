@@ -193,3 +193,43 @@ The probe answers the question that had to come first, using only DRM ioctls and
 `DRM_IOCTL_VERSION` and `DRM_IOCTL_GET_CAP` distinguish an open path from a closed one in six lines
 of output. That is a reusable gate: any future host can be classified before a line of driver code is
 written for it.
+
+## revula — 121 tools, and the decompiler we actually needed
+
+`describeNamespace("mcp__revula")` returns **121 tools**. Relevant to this campaign:
+
+| tool | what it does | why it matters here |
+|---|---|---|
+| `revula_parse_binary` | PE/ELF/Mach-O: sections, imports, **exports**, relocations, TLS, debug | ELF structure without a disassembler |
+| `revula_symbols` | DWARF (ELF), PDB (PE), export/import tables via **LIEF**, plus **function prologue heuristics for stripped binaries** | the prologue heuristic is the answer to "stripped" — `ptxas` is stripped |
+| `revula_disassemble` | x86, x64, ARM (auto-Thumb), ARM64, MIPS, RISC-V, PPC | body-level evidence |
+| `revula_decompile` | **Ghidra headless (primary, ~30 s first run, cached by binary hash)**, Binary Ninja if licensed, RetDec fallback | **this is the decompiler REA never gave us** |
+
+Plus, for other targets later: debugger (launch/attach/breakpoints/registers/backtrace/heap),
+Frida (spawn/attach/intercept/memory scan/dump/modules), dynamic unpacking and UPX, angr
+(exploration/CFG/vuln scan), bindiff, YARA/capa, entropy, crypto-constant and XOR analysis,
+deobfuscation and CFF/opaque-predicate detection, patch, and a large Android set.
+
+### Why this resolves the campaign blocker
+
+The blocked item was: *"REA has no analysis engine; `binary_overview` timed out."* `revula_decompile`
+runs **Ghidra headless itself** and **caches by binary hash**, so the expensive first run is paid
+once per binary and later calls are cheap. That is precisely the shape needed for 141 binaries —
+one analysis per target, many focused queries afterwards.
+
+### The method rule that came out of today
+
+- **Symbol/export census** → `nm -D` (exact, instant, no transport). Already proved: it settled
+  `cudaGraph*` = 91 + `cudaGraphics*` = 13 after three failed MCP calls.
+- **Section/relocation structure** → `revula_parse_binary`.
+- **Stripped binary symbol recovery** → `revula_symbols` prologue heuristics.
+- **Function bodies** → `revula_disassemble`, then `revula_decompile` for pseudocode.
+
+Each instrument has one job. Using an MCP wrapper where a coreutils-grade tool is exact is how this
+session lost turns.
+
+### Status unchanged on coverage
+
+`libcudart` has **445 dynamic symbols**, of which **91** are `cudaGraph*` and **13** `cudaGraphics*`.
+The family census is done; the body-level RE has not started. The clean team still has one document
+and no decompiled evidence, and this file says so.
