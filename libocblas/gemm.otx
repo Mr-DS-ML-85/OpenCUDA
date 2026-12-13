@@ -1,0 +1,104 @@
+.otx 1
+.arch sm_35
+.entry oc_gemm_ff
+.param A u64
+.param B u64
+.param C u64
+.param m u32
+.param n u32
+.param k u32
+.param lda u32
+.param ldb u32
+.param ldc u32
+.param alpha f32
+.param beta f32
+.reg row u32
+.reg col u32
+.reg t u32
+.reg one u32
+.reg acc f32
+.reg va f32
+.reg vb f32
+.reg vp f32
+.reg vc f32
+.reg vs f32
+.reg pa u64
+.reg pb u64
+.reg pc u64
+.reg pd u64
+.reg stepA u64
+.reg stepB u64
+.reg tmp u32
+.reg tmp2 u32
+.reg cbase u32
+.reg cblk u32
+.reg ctmp u32
+.reg offr u64
+.reg offb u64
+.reg offc u64
+.pred p
+---
+; ---- this thread computes C[row, col] = alpha * sum_t A[row,t]*B[t,col] + beta*C[row,col]
+; grid = (m) blocks, block = (n) threads, so row = blockIdx.x and col = threadIdx.x.
+ctaid.x -> row
+; column blocking: threads cover 1024 columns per block-row, and ctaid.y selects
+; the block. Without this, n > 1024 cannot be launched at all (block dim limit).
+set.imm 1024 -> cbase
+mul.u32 cbase, 0 -> ctmp
+ctaid.y -> cblk
+set.imm 1024 -> cbase
+mul.u32 cblk, cbase -> cblk
+tid.x -> col
+add.u32 col, cblk -> col
+set.imm 1 -> one
+
+; byte strides for the k-loop.
+; A(row,t) = A[row + t*lda]  -> advancing t moves lda elements, so lda*4 bytes.
+; B(t,col) = B[t + col*ldb]  -> advancing t moves ONE element, so 4 bytes.
+; Using ldb for B walked off the end of the matrix and, with ones-matrices,
+; produced a neat 3/2/1 gradient that looked like a plausible numeric bug.
+mul.wide lda, 4 -> stepA
+set.imm 4 -> stepB
+
+; column-major: A(row,t) is at element row + t*lda; B(t,col) at t + col*ldb;
+; C(row,col) at row + col*ldc. Every one of these is an ELEMENT index and must be
+; scaled by 4 to become a byte offset — the first version forgot that for B and C
+; and produced plausible-looking wrong numbers.
+mul.u32 row, 1  -> tmp
+mul.wide tmp, 4 -> offr        ; row*4 bytes
+
+mul.u32 col, ldb -> tmp
+mul.wide tmp, 4 -> offb        ; col*ldb*4 bytes
+add.ptr B, offb -> pb
+
+mul.u32 col, ldc -> tmp
+add.u32 tmp, row -> tmp        ; col*ldc + row  (element index)
+mul.wide tmp, 4 -> offc        ; -> bytes
+add.ptr C, offc -> pc
+
+add.ptr A, offr -> pa
+
+; acc = 0
+zero.f32 -> acc
+set.imm 0 -> t
+
+label loop
+cmp.ge t, k -> p
+branch.if p, done
+load.f32 pa -> va
+load.f32 pb -> vb
+mul.f32 va, vb -> vp
+add.f32 acc, vp -> acc
+add.ptr pa, stepA -> pa
+add.ptr pb, stepB -> pb
+add.u32 t, one -> t
+branch loop
+
+label done
+; store alpha*acc + beta*C
+load.f32 pc -> vc
+mul.f32 acc, alpha -> vp
+mul.f32 vc, beta   -> vc
+add.f32 vp, vc     -> vs
+store.f32 pc, vs
+ret

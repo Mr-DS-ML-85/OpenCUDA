@@ -41,9 +41,13 @@ typedef struct oc_module oc_module;
 oc_module *oc_module_load(const char *ptx, size_t len);
 void      *oc_module_fn(oc_module *m, const char *kernel_name);
 
-// Grid/block are 1-D here: every kernel in this toolkit is 1-D by design, and a
-// 3-D API would be carrying surface we do not use.
+// 1-D convenience for the common case.
 int oc_run(void *fn, unsigned grid, unsigned block, unsigned shared, void **args);
+
+// Full 3-D form. A tiled GEMM addresses rows with blockIdx.y, so a 1-D-only API
+// cannot express it — the grid must be passed through rather than flattened.
+int oc_run3(void *fn, unsigned gx, unsigned gy, unsigned gz,
+            unsigned bx, unsigned by, unsigned bz, unsigned shared, void **args);
 
 // ---- timing --------------------------------------------------------------
 // Monotonic host clock. Replaces cudaEvent, which is only a GPU-side stopwatch

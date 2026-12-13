@@ -60,6 +60,12 @@ impl Ty {
 #[derive(Debug, Clone)]
 pub enum Instr {
     Tidx { dst: String },
+    Ctaid { dst: String },          // blockIdx.x alone
+    CtaidY { dst: String },         // blockIdx.y alone (column blocking)
+    Tid { dst: String },            // threadIdx.x alone
+    MulWideR { a: String, b: String, dst: String },  // u32 * u32 -> u64
+    MulU32 { a: String, b: String, dst: String },     // u32 * u32 -> u32
+    ZeroF32 { dst: String },
     CmpGe { a: String, b: String, p: String },
     BranchIf { p: String, label: String },
     MulWide { src: String, imm: i64, dst: String },
@@ -106,11 +112,17 @@ impl std::fmt::Display for ParseError {
 }
 impl std::error::Error for ParseError {}
 
-fn strip_comment(s: &str) -> &str {
-    match s.find('#') {
-        Some(i) => &s[..i],
-        None => s,
+fn strip_comment(line: &str) -> &str {
+    // '#' and ';' both start a comment; PTX uses ';' at line ends and users copy
+    // that habit into .otx, so accept it rather than silently failing to parse.
+    let mut cut = line.len();
+    for (i, c) in line.char_indices() {
+        if c == '#' || c == ';' {
+            cut = i;
+            break;
+        }
     }
+    &line[..cut]
 }
 
 /// Split `lhs -> rhs` returning trimmed parts.
@@ -186,6 +198,18 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
 
         let ins = match op {
             "tidx" => { need(0)?; Instr::Tidx { dst: dst(&rhs)? } }
+            "ctaid.x" | "ctaid" => { need(0)?; Instr::Ctaid { dst: dst(&rhs)? } }
+            "ctaid.y" => { need(0)?; Instr::CtaidY { dst: dst(&rhs)? } }
+            "tid.x" | "tid" => { need(0)?; Instr::Tid { dst: dst(&rhs)? } }
+            "mul.u32" => {
+                need(2)?;
+                Instr::MulU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
+            }
+            "mul.wide.r" => {
+                need(2)?;
+                Instr::MulWideR { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
+            }
+            "zero.f32" => { need(0)?; Instr::ZeroF32 { dst: dst(&rhs)? } }
             "cmp.ge" => { need(2)?; Instr::CmpGe { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
             "branch.if" => {
                 need(2)?;
@@ -331,6 +355,24 @@ pub fn to_ptx(p: &Program) -> String {
 
     for ins in &p.body {
         match ins {
+            Instr::CtaidY { dst } => {
+                s.push_str(&format!("\tmov.u32\t{}, %ctaid.y;\n", r(dst)));
+            }
+            Instr::Ctaid { dst } => {
+                s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst)));
+            }
+            Instr::Tid { dst } => {
+                s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst)));
+            }
+            Instr::MulU32 { a, b, dst } => {
+                s.push_str(&format!("\tmul.lo.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::MulWideR { a, b, dst } => {
+                s.push_str(&format!("\tmul.wide.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::ZeroF32 { dst } => {
+                s.push_str(&format!("\tmov.f32\t{}, 0f00000000;\n", r(dst)));
+            }
             Instr::Tidx { dst } => {
                 let d = r(dst);
                 let sc = scratch.clone().unwrap_or_else(|| d.clone());
@@ -371,11 +413,18 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::Ret => {
                 s.push_str("\tret;\n");
             }
+            // PTX is typed: writing a .u32 move into a %rd register is invalid and
+            // the JIT rejects the module. Pick the mnemonic from the destination's
+            // register class rather than assuming 32 bits.
             Instr::SetImm { dst, imm } => {
-                s.push_str(&format!("\tmov.u32\t{}, {};\n", r(dst), imm));
+                let d = r(dst);
+                let op = if d.starts_with("%rd") { "mov.u64" } else { "mov.u32" };
+                s.push_str(&format!("\t{}\t{}, {};\n", op, d, imm));
             }
             Instr::MovU32 { dst, src } => {
-                s.push_str(&format!("\tmov.u32\t{}, {};\n", r(dst), r(src)));
+                let d = r(dst);
+                let op = if d.starts_with("%rd") { "mov.u64" } else { "mov.u32" };
+                s.push_str(&format!("\t{}\t{}, {};\n", op, d, r(src)));
             }
             Instr::AddU32 { a, b, dst } => {
                 s.push_str(&format!("\tadd.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -634,6 +683,12 @@ pub fn to_otx(p: &Program) -> String {
     for i in &p.body {
         let line = match i {
             Instr::Tidx { dst } => format!("tidx -> {dst}"),
+            Instr::Ctaid { dst } => format!("ctaid.x -> {dst}"),
+            Instr::CtaidY { dst } => format!("ctaid.y -> {dst}"),
+            Instr::Tid { dst } => format!("tid.x -> {dst}"),
+            Instr::MulWideR { a, b, dst } => format!("mul.wide.r {}, {} -> {}", a, b, dst),
+            Instr::MulU32 { a, b, dst } => format!("mul.u32 {}, {} -> {}", a, b, dst),
+            Instr::ZeroF32 { dst } => format!("zero.f32 -> {dst}"),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),
             Instr::CmpNe { a, b, p } => format!("cmp.ne {}, {} -> {}", a, b, p),

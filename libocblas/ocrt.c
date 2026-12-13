@@ -58,6 +58,9 @@ int oc_init(void) {
 
 int oc_alloc(oc_devptr *out, size_t bytes) {
     if (!out) return fail("oc_alloc: null out", 1);
+    // Auto-initialise: requiring every caller to call oc_init() first is a
+    // foot-gun that fails as a silent garbage pointer, not a clear error.
+    if (oc_init()) return 1;
     int rc = cuMemAlloc_v2(out, bytes);
     return rc ? fail("cuMemAlloc", rc) : 0;
 }
@@ -93,6 +96,11 @@ int oc_memset(oc_devptr dst, int byte, size_t bytes) {
 }
 
 oc_module *oc_module_load(const char *ptx, size_t len) {
+    if (oc_init()) return NULL;
+    if (!ptx || len == 0) {
+        fail("oc_module_load: empty PTX image", 1);
+        return NULL;
+    }
     void *m = NULL;
     int rc = ocModuleLoad(&m, ptx, len);
     if (rc) {
@@ -110,6 +118,13 @@ void *oc_module_fn(oc_module *m, const char *kernel_name) {
         return NULL;
     }
     return f;
+}
+
+int oc_run3(void *fn, unsigned gx, unsigned gy, unsigned gz,
+            unsigned bx, unsigned by, unsigned bz, unsigned shared, void **args) {
+    if (!fn) return fail("oc_run3: null function", 1);
+    int rc = ocLaunch(fn, gx, gy, gz, bx, by, bz, shared, args);
+    return rc ? fail("ocLaunch", rc) : 0;
 }
 
 int oc_run(void *fn, unsigned grid, unsigned block, unsigned shared, void **args) {
