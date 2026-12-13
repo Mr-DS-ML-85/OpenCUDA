@@ -89,3 +89,39 @@ cheque that implementation against the vendor's *structure* rather than only its
 2. Whether `cublasSgemmEx` also forwards to a `_v2`-style implementation or is self-contained.
 3. Whether `libcublas` also resolves `libcuda` through `dlsym`, as `libcudart` does (§17). If it does,
    the drop-in requirement is identical: export names, and they will be resolved dynamically.
+
+## 6. `libcublas` resolves the driver dynamically too — 507 `dlsym` sites
+
+| measure | value |
+|---|---:|
+| `dlsym@plt` call sites in `libcublas` | **507** |
+| `dlopen@plt` call sites | **78** |
+| driver library name found in strings | **`libcuda.so.1`** |
+
+This confirms and generalises §17's finding for `libcudart`: **the vendor's own libraries do not link
+the driver, they open it at run time.**
+
+### Why this matters for what "dependency-free" has to mean
+
+The usual reading of "no NVIDIA dependency" is "do not link against them". That is already true of the
+vendor's libraries — `libcublas` links no `libcuda` either. It still cannot run without it.
+
+So the honest statement of the dependency is:
+
+> `libcublas` needs `libcuda.so.1` at **run time**, resolved through 507 `dlsym` calls, and it fails
+> with a `dlsym`-NULL error rather than a link error if it is absent.
+
+That has two consequences:
+
+1. **Our `libocblas` resolving `libcuda` through `dlopen` matches the vendor's architecture** — it is
+   inherited, not a shortcut we invented. But it is still a dependency, and the whole point of
+   `openlibcuda` is to remove it.
+2. **A drop-in replacement's failure mode is "symbol not found at run time"**, not "link error". Any
+   symbol we omit fails late and quietly. That is the "silent drop-in gap" class from `spec/oc-0010`,
+   and with 507 dynamic resolutions in one library the exposure is large.
+
+### The measurement that would close it
+
+Count which `libcuda` entry points `libcublas` actually resolves — the distinct `dlsym` string
+arguments. That number bounds what a native backend must provide, the same way §12 bounded the driver
+surface at 17 entry points for a minimal kernel run.
