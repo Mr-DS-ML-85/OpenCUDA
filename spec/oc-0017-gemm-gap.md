@@ -730,3 +730,28 @@ this one does not:
 - **k-unrolling** amortising loop overhead over a k-block of 32
 
 Each is a separate, measurable increment. None is a mystery, and none threatens correctness.
+
+## 44. Shape gate verified — no shape returns a wrong answer
+
+The tiled kernel's dispatch gate requires `m, n, k` multiples of 32 with `lda, ldb` multiples
+of 4. Anything else must fall through to the exact register-blocked kernel. Verified through
+the public `cublasSgemm_v2` entry point:
+
+```
+128x128x128   computed   0/16384 wrong, worst 0.000e+00
+100x 76x100   computed   0/ 7600 wrong, worst 0.000e+00
+ 64x 64x 48   computed   0/ 4096 wrong, worst 0.000e+00
+ 32x 32x 32   computed   0/ 1024 wrong, worst 0.000e+00
+127x 63x 95   computed   0/ 8001 wrong, worst 0.000e+00
+256x 32x 64   computed   0/ 8192 wrong, worst 0.000e+00
+```
+
+`100x76x100` and `127x63x95` are not multiples of 32 in any dimension and are still exact,
+which is the point: the fast path declines shapes it cannot honour, and the fallback is
+correct to `0.000e+00` rather than approximate.
+
+Reproduce with `tests/ocblas_shape_gate_test.c`.
+
+Note for anyone re-running it: pass a **real handle**. The first version of this test passed
+`NULL` and every shape came back `CUBLAS_STATUS_NOT_SUPPORTED`, which would have looked like a
+correctness pass while measuring nothing.
