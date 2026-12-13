@@ -66,6 +66,8 @@ pub enum Instr {
     MulWideR { a: String, b: String, dst: String },  // u32 * u32 -> u64
     MulU32 { a: String, b: String, dst: String },     // u32 * u32 -> u32
     SubU32 { a: String, b: String, dst: String },     // u32 - u32 -> u32
+    ShrU32 { a: String, b: String, dst: String },     // >> (index decomposition)
+    AndU32 { a: String, b: String, dst: String },     // &  (index decomposition)
     ZeroF32 { dst: String },
     TidY { dst: String },                          // threadIdx.y
     ShAddr { dst: String, name: String },          // address of a .shared array
@@ -237,6 +239,14 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "ctaid.x" | "ctaid" => { need(0)?; Instr::Ctaid { dst: dst(&rhs)? } }
             "ctaid.y" => { need(0)?; Instr::CtaidY { dst: dst(&rhs)? } }
             "tid.x" | "tid" => { need(0)?; Instr::Tid { dst: dst(&rhs)? } }
+            "shr.u32" => {
+                need(2)?;
+                Instr::ShrU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
+            }
+            "and.u32" => {
+                need(2)?;
+                Instr::AndU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
+            }
             "sub.u32" => {
                 need(2)?;
                 Instr::SubU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
@@ -446,6 +456,12 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::Tid { dst } => {
                 s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst)));
+            }
+            Instr::ShrU32 { a, b, dst } => {
+                s.push_str(&format!("\tshr.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::AndU32 { a, b, dst } => {
+                s.push_str(&format!("\tand.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
             Instr::SubU32 { a, b, dst } => {
                 s.push_str(&format!("\tsub.s32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -804,6 +820,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::MulWideR { a, b, dst } => format!("mul.wide.r {}, {} -> {}", a, b, dst),
             Instr::MulU32 { a, b, dst } => format!("mul.u32 {}, {} -> {}", a, b, dst),
             Instr::SubU32 { a, b, dst } => format!("sub.u32 {}, {} -> {}", a, b, dst),
+            Instr::ShrU32 { a, b, dst } => format!("shr.u32 {}, {} -> {}", a, b, dst),
+            Instr::AndU32 { a, b, dst } => format!("and.u32 {}, {} -> {}", a, b, dst),
             Instr::ZeroF32 { dst } => format!("zero.f32 -> {dst}"),
             Instr::TidY { dst } => format!("tid.y -> {dst}"),
             Instr::ShAddr { dst, name } => format!("shared.addr {} -> {}", name, dst),

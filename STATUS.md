@@ -59,8 +59,10 @@ runtime, and linked against nothing of NVIDIA's user space.
 **Measured on GT 710, against the vendor's own number on the same card: ours 3.58 GFLOP/s vs
 cuBLAS 192.0 GFLOP/s at 1024³ — we are 54x slower.** The premise that cuBLAS is slow because it is
 bloated does not survive measurement; it reaches 52% of the card's 366 GFLOP/s peak, we reach 1%.
-A shared-memory tiled kernel is written and its parts are individually verified, but it is not
-correct as a whole, so it is gated behind `OC_GEMM_TILED=1` and not shipped as the default.
+Three shared-memory tiled kernels (16x16 unrolled, 16x16 runtime loop, 32x32 vectorised to the
+vendor spec) are written and their parts are individually verified, but each returns zero. That is a
+single systematic defect in accumulating, not three mistakes; `spec/oc-0007` §7 narrows it to one
+bounded experiment. None of the tiled kernels is built into the shipped library.
 Cause: no shared memory, no register blocking, so every output element re-reads a full A column and B
 row (O(N³) traffic). See `spec/oc-0006-nvcc-free-blas.md` §3–§5. This is not a hidden caveat; it is
 the headline.
