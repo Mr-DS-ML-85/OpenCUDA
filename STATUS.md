@@ -12,10 +12,10 @@ Legend: ✅ verified on hardware · 🔨 real but unverified on this target · �
 
 | component | claim | evidence | honest status |
 |---|---|---|---|
-| `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD`; tiled v2 exact at 64³/128³ on RTX 4060 (`spec/oc-0020`) | 🔨 **correct; default naive, tiled opt-in**: default is the 4×4 register-blocked kernel; the 32×32 shared-memory v2 behind `OC_GEMM_TILED=1` measured 3.0–3.4 TFLOP/s at 1024³ on RTX 4060 (vs 183 GFLOP/s default). Not the default yet. f16-input GEMM (`hh/fh/hf`, f32 accumulate) implemented and exact incl. odd shapes (`spec/oc-0021`). |
+| `libocblas` | replaces cuBLAS `*Ex` GEMM on `sm_35` | 7/7 previously-`ARCH_MISMATCH` calls returned OK on GT 710 with `LD_PRELOAD`; tiled v2 exact at 64³/128³ on RTX 4060 (`spec/oc-0020`) | ✅ **v2 exact and DEFAULT**: `gemm_v2.otx` is exact (worst error 0.0e+00 over a 2×2 block grid, 4096/4096; 0/65536 at 256³) and measured **3216.1 GFLOP/s** at 1024³ on RTX 4060 — 2.72× from cuBLAS (8730.9). Shape gate falls back to the exact register-blocked kernel for non-multiples of 32, so no shape returns a wrong answer. `OC_GEMM_RB=1` forces the old kernel for comparison (`spec/oc-0017`, `oc-0020`). f16-input GEMM exact incl. odd shapes (`oc-0021`). |
 | `ocgen` | emits PTX from `.otx`, **and compiles a defined `.cu` subset** | `.cu -> .otx -> PTX -> .oc -> GPU` verified: `vadd.cu` computed `c[10]=30.0` correctly on RTX 4060 | 🔨 **defined subset**: pointers/float/int params, `threadIdx.x + blockIdx.x*blockDim.x`, `if`, `for`, `while`, array load/store, `+ - *` incl. float subtraction and reg-reg integer multiply (`spec/oc-0021`, GPU-verified). No shared memory, vectors, or atomics in `.cu` yet. `.ptx` is one backend, not the format. |
 | `ocmc` | `.oc` container with integrity | round-trip + CRC corruption detection, 3 tests | ✅ container works. 🧱 manifest is informational only; no signature/provenance verification. |
-| `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **single backend** (`libcuda` via dlopen). Errors not fully mapped, no streams/events/graphs, no error-string API. |
+| `open-furylibcuda` | CUDA driver API runtime | device enumerate, ctx create, alloc, memcpy H2D/D2H/D2D, module load, function, launch, sync all return success; kernel result verified | 🔨 **two backends, vendor gated OFF by default.** `init_default()` calls `native::NativeDrm::probe()` first and **cannot load `libcuda.so`** unless `OC_VENDOR_DRIVER=1`, in which case it says so on stderr. The native backend is probe-only: `ocdrm` proved `/dev/dri/renderD129` is served by **`nvidia-drm`** and rejects `nouveau` getparam, so no open submission path exists on either host (`spec/oc-0024`). Every measurement taken without the env var measures our code or fails loudly. |
 | `ocring` | user-space submission ring | 5 tests; measured 2.1 ns push / 3.5 ns submit | 🧱 **doorbell is a mock atomic store.** Real MMIO doorbell and device consumer require L10a/L10b. Do not quote 338× as a real result. |
 | `ocbench` | persistent-kernel dispatch (ocsched) | one launch served 200 dispatches, 0 timeouts, latency p50 **1110 ns** vs launch **1174 ns** → tie | 🔨 mechanism proven; **not faster** because the doorbell is in host memory over PCIe. See `spec/oc-0003-persistent-dispatch.md` |
 | `ocdrm` | direct DRM UAPI probe | enumerated `amdgpu` + `nvidia-drm` nodes, caps, nouveau param rejection | ✅ read-only probe only. |
@@ -140,3 +140,51 @@ worst error 0.0000e+00; 0 of 65536 wrong at 256³.
 Three defects were behind it, all found by measurement: misaligned 128-bit shared stores,
 misaligned 128-bit shared loads, and a tile fill that omitted the `k0` and `col0` offsets.
 Store pairing, accumulation, barriers and addressing were innocent.
+
+---
+
+## Clean-room runtime (`ocudart-core`, Rust) — added 2026
+
+Critical-path logic in Rust behind the C ABI in `libocudart`. **58 tests**, `#![deny(unsafe_code)]`
+with a narrow allow on the C-ABI module only.
+
+| module | implemented from | tests |
+|---|---|---|
+| `memcpy` | `spec/re/libcudart.md` §9 | copy kinds, engine selection, bounded contention |
+| `capture` | §10, §11 | null stream → `4`, nested → `14`, mode round-trip |
+| `gate` | §11, §16, §22, §24 | measured flag offsets as constants + a guard asserting there is **no** uniform stride |
+| `handle` | §13, §24 | three measured fields `+0xf8` / `+0x100` / `+0x108`, held as distinct borrowed types |
+| `event` | §15, §16 | `record` sets the flag; `wait` deliberately consults **none** |
+| `launch` | §19 | measured 64/32-bit arg widths; shared-mem narrowing **refuses** instead of truncating |
+| `lifecycle` | §20, §21 | takes `&State` only, so these functions *cannot* dispatch |
+| `capi` | — | the C ABI `libocudart` actually calls |
+
+**Integrated, not a library nobody uses:** `libocudart.so` calls `ocx_capture_begin/end`,
+`ocx_copy_kind_valid`, `ocx_capture_mode_valid`, `ocx_wait_event_needs_flag`. Verified **0
+`libcudart` dependencies, 43 `cuda*` exports**, all three C suites PASS with the core linked in.
+
+## RE campaign — honest counters
+
+| measure | value |
+|---|---|
+| NVIDIA binaries inventoried | **141** (`spec/re-manifest.txt`) |
+| binaries reverse-engineered in depth | **1** (`libcudart`) |
+| llama.cpp consumer symbols profiled | **44 of 44** (`spec/re/libcudart-profile.txt`) |
+| of those with body-level evidence | ~19 |
+| state offsets measured | **7** (`0x434 0x4dc 0x4ec 0x4fc 0x508 0x53c 0x5c8`) |
+| context fields measured | **3** (`+0xf8` aux, `+0x100` ops, `+0x108` state) |
+| corrections recorded, not deleted | **5** |
+
+## `otxas` — own cubin packager (C)
+
+Emits a documented ELF64 cubin (`ET_EXEC`, `e_flags 0x230523`, nine sections, `STO_CUDA_ENTRY`).
+**Not loadable yet**: `cuModuleLoadData` faults inside `libcuda.so.1`. Recorded in `otxas/README.md`
+and `spec/oc-0023` §9–29. Not in the build; nothing shipping depends on it.
+
+## What is blocked, and why
+
+| blocked | reason |
+|---|---|
+| `openlibcuda` native submission | both hosts run closed kernel drivers; `nouveau` rejected |
+| `otxas` loading | metadata content, not structure — every `readelf`-visible field matches |
+| pseudocode via revula | snap Ghidra needs JDK 25, revula launches JDK 21 |
