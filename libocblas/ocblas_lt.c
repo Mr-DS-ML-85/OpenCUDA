@@ -405,8 +405,7 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
     if (tdesc->pointer_mode != CUBLAS_POINTER_MODE_HOST) return CUBLAS_STATUS_NOT_SUPPORTED;
     if (tdesc->epilogue != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
     if (Cdesc->type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (Cdesc->batch_count > 1 || (Bdesc && Bdesc->batch_count > 1))
-        return CUBLAS_STATUS_NOT_SUPPORTED;
+    const int nb = Cdesc->batch_count > 0 ? Cdesc->batch_count : 1;
 
     const uint64_t R = Cdesc->rows, Cn = Cdesc->cols;
     if (R == 0 || Cn == 0) return CUBLAS_STATUS_INVALID_VALUE;
@@ -414,6 +413,10 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
     const int use_b = (B != NULL) && (beta != NULL) && (*(const float *)beta != 0.0f);
     if (use_b && !ok_desc(Bdesc, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
     if (use_b && Bdesc->type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+    // A and B may be batched like C, or shared across batches (batch_count 1).
+    // Anything else is a mismatched batch count, not something to guess at.
+    if (use_b && Bdesc->batch_count > 1 && Bdesc->batch_count != nb)
+        return CUBLAS_STATUS_INVALID_VALUE;
     if (!A && (alpha != NULL && *(const float *)alpha != 0.0f))
         return CUBLAS_STATUS_INVALID_VALUE;
 
@@ -424,6 +427,8 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
         const uint64_t ar = tdesc->transa == CUBLAS_OP_N ? R : Cn;
         const uint64_t ac = tdesc->transa == CUBLAS_OP_N ? Cn : R;
         if (Adesc->rows < ar || Adesc->cols < ac) return CUBLAS_STATUS_INVALID_VALUE;
+        if (Adesc->batch_count > 1 && Adesc->batch_count != nb)
+            return CUBLAS_STATUS_INVALID_VALUE;
     }
 
     const size_t an = A ? store_elems(Adesc) : 0;
@@ -434,12 +439,19 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
     float *ch = (float *)malloc(cn * sizeof(float));
     if ((an && !ah) || (bn && !bh) || !ch) { free(ah); free(bh); free(ch); return CUBLAS_STATUS_ALLOC_FAILED; }
 
-    if (an && oc_d2h(ah, (oc_devptr)(uintptr_t)A, an * sizeof(float)) != 0) goto fail;
-    if (bn && oc_d2h(bh, (oc_devptr)(uintptr_t)B, bn * sizeof(float)) != 0) goto fail;
+    const float a = alpha ? *(const float *)alpha : 1.0f;
+    const float b = beta ? *(const float *)beta : 0.0f;
 
-    {
-        const float a = alpha ? *(const float *)alpha : 1.0f;
-        const float b = beta ? *(const float *)beta : 0.0f;
+    for (int batch = 0; batch < nb; batch++) {
+        // A and B only advance when they are themselves batched; a batch_count of 1
+        // means the same matrix is reused for every batch (standard broadcast).
+        const size_t aoff = (A && Adesc->batch_count > 1) ? (size_t)batch * (size_t)Adesc->stride_batch : 0;
+        const size_t boff = (use_b && Bdesc->batch_count > 1) ? (size_t)batch * (size_t)Bdesc->stride_batch : 0;
+        const size_t coff = (nb > 1) ? (size_t)batch * (size_t)Cdesc->stride_batch : 0;
+
+        if (an && oc_d2h(ah, (oc_devptr)(uintptr_t)A + aoff * sizeof(float), an * sizeof(float)) != 0) goto fail;
+        if (bn && oc_d2h(bh, (oc_devptr)(uintptr_t)B + boff * sizeof(float), bn * sizeof(float)) != 0) goto fail;
+
         for (uint64_t c = 0; c < Cn; c++) {
             for (uint64_t r = 0; r < R; r++) {
                 float acc = 0.0f;
@@ -456,9 +468,10 @@ cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransfo
                 ch[elem_at(Cdesc, r, c)] = acc;
             }
         }
+
+        if (oc_h2d((oc_devptr)(uintptr_t)C + coff * sizeof(float), ch, cn * sizeof(float)) != 0) goto fail;
     }
 
-    if (oc_h2d((oc_devptr)(uintptr_t)C, ch, cn * sizeof(float)) != 0) goto fail;
     free(ah); free(bh); free(ch);
     return CUBLAS_STATUS_SUCCESS;
 
