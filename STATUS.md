@@ -253,3 +253,22 @@ Written from `spec/re/libcuda*.md` only. **48 tests.** Every one of the 17 bindi
 | `ocuda-core` | 48 | `libcuda`, all 17 entry points |
 | `occublas-core` | 23 | `libcublas` |
 | **total** | **129** | three binaries, four crates, `deny(unsafe_code)` |
+
+## `libocuda` — first working dependency-free driver artefact
+
+| | |
+|---|---|
+| exports | **18** (17 measured `cu*` + backend identity) |
+| NVIDIA linkage | **0** |
+| contract test | **PASS**, 21 assertions, `dlopen`-loaded |
+
+`libocuda/ocuda_abi.c` is a **symbol table, not an implementation** — every name forwards into
+`ocuda-core` (Rust), where the rules and their spec citations live. Two copies of the 999 default or
+the validation order would drift; there is one.
+
+```
+bash libocuda/run_tests.sh     # build + 21 assertions
+```
+
+**Honest limit:** this is the API contract, not GPU execution. No work is submitted to hardware;
+`openlibcuda`'s submission path is still blocked on a host with an open kernel driver.
