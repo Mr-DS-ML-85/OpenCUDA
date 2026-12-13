@@ -1017,3 +1017,49 @@ Nothing measured says what the other 96 bytes hold — recorded as unknown rathe
 model needs `Handle { aux, ops, state }` where `aux` is the second table. Until a function is found
 that reads `+0xf8` for something other than slot `0x20`, `aux` stays untyped — the model should not
 invent a trait for it.
+
+## 25. The command descriptor — a tagged, zero-filled request buffer
+
+`cudaStreamBeginCapture` builds a descriptor on the stack before dispatching (§24). Reconstructing its
+layout from the stores:
+
+```
+81bef: lea  -0x98(%rbp),%rdi     base for the zero-fill
+81bea: mov  $0xe,%ecx            ... and the rep-stos count
+81c1e: rep stos %rax,(%rdi)      zero 14 qwords = 112 bytes
+81c10: mov  %r12,-0xb0(%rbp)     stream
+81c17: mov  %r14d,-0xa8(%rbp)    mode  (32-bit field)
+81c25: movl $0x78,-0xa0(%rbp)    tag   (0x78 = 120)
+81c01: movq $0x0,-0x30(%rbp)     trailing zero
+```
+
+So the descriptor is:
+
+| offset | contents | width |
+|---|---|---|
+| `+0x00` | stream handle | 64-bit |
+| `+0x08` | mode | **32-bit** |
+| `+0x10` | tag `0x78` (120) | 32-bit |
+| `+0x18`…`+0x88` | zeroed by `rep stos` | 112 bytes |
+| `+0x88` | trailing zero | 64-bit |
+
+The leading tag equal to the total size is the classic **sized command descriptor**: the callee can
+validate the length before reading fields. Two separate dispatch calls then receive pointers into it
+(`rdi = base` for the first, `rdi = base+0x40` for the second), so the descriptor is shared rather than
+copied.
+
+### What is known and what is not
+
+- **Known:** the tag, the total size, the offsets of stream and mode, and that two different dispatch
+  tables read overlapping regions of it.
+- **Not known:** what the 112 zero bytes are *for*. A capture request plausibly carries a node list,
+  a stream id and flags, but nothing measured distinguishes those, so this document does not name
+  them.
+
+### Why this matters for the clean-room runtime
+
+A descriptor with a size tag is the shape our own submission layer needs anyway (`ocring` already
+carries a ring of fixed-size commands). The difference is that the vendor's descriptor is built on the
+**stack** per call, while ours is a ring slot. That is a design difference, not a compatibility
+requirement: nothing outside the library ever sees the descriptor, since it is constructed and consumed
+entirely inside the two dispatch calls.
