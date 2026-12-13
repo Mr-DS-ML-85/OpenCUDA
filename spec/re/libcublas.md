@@ -324,3 +324,71 @@ That is the natural next target for this binary: `0x16fd50` and `0x1703a0` are w
 
 **Not closed:** the semantics of the 307 internal functions, including the two hottest. Binary #2 is
 complete as a *map*, not as an *understanding*, and this document says which.
+
+## 12. The real architecture — global flag-gated state blocks, and `+0x4` is a global mode
+
+`spec/re/libcublas.md` §2 noticed `cmp $0x1, 0x4(%rax)` in `cublasSgemm_v2`. Reading two more entry
+points shows the same shape everywhere:
+
+### `cublasSetStream_v2@0x16dd90`
+
+```
+16ddab: movzbl 0x3443166(%rip),%eax   # 0x35b0f18   global byte
+16ddb4: je     16e0b8                               not initialised -> init path
+16ddba: movzbl 0x3443147(%rip),%eax   # 0x35b0f08   second global byte
+16ddc3: je     16e060
+16ddc9: mov   0x3443150(%rip),%rdi   # 0x35b0f20   global POINTER -> context
+16ddd0: mov   0x3443139(%rip),%rsi   # 0x35b0f10   global pointer -> something else
+16ddd7: mov   0x4(%rdi),%eax                        <-- the +0x4 field
+16dde1: cmp   $0x1,%eax                             <-- compared against 1, again
+```
+
+### `cublasGetError@0x16fdb0`
+
+```
+16fdbb: movzbl 0x3441a8e(%rip),%eax   # 0x35b1850   global byte
+16fdc4: je     16fe30
+16fdc6: movzbl 0x3441a73(%rip),%eax   # 0x35b1840
+16fdcf: je     16fe80
+16fdd5: mov   0x3441a7c(%rip),%rax   # 0x35b1858   global pointer
+16fddc: mov   0x3441a65(%rip),%rcx   # 0x35b1848   global pointer
+```
+
+### What this establishes
+
+1. **State is global, not per-thread.** Each entry point begins by testing one or two **global
+   `movzbl` bytes** (initialisation guards) and then loading **global pointers** by RIP-relative
+   address. Different entry points use different globals (`0x35b0f08`/`0x35b0f18` for SetStream,
+   `0x35b1840`/`0x35b1850` for GetError), so there is a family of small static blocks rather than one.
+   This contrasts sharply with `libcudart`, where the context was reached through a handle (§13/§24).
+   **The two libraries have completely different state architectures** and nothing transfers.
+2. **`+0x4` of the state object is a global mode compared against `1`**, and it is read by both the
+   GEMM path (§2) and the stream path (§12). The same comparison in two unrelated entry points is
+   strong evidence that it is a library-wide setting rather than a per-call flag.
+3. `0x16fd50` (**the 220-call-site function**, §10) is a **thread-context getter**: it zeroes two
+   locals, calls a helper with `edi = 0`, branches on the result, then loads a static address
+   `0x35a7e60` and calls `1654f0` with `(&out, &out_int, static)` before returning the pointer. It
+   **returns NULL if the initialisation test fails** rather than faulting.
+
+### Correction to §10 — the "hottest internal pair" claim was wrong
+
+§10 said `0x16fd50` and `0x1703a0` were a get/set pair sitting after `cublasShutdown`/`cublasGetError`.
+Only the first is right.
+
+- `0x16fd50` **is** genuinely internal (it lies between `cublasShutdown@0x16fb70` and
+  `cublasGetError@0x16fdb0`) and **is** a context getter — confirmed by reading its body.
+- `0x1703a0` is **inside `cublasAlloc`**, which spans `0x1701d0`–`0x170400`. It is not a separate
+  function and the "150 call sites" belong to internal code *within an exported function's extent*.
+
+So the pair framing was an artifact of §23's adjacency trap once more. The real, measured facts are:
+one hot internal context getter (`0x16fd50`, 220 sites) and a family of global flag-gated state blocks.
+
+### The `+0x4` hypothesis, labelled as a hypothesis
+
+The most plausible reading of `+0x4 == 1` is **pointer mode** (`CUBLAS_POINTER_MODE_DEVICE`), because
+that is the classic cublas global that changes how scalar arguments (`alpha`, `beta`) are interpreted —
+host value versus device pointer — and it would need checking on every GEMM call.
+
+**Not established.** Two observations of the same comparison are consistent with this and with several
+other explanations (logging level, atomic mode, deterministic mode). Recorded as a hypothesis with its
+reasoning so a later measurement can confirm or kill it, rather than promoted to a fact.
