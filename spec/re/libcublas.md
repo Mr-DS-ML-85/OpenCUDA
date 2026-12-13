@@ -1,0 +1,91 @@
+# RE — libcublas
+
+**Dirty-team document.** Surface and measured facts only. No implementation code.
+
+| field | value |
+|---|---|
+| target | `libcublas.so.13.2.1.1` |
+| size | **54 190 264 bytes** |
+| dynamic symbols | **757** |
+| note | `binary_overview` **timed out at 60 s** on this file (`spec/oc-0024`) — work per-symbol, never whole-binary |
+
+## 1. The plain `cublasSgemm` is a wrapper around `cublasSgemm_v2`
+
+```
+182ac0 <cublasSgemm>:
+  182b2b: call 16fd50        context/init helper
+  182c02: call 12d980        <-- cublasSgemm_v2
+  182c0d: call 16ffa0        error helper
+  182c6d: call *%rax         one indirect call
+  182c6f: jmp  182b2b        loop
+```
+
+Two measured facts:
+
+1. **`cublasSgemm` forwards to `cublasSgemm_v2`.** The unversioned name is a compatibility wrapper, not
+   a second implementation. This matters because `spec/oc-0012` established that in `libcuda` the `_v2`
+   twins take **different argument widths** — here the relationship is different: the plain symbol is a
+   *forwarder*, so implementing `_v2` correctly and forwarding the plain name is faithful, not a
+   shortcut.
+2. **The two symbols are 0x55 000 bytes apart** (`0x182ac0` vs `0x12d980`). Unlike `libcudart`, whose
+   44 consumer symbols all sit in one contiguous `0x4cea0`–`0x81ff0` region (§18), `libcublas` is
+   **spatially disjoint**. A per-symbol campaign is the only workable approach at this size.
+
+## 2. `cublasSgemm_v2` selects a mode from its own context
+
+```
+12d9cc: mov 0x4(%rax),%edx
+12d9d3: cmp $0x1,%edx        <-- mode field at +0x4 of the context
+12d9e0: call 166090          logger/init helper
+12da21: call 2ceb40
+12da30: call 6ab40           (the same helper cublasSgemm calls)
+12dae7: jmp  12d9be          loop back
+```
+
+**A 32-bit field at `+0x4` of the context is compared against `1`.** Compare `libcudart`, where the
+dispatch tables were at `+0xf8`/`+0x100` and state at `+0x108` — the two libraries do **not** share a
+context layout, so nothing from §24 transfers. Recorded explicitly because assuming a shared layout
+would be a plausible and wrong inference.
+
+The meaning of the `cmp $0x1` is **not** established. It gates which path runs, but whether it is a
+logging mode, a pointer mode (`CUBLAS_POINTER_MODE_DEVICE`), or an internal dispatch choice is not
+measurable from this call site alone.
+
+## 3. Exported family, measured
+
+| symbol | address |
+|---|---|
+| `cublasSgemm` | `0x182ac0` |
+| `cublasSgemm_v2` | `0x12d980` |
+| `cublasSgemmBatched` | `0x128080` |
+| `cublasSgemmBatched_64` | `0x128560` |
+| `cublasSgemmEx` | `0x128a30` |
+| `cublasSgemmEx_64` | `0x128f50` |
+| `cublasSgemmGroupedBatched` | `0x129470` |
+| `cublasSgemmGroupedBatched_64` | `0x12ad10` |
+| `cublasSgemmStridedBatched` | `0x12cee0` |
+
+`cublasGemm*` (Ex-family) count: **8**.
+
+The `_64` suffix appears on batched variants only — that is the `int64` dimension variant, and it is a
+**separate symbol**, not a template instantiation visible to the linker. `spec/oc-0012`'s note that
+`_v2` twins differ in argument width applies here as `_64` twins differing in *dimension width*.
+
+## 4. Status
+
+| measure | value |
+|---|---|
+| symbols profiled | **9 of 757** |
+| functions body-level | 2 (`cublasSgemm`, `cublasSgemm_v2` — partial) |
+| context layout | **different from `libcudart`; not yet mapped** |
+
+Nothing in this file has been handed to the clean team yet: `libocblas` already implements
+`cublasSgemm`/`cublasSgemmEx` families against the public ABI, and these RE facts are being gathered to
+cheque that implementation against the vendor's *structure* rather than only its output.
+
+## 5. Next measurements
+
+1. `cmp $0x1` meaning — find a second site reading `+0x4` and compare the constants it tests.
+2. Whether `cublasSgemmEx` also forwards to a `_v2`-style implementation or is self-contained.
+3. Whether `libcublas` also resolves `libcuda` through `dlsym`, as `libcudart` does (§17). If it does,
+   the drop-in requirement is identical: export names, and they will be resolved dynamically.
