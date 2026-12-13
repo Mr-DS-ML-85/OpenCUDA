@@ -7,8 +7,11 @@
 //!
 //! Every module cites the `spec/re/*.md` section it implements and was written from that
 //! document only.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+// `capi` needs `#[no_mangle]`, which the compiler classifies as unsafe code. Everything it
+// exports takes and returns integers only, so no pointer or lifetime crosses the boundary.
 
+pub mod capi;
 pub mod capture;
 pub mod event;
 pub mod gate;

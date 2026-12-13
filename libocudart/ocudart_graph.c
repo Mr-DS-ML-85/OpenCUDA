@@ -131,13 +131,20 @@ void oc_replay(const struct oc_graph *g) {
     }
 }
 
+// Rules come from ocudart-core (Rust), which implements them from spec/re/libcudart.md.
+// Keeping the error codes and their ORDER in one place is the point: the C side must not
+// re-derive them, or the two drift silently.
+extern int ocx_capture_begin(int handle_is_null, int already_capturing);
+extern int ocx_capture_end(int handle_is_null);
+
 // ---- public graph API ---------------------------------------------------
 
 cudaError_t cudaStreamBeginCapture(cudaStream_t s, int mode) {
     (void)mode;
     struct oc_stream *x = (struct oc_stream *)s;
+    int rc = ocx_capture_begin(x == NULL, x != NULL && x->capturing);
+    if (rc) return (cudaError_t)rc;
     if (!x || x->magic != STR_MAGIC) { cudaGetLastError(); return cudaErrorInvalidResourceHandle; }
-    if (x->capturing) return cudaErrorInvalidValue;      // nested capture refused
     x->capture = graph_new(8);
     if (!x->capture) return cudaErrorMemoryAllocation;
     x->capturing = 1;
@@ -146,6 +153,8 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t s, int mode) {
 
 cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t *out) {
     struct oc_stream *x = (struct oc_stream *)s;
+    int rc = ocx_capture_end(x == NULL);
+    if (rc) return (cudaError_t)rc;
     if (!x || x->magic != STR_MAGIC || !out) return cudaErrorInvalidResourceHandle;
     if (!x->capturing) return cudaErrorInvalidValue;
     x->capturing = 0;
