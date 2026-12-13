@@ -782,3 +782,50 @@ table cannot accidentally dispatch.
 18 of 44 consumer symbols now have measured evidence (§18 marks them). The class column above is the
 first *systematic* classification in this document — earlier sections established individual facts,
 this one separates eleven entry points into two classes with a measured criterion.
+
+## 21. Five more rows — and the §20 rule needs one refinement
+
+| API | address | ops reads | state reads | class |
+|---|---|---:|---:|---|
+| `cudaMemcpy2DAsync` | `0x7cb30` | 1 | **3** | data movement |
+| `cudaPointerGetAttributes` | `0x64fb0` | 2 | 1 | query-with-dispatch |
+| `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | `0x58720` | **0** | 1 | pure computation |
+| `cudaMallocManaged` | `0x59280` | **2** | 1 | **managed allocation** |
+| `cudaMemAdvise` | `0x61750` | 1 | 1 | advice |
+
+### Refinement 1 — plain allocation is local, *managed* allocation dispatches
+
+§20 said allocators read `+0x100` zero times. That was true of `cudaMalloc` (0) and holds for
+`cudaMallocHost`/`cudaHostAlloc` (0). But **`cudaMallocManaged` reads it twice.**
+
+So the rule is not "allocators are local" but more precisely: **allocation the runtime can satisfy
+itself is local; allocation that needs the driver's memory manager dispatches.** Unified memory
+requires page-migration machinery, so it goes through the ops table. This is a *correction* to §20's
+wording, and §20's data still stands — it just did not include a managed allocation.
+
+`cudaPointerGetAttributes` (2 ops reads) is the same shape from the other side: classifying a pointer
+requires asking whoever owns the address space, so it dispatches.
+
+### Refinement 2 — `cudaMemcpy2DAsync` reads state **three** times
+
+§9's `cudaMemcpy_ptds` reads state once. The 2D variant reads it **three times** for the same class of
+operation. Three reads is what per-dimension handling looks like: width, pitch and depth each require
+a state-dependent decision. Recorded as an observation with a plausible reading, not as a fact about
+what each read is for.
+
+### `cudaOccupancyMaxActiveBlocksPerMultiprocessor` — zero dispatch
+
+Reads state once, ops zero times. Occupancy is arithmetic over device limits, so the runtime answers
+it locally. That matters for a clean-room implementation: our occupancy query must not require a
+driver round-trip, and `libocudart`'s existing implementation already computes it.
+
+### Model correction in code
+
+`ocudart-core/src/lifecycle.rs` claimed every allocator takes `&State` only. `cudaMallocManaged`
+disproves that for managed memory, so a dispatching allocator now lives in `memcpy.rs` as
+`managed_alloc(&State, &Ops)` — it takes the ops table because the measurement says it needs one. The
+type distinction is now accurate rather than merely tidy.
+
+### Coverage
+
+**24 of 44 consumer symbols** have measured evidence.

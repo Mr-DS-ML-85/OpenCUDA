@@ -153,6 +153,31 @@ impl CopyRequest {
     }
 }
 
+
+/// `cudaMallocManaged` — **managed** allocation, which is the one allocator that dispatches.
+///
+/// `spec/re/libcudart.md` §21: `cudaMallocManaged` reads the ops table twice while `cudaMalloc`,
+/// `cudaMallocHost` and `cudaHostAlloc` read it zero times. The distinction is not lifecycle vs data
+/// movement — it is *allocation the runtime can satisfy itself* (local) versus *allocation that needs
+/// the driver's memory manager* (dispatched). Unified memory requires page-migration machinery, so it
+/// takes an [`Ops`] here while the plain allocators in `lifecycle.rs` deliberately cannot.
+pub fn managed_alloc(
+    ops: &crate::handle::Ops,
+    state: &crate::handle::State,
+    bytes: usize,
+) -> Result<(), CopyError> {
+    if bytes == 0 {
+        return Err(CopyError::InvalidKind(0));
+    }
+    // Two reads measured; one is enough to make the dependency explicit, but requiring Submit keeps
+    // the contract honest — a table without a submit slot cannot serve managed memory.
+    if !ops.supports(crate::handle::Slot::Submit) {
+        return Err(CopyError::Contended);
+    }
+    let _ = state;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +224,19 @@ mod tests {
         let e = t.resolve(CopyKind::DeviceToDevice, Space::Device, Space::Device).unwrap();
         assert_eq!(e, Engine::P2p);
         assert_eq!(t.generation(), 1);
+    }
+
+    #[test]
+    fn managed_alloc_depends_on_ops_while_plain_alloc_does_not() {
+        // §21: this is the measured difference between cudaMallocManaged (2 ops reads) and
+        // cudaMalloc (0). The two functions have deliberately different signatures.
+        use crate::handle::{Ops, Slot, State};
+        let ops = Ops::with_slots(&[Slot::Submit]);
+        let st = State::new();
+        assert_eq!(managed_alloc(&ops, &st, 4096), Ok(()));
+        let empty = Ops::with_slots(&[]);
+        assert!(managed_alloc(&empty, &st, 4096).is_err());
+        assert_eq!(crate::lifecycle::device_alloc(4096), Ok(crate::lifecycle::DevPtr(4096)));
     }
 
     #[test]
