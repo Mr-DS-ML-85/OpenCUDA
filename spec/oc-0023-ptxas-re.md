@@ -251,3 +251,60 @@ In `tests/cubin_write.c`:
    kernel with no symbols may not need.
 5. Re-test on the GT 710 (`sm_35`). The local 4060 cannot be used: it returns `209`
    NO_BINARY_FOR_GPU by design, which is itself proof the container parses.
+
+## 13. §12 executed — still `300`, and what that means
+
+All four changes from §12 are implemented in `tests/cubin_write.c`:
+
+| change | state |
+|---|---|
+| `.text.<entry>` flags `0x100006`, align `0x40` | ✅ |
+| `.nv.info.<entry>` (52 B, measured) | ✅ |
+| `.nv.constant0.<entry>` at addr `0x7000005`, zero length | ✅ |
+| 8 sections, `e_flags = 0x35`, per-kernel names | ✅ |
+
+Result is unchanged:
+
+```
+local RTX 4060   rc=209  NO_BINARY_FOR_GPU   (correct: sm_35 cubin on sm_89)
+GT 710, sm_35    rc=300  INVALID_SOURCE
+```
+
+So the four corrections were necessary but **not sufficient**. The container is structurally
+accepted, the arch flag is honoured, and the code+attribute content is still rejected on the
+hardware it targets.
+
+## 14. What is left, as a comparison rather than a guess
+
+Rather than continue adding sections speculatively, the next step is a **field-by-field diff of
+our section headers against a real cubin's**, which is a mechanical comparison:
+
+```sh
+readelf -SW /tmp/b_cvta.cubin    > real.txt      # known-good, sm_35
+readelf -SW /tmp/min.cubin      > ours.txt      # ours
+diff <(awk '{print $2,$3,$5,$6,$8,$9,$10}' real.txt) \
+     <(awk '{print $2,$3,$5,$6,$8,$9,$10}' ours.txt)
+```
+
+Expected findings, in order of likelihood:
+
+1. **`.nv.rel.action` is absent from ours** — the one section from §11 not yet emitted. A kernel
+   with a `.symtab` entry may require it even with no relocations.
+2. **`.nv.constant0.<entry>` probably cannot be zero length.** A real one is `0x148` bytes; the
+   loader may require the parameter block to exist at its declared size even for an
+   argument-less kernel.
+3. **`EIATTR_REGCOUNT` payload** — our `.nv.info` carries `0x28` copied from a different kernel,
+   and §11 proved that word varies per kernel (`07` vs `28`). It should be this kernel's actual
+   register count.
+
+## 15. Status
+
+`otxas` stage 1 is not done. What is established, with evidence:
+
+- the container format is understood well enough that the **arch flag is read correctly** (`209`)
+- the per-kernel section naming is required and now correct
+- the attribute blocks are measured byte-for-byte
+- three specific, testable gaps remain, listed above
+
+The shipping library is unaffected: `libocblas` is exact and at 3216 GFLOP/s, and `otxas` is not
+in the build. Nothing here trades correctness for progress.
