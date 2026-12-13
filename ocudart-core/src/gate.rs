@@ -31,6 +31,10 @@ pub mod flag {
     pub const CAPTURE_BEGIN: usize = 0x4ec;
     pub const CAPTURE_END: usize = 0x4fc;
     pub const GRAPH_EXEC_UPDATE: usize = 0x53c;
+    /// Cooperative launch — measured in `cudaLaunchCooperativeKernel` (§22).
+    pub const COOPERATIVE_LAUNCH: usize = 0x434;
+    /// Graph node enumeration — measured in `cudaGraphGetNodes` (§22).
+    pub const GRAPH_NODES: usize = 0x508;
     /// Event family — measured in `cudaEventRecord` (`spec/re/libcudart.md` §16).
     /// `cudaStreamWaitEvent` shows no flag even at 0x280 bytes, so waiting needs none while
     /// recording does.
@@ -63,6 +67,8 @@ pub struct Gate {
     end: std::sync::atomic::AtomicBool,
     exec_update: std::sync::atomic::AtomicBool,
     event: std::sync::atomic::AtomicBool,
+    coop_launch: std::sync::atomic::AtomicBool,
+    graph_nodes: std::sync::atomic::AtomicBool,
 }
 
 use std::sync::atomic::Ordering;
@@ -79,6 +85,8 @@ impl Gate {
             flag::CAPTURE_END => Some(&self.end),
             flag::GRAPH_EXEC_UPDATE => Some(&self.exec_update),
             flag::EVENT => Some(&self.event),
+            flag::COOPERATIVE_LAUNCH => Some(&self.coop_launch),
+            flag::GRAPH_NODES => Some(&self.graph_nodes),
             _ => None,
         }
     }
@@ -225,12 +233,16 @@ mod tests {
         // Spacings are 0x10, 0x10, 0x40, 0x8c — so the "uniform 16-byte record" reading of §12 is
         // WEAKENED by §16 and must not be encoded as a stride. Guard against someone deriving
         // offsets arithmetically instead of using the measured constants.
-        let offs = [flag::GRAPH_LAUNCH, flag::CAPTURE_BEGIN, flag::CAPTURE_END,
-                    flag::GRAPH_EXEC_UPDATE, flag::EVENT];
-        assert_eq!(offs.len(), 5);
+        let mut offs = [flag::COOPERATIVE_LAUNCH, flag::GRAPH_LAUNCH, flag::CAPTURE_BEGIN,
+                        flag::CAPTURE_END, flag::GRAPH_NODES, flag::GRAPH_EXEC_UPDATE, flag::EVENT];
+        offs.sort_unstable();
+        assert_eq!(offs.len(), 7);
         let spacings: Vec<usize> = offs.windows(2).map(|w| w[1] - w[0]).collect();
-        assert_eq!(spacings, vec![0x10, 0x10, 0x40, 0x8c]);
-        assert_ne!(spacings[2], spacings[3], "not a uniform stride");
+        // §22: spacings are 0xa8, 0x10, 0x10, 0xc, 0x34, 0x8c — NO stride exists.
+        assert_eq!(spacings, vec![0xa8, 0x10, 0x10, 0xc, 0x34, 0x8c]);
+        let mut uniq: Vec<usize> = spacings.clone();
+        uniq.dedup();
+        assert!(uniq.len() > 1, "a uniform stride would make this pass, so it must not exist");
     }
 
     #[test]

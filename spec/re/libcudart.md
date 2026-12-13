@@ -829,3 +829,55 @@ type distinction is now accurate rather than merely tidy.
 ### Coverage
 
 **24 of 44 consumer symbols** have measured evidence.
+
+## 22. Six more rows — two new state offsets, and the record-table reading is now dead
+
+| API | address | ops | state | extra field read |
+|---|---|---:|---:|---|
+| `cudaHostGetDevicePointer` | `0x5ab00` | 1 | 1 | — |
+| `cudaHostRegister` | `0x5a710` | 2 | 1 | — |
+| `cudaHostUnregister` | `0x5a920` | 1 | 1 | — |
+| `cudaLaunchCooperativeKernel` | `0x801a0` | 2 | 1 | **`0x434(%rax)`** |
+| `cudaGraphGetNodes` | `0x6fbc0` | 1 | 1 | **`0x508(%rax)`** |
+| `cudaGetLastError` | `0x4f550` | **2** | 1 | — |
+
+### Two new state offsets
+
+The measured set is now seven fields:
+
+```
+0x434   0x4dc   0x4ec   0x4fc   0x508   0x53c   0x5c8
+```
+
+| offset | first seen in |
+|---|---|
+| `0x434` | `cudaLaunchCooperativeKernel` |
+| `0x4dc` | `cudaGraphLaunch` |
+| `0x4ec` | `cudaStreamBeginCapture` |
+| `0x4fc` | `cudaStreamEndCapture` |
+| `0x508` | `cudaGraphGetNodes` |
+| `0x53c` | `cudaGraphExecUpdate` |
+| `0x5c8` | `cudaEventRecord` |
+
+### §12's "uniform 16-byte record table" reading is now dead
+
+Spacings across the full set: `0xa8, 0x10, 0x10, 0xc, 0x34, 0x8c`. Two adjacent pairs happen to be
+`0x10` apart, which is what made the record-table idea look plausible when only three offsets were
+known. With seven, **there is no stride**. The honest description is: a struct with fields at assorted
+offsets, each read by whoever needs it. §12's reading was reasonable on three data points and is wrong
+on seven; it is recorded as wrong rather than quietly revised.
+
+This is why `ocudart-core` keeps these as **named constants with a guard test** (§16) instead of
+computing `base + n * stride`. That guard now protects against a hypothesis that has been actively
+disproved.
+
+### `cudaGetLastError` reads the ops table twice
+
+Surprising for an error getter. A plausible reading is that the runtime's error state lives behind the
+dispatch object rather than in a thread-local the entry point can read directly. Not established —
+recorded because it is unexpected, and unexpected measurements are the ones that later explain
+something.
+
+### Coverage
+
+**30 of 44 consumer symbols** have measured evidence.
