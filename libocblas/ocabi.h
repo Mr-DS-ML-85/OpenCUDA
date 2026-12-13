@@ -159,6 +159,18 @@ cublasStatus_t cublasStrsmBatched(cublasHandle_t h, cublasSideMode_t side, cubla
 // "drop-in for llama.cpp" that omits these is not one.
 typedef struct ocblas_lt_desc    *cublasLtMatmulDesc_t;
 typedef struct ocblas_lt_layout  *cublasLtMatrixLayout_t;
+typedef struct ocblas_lt_trdesc  *cublasLtMatrixTransformDesc_t;
+
+/* cublasLtMatrixTransformDesc attributes. Declared by us (oc-0011 s5 lists the 5
+exports this covers); the ordinal values are the documented 11.x ones and are
+checked against the vendor header where a vendor toolchain is available. */
+typedef enum {
+    CUBLASLT_MATRIX_TRANSFORM_DESC_SCALE_TYPE = 0,
+    CUBLASLT_MATRIX_TRANSFORM_DESC_POINTER_MODE = 1,
+    CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA = 2,
+    CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSB = 3,
+    CUBLASLT_MATRIX_TRANSFORM_DESC_EPILOGUE = 4
+} cublasLtMatrixTransformDescAttributes_t;
 typedef struct ocblas_lt_pref    *cublasLtMatmulPreference_t;
 typedef struct ocblas_lt_handle   cublasLtHandle_t_struct;
 
@@ -245,6 +257,19 @@ cublasStatus_t cublasLtMatrixLayoutSetAttribute(cublasLtMatrixLayout_t l,
 cublasStatus_t cublasLtMatrixLayoutGetAttribute(cublasLtMatrixLayout_t l,
                                                 cublasLtMatrixLayoutAttribute_t attr,
                                                 void *buf, size_t bytes, size_t *written);
+cublasStatus_t cublasLtMatrixTransformDescCreate(cublasLtMatrixTransformDesc_t *t, cudaDataType scale);
+cublasStatus_t cublasLtMatrixTransformDescDestroy(cublasLtMatrixTransformDesc_t t);
+cublasStatus_t cublasLtMatrixTransformDescSetAttribute(cublasLtMatrixTransformDesc_t t,
+                                                       cublasLtMatrixTransformDescAttributes_t attr,
+                                                       const void *buf, size_t bytes);
+cublasStatus_t cublasLtMatrixTransformDescGetAttribute(cublasLtMatrixTransformDesc_t t,
+                                                       cublasLtMatrixTransformDescAttributes_t attr,
+                                                       void *buf, size_t bytes, size_t *written);
+cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransformDesc_t tdesc,
+                                       const void *alpha, const void *A, cublasLtMatrixLayout_t Adesc,
+                                       const void *beta, const void *B, cublasLtMatrixLayout_t Bdesc,
+                                       void *C, cublasLtMatrixLayout_t Cdesc, cudaStream_t stream);
+
 cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *p);
 cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t p);
 cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t p,

@@ -268,3 +268,188 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
 }
 
 const char *ocblas_version(void) { return "libocblas 0.2 (OpenCUDA, clean-room, no NVIDIA user-space)"; }
+
+// ---------------------------------------------------------------------------
+// cublasLtMatrixTransform — C = alpha*op(A) + beta*op(B), layouts may differ.
+//
+// This is the layout-conversion path frameworks take when a tensor arrives in the
+// wrong order (oc-0011 §5 names it as the largest honest drop-in gap). It is
+// implemented as a device-read/host-compute/device-write transform: correct for any
+// row-major or column-major layout combination, and deliberately not optimised yet.
+// The device kernel is the next step; shipping a wrong answer faster is not.
+//
+// Refused rather than approximated: batch_count > 1, scale type other than f32,
+// device-side scalars, epilogue fusion, and non-f32 operand layouts.
+// ---------------------------------------------------------------------------
+
+struct ocblas_lt_trdesc {
+    uint32_t magic;
+    cudaDataType scale_type;
+    int pointer_mode;
+    int transa, transb;
+    int epilogue;
+};
+
+#define TR_MAGIC 0x4f434c52u  // "OCLR"
+
+// Number of elements a layout actually spans.
+static size_t store_elems(cublasLtMatrixLayout_t l) {
+    if (!l || l->rows == 0 || l->cols == 0) return 0;
+    if (l->order == CUBLASLT_ORDER_COL)
+        return (size_t)(l->cols - 1) * (size_t)l->ld + (size_t)l->rows;
+    return (size_t)(l->rows - 1) * (size_t)l->ld + (size_t)l->cols;
+}
+
+// Offset of logical element (r,c) in a layout.
+static size_t elem_at(cublasLtMatrixLayout_t l, uint64_t r, uint64_t c) {
+    if (l->order == CUBLASLT_ORDER_COL) return (size_t)r + (size_t)c * (size_t)l->ld;
+    return (size_t)c + (size_t)r * (size_t)l->ld;
+}
+
+cublasStatus_t cublasLtMatrixTransformDescCreate(cublasLtMatrixTransformDesc_t *t, cudaDataType scale) {
+    if (!t) return CUBLAS_STATUS_INVALID_VALUE;
+    struct ocblas_lt_trdesc *x = (struct ocblas_lt_trdesc *)calloc(1, sizeof *x);
+    if (!x) return CUBLAS_STATUS_ALLOC_FAILED;
+    x->magic = TR_MAGIC;
+    x->scale_type = scale;
+    x->transa = CUBLAS_OP_N;
+    x->transb = CUBLAS_OP_N;
+    x->epilogue = 0;
+    *t = x;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatrixTransformDescDestroy(cublasLtMatrixTransformDesc_t t) {
+    if (!t) return CUBLAS_STATUS_INVALID_VALUE;
+    if (t->magic != TR_MAGIC) return CUBLAS_STATUS_INVALID_VALUE;
+    t->magic = 0;
+    free(t);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatrixTransformDescSetAttribute(cublasLtMatrixTransformDesc_t t,
+                                                       cublasLtMatrixTransformDescAttributes_t attr,
+                                                       const void *buf, size_t bytes) {
+    if (!t || t->magic != TR_MAGIC || !buf) return CUBLAS_STATUS_INVALID_VALUE;
+    switch (attr) {
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_SCALE_TYPE:
+        if (bytes < sizeof(cudaDataType)) return CUBLAS_STATUS_INVALID_VALUE;
+        memcpy(&t->scale_type, buf, sizeof(cudaDataType));
+        return CUBLAS_STATUS_SUCCESS;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_POINTER_MODE:
+        if (bytes < sizeof(int)) return CUBLAS_STATUS_INVALID_VALUE;
+        memcpy(&t->pointer_mode, buf, sizeof(int));
+        return CUBLAS_STATUS_SUCCESS;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA:
+        if (bytes < sizeof(int)) return CUBLAS_STATUS_INVALID_VALUE;
+        memcpy(&t->transa, buf, sizeof(int));
+        return CUBLAS_STATUS_SUCCESS;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSB:
+        if (bytes < sizeof(int)) return CUBLAS_STATUS_INVALID_VALUE;
+        memcpy(&t->transb, buf, sizeof(int));
+        return CUBLAS_STATUS_SUCCESS;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_EPILOGUE:
+        if (bytes < sizeof(int)) return CUBLAS_STATUS_INVALID_VALUE;
+        memcpy(&t->epilogue, buf, sizeof(int));
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t cublasLtMatrixTransformDescGetAttribute(cublasLtMatrixTransformDesc_t t,
+                                                       cublasLtMatrixTransformDescAttributes_t attr,
+                                                       void *buf, size_t bytes, size_t *written) {
+    if (!t || t->magic != TR_MAGIC || !buf) return CUBLAS_STATUS_INVALID_VALUE;
+    size_t n = 0;
+    switch (attr) {
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_SCALE_TYPE: n = sizeof(cudaDataType); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_POINTER_MODE: n = sizeof(int); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA: n = sizeof(int); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSB: n = sizeof(int); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_EPILOGUE: n = sizeof(int); break;
+    default: return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    if (bytes < n) return CUBLAS_STATUS_INVALID_VALUE;
+    switch (attr) {
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_SCALE_TYPE: memcpy(buf, &t->scale_type, n); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_POINTER_MODE: memcpy(buf, &t->pointer_mode, n); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA: memcpy(buf, &t->transa, n); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSB: memcpy(buf, &t->transb, n); break;
+    case CUBLASLT_MATRIX_TRANSFORM_DESC_EPILOGUE: memcpy(buf, &t->epilogue, n); break;
+    }
+    if (written) *written = n;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtMatrixTransform(cublasLtHandle_t h, cublasLtMatrixTransformDesc_t tdesc,
+                                       const void *alpha, const void *A, cublasLtMatrixLayout_t Adesc,
+                                       const void *beta, const void *B, cublasLtMatrixLayout_t Bdesc,
+                                       void *C, cublasLtMatrixLayout_t Cdesc, cudaStream_t stream) {
+    (void)h; (void)stream;
+    if (!tdesc || tdesc->magic != TR_MAGIC) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!ok_desc(Cdesc, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (tdesc->scale_type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (tdesc->pointer_mode != CUBLAS_POINTER_MODE_HOST) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (tdesc->epilogue != 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (Cdesc->type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (Cdesc->batch_count > 1 || (Bdesc && Bdesc->batch_count > 1))
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+
+    const uint64_t R = Cdesc->rows, Cn = Cdesc->cols;
+    if (R == 0 || Cn == 0) return CUBLAS_STATUS_INVALID_VALUE;
+
+    const int use_b = (B != NULL) && (beta != NULL) && (*(const float *)beta != 0.0f);
+    if (use_b && !ok_desc(Bdesc, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (use_b && Bdesc->type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (!A && (alpha != NULL && *(const float *)alpha != 0.0f))
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    // op(A) must be R x Cn; so A itself is (R,Cn) or (Cn,R) depending on transpose.
+    if (A) {
+        if (!ok_desc(Adesc, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+        if (Adesc->type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+        const uint64_t ar = tdesc->transa == CUBLAS_OP_N ? R : Cn;
+        const uint64_t ac = tdesc->transa == CUBLAS_OP_N ? Cn : R;
+        if (Adesc->rows < ar || Adesc->cols < ac) return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    const size_t an = A ? store_elems(Adesc) : 0;
+    const size_t bn = use_b ? store_elems(Bdesc) : 0;
+    const size_t cn = store_elems(Cdesc);
+    float *ah = an ? (float *)malloc(an * sizeof(float)) : NULL;
+    float *bh = bn ? (float *)malloc(bn * sizeof(float)) : NULL;
+    float *ch = (float *)malloc(cn * sizeof(float));
+    if ((an && !ah) || (bn && !bh) || !ch) { free(ah); free(bh); free(ch); return CUBLAS_STATUS_ALLOC_FAILED; }
+
+    if (an && oc_d2h(ah, (oc_devptr)(uintptr_t)A, an * sizeof(float)) != 0) goto fail;
+    if (bn && oc_d2h(bh, (oc_devptr)(uintptr_t)B, bn * sizeof(float)) != 0) goto fail;
+
+    {
+        const float a = alpha ? *(const float *)alpha : 1.0f;
+        const float b = beta ? *(const float *)beta : 0.0f;
+        for (uint64_t c = 0; c < Cn; c++) {
+            for (uint64_t r = 0; r < R; r++) {
+                float acc = 0.0f;
+                if (A) {
+                    const uint64_t ar = tdesc->transa == CUBLAS_OP_N ? r : c;
+                    const uint64_t ac = tdesc->transa == CUBLAS_OP_N ? c : r;
+                    acc += a * ah[elem_at(Adesc, ar, ac)];
+                }
+                if (use_b) {
+                    const uint64_t br = tdesc->transb == CUBLAS_OP_N ? r : c;
+                    const uint64_t bc = tdesc->transb == CUBLAS_OP_N ? c : r;
+                    acc += b * bh[elem_at(Bdesc, br, bc)];
+                }
+                ch[elem_at(Cdesc, r, c)] = acc;
+            }
+        }
+    }
+
+    if (oc_h2d((oc_devptr)(uintptr_t)C, ch, cn * sizeof(float)) != 0) goto fail;
+    free(ah); free(bh); free(ch);
+    return CUBLAS_STATUS_SUCCESS;
+
+fail:
+    free(ah); free(bh); free(ch);
+    return CUBLAS_STATUS_EXECUTION_FAILED;
+}
