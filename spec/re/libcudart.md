@@ -182,3 +182,63 @@ The same number took three failed REA-style calls (schema mismatches, then the s
 one `nm` invocation. For **symbol tables**, `nm -D` is the right instrument: it is exact, instant, and
 has no transport. REA/Hopper earn their place for **disassembly and call relationships**, not for
 listing exported names. Recorded so the next session does not repeat the detour.
+
+## 9. Body-level evidence — `cudaMemcpy_ptds` is a dispatcher, not a thunk
+
+First disassembly of a real function (`objdump`, range `0x5cfb0`–`0x5d200`):
+
+```
+000000000005cfb0 <cudaMemcpy_ptds@@libcudart.so.13>:
+   5cfb0:  push %rbp
+   5cfb1:  mov  %rsp,%rbp
+   5cfb4:  push %r15 ; 49 89 ff  mov %rdi,%r15     <- dst
+   5cfb9:  push %r14 ; 41 89 ce  mov %ecx,%r14d    <- kind (4th arg)
+   5cfbe:  push %r13 ; 49 89 d5  mov %rdx,%r13     <- count
+   5cfc3:  push %r12 ; 49 89 f4  mov %rsi,%r12     <- src
+   5cfc8:  push %rbx ; 48 81 ec f8 00 00 00  sub $0xf8,%rsp
+   5cfd0:  mov %rdi,-0xe8(%rbp)
+```
+
+### Correction to §1 — I called these "forwarding thunks" and that was wrong
+
+I inferred from address spacing that these were thunks. Measured: the function is **592 bytes**
+(`0x5cfb0`–`0x5d200`) with a **`0xf8` stack frame**, and it saves all four arguments into callee-saved
+registers (`rdi→r15`, `esi→r12`, `rdx→r13`, `ecx→r14d`). That is a real function body, not a jump.
+The spacing inference was wrong and is recorded as wrong rather than deleted.
+
+### What it actually does: indirect dispatch through a vtable
+
+```
+call 2a800                      internal helper
+call 42b00                      internal helper
+call *0x10(%rax)                <- virtual dispatch
+call *0x20(%rax)
+call *0x8(%rax)
+call 17cf0                      (pthread_spin_lock @plt + 0x9420) — lock-ish helper
+call *0x10(%r12)
+call *0x20(%r13)
+call *0x8(%r14)
+jmp  5d1d1                      loop back
+```
+
+**Nine calls, five of them through function pointers** (`*0x8/%rax`, `*0x10/%rax`, `*0x20/%rax`,
+`*0x10/%r12`, `*0x20/%r13`, `*0x8/%r14`). `cudaMemcpy_ptds` does not perform the copy; it **selects a
+copy engine at run time and calls into it**.
+
+That is a materially different specification from "call one implementation":
+
+- the offsets `0x8` / `0x10` / `0x20` are **vtable slots**, so the interface has at least three
+  methods (roughly: submit, query, wait) and the clean-room type must reproduce that shape;
+- `mov %ecx,%r14d` shows the **4th argument is a 32-bit kind** — consistent with `cudaMemcpyKind`
+  (`H2H/H2D/D2H/D2D`) driving provider selection;
+- the two `call 17cf0` sites bracketing the dispatch, with a `jmp` back to `5d1d1`, are a
+  **lock/retry loop**, so the selection path is concurrency-protected.
+
+### Consequence for `libocudart`
+
+Our `cudaMemcpy` does not need a vendor vtable — but it must preserve the **observable** contract:
+four arguments, the kind selecting behaviour, thread-safe selection, and a retry path rather than a
+single-shot call. That is a specification the clean team can implement from this document alone,
+without seeing the disassembly.
+
+**Coverage: 1 of 45 llama.cpp-required symbols now has body-level evidence.**
