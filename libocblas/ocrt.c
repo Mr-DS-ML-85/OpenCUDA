@@ -22,6 +22,7 @@ extern int cuDeviceGetCount(int *count);
 extern int cuDeviceGetAttribute(int *out, int attr, int dev);
 extern int cuDeviceGetName(char *name, int len, int dev);
 extern int cuDeviceTotalMem_v2(size_t *bytes, int dev);
+extern int ocMemInfo(unsigned long long *freeb, unsigned long long *total);
 extern int ocSetDeviceProfile(int major, int minor, int sm, long long total_mem,
                               int shared_per_block, int warp_size, int max_threads_per_block);
 extern int cuCtxCreate_v2(void **ctx, unsigned flags, int dev);
@@ -93,6 +94,19 @@ int oc_device_name(char *name, int len, int dev) {
     name[0] = 0;
     int rc = cuDeviceGetName(name, len, dev);
     return rc ? fail("cuDeviceGetName", rc) : 0;
+}
+
+int oc_mem_info(size_t *freeb, size_t *total) {
+    unsigned long long f = 0, t = 0;
+    int rc = ocMemInfo(&f, &t);
+    if (rc) {
+        if (freeb) *freeb = 0;
+        if (total) *total = 0;
+        return fail("ocMemInfo", rc);
+    }
+    if (freeb) *freeb = (size_t)f;
+    if (total) *total = (size_t)t;
+    return 0;
 }
 
 int oc_devattr(int attr, int dev, int *out) {

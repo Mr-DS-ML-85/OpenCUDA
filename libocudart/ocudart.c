@@ -120,15 +120,16 @@ cudaError_t cudaDeviceGetAttribute(int *v, int attr, int dev) {
 }
 
 cudaError_t cudaMemGetInfo(size_t *freeb, size_t *total) {
-    // No allocator accounting exists in the clean-room driver, so free memory is not knowable. The
-    // total is real; reporting total as free would be a lie that lets a caller over-commit.
+    // Free memory is a SUBTRACTION from real accounting, not an estimate. It used to report 0, which
+    // made every caller conclude the device was full and refuse to offload anything.
+    if (freeb) *freeb = 0;
     if (total) *total = 0;
-    if (freeb) *freeb = 0;
-    size_t tm = 0;
-    if (oc_device_total_mem(&tm, 0) != 0) return fail(cudaErrorUnknown);
-    if (total) *total = tm;
-    if (freeb) *freeb = 0;
+    size_t f = 0, t = 0;
+    if (oc_mem_info(&f, &t) != 0) return fail(cudaErrorUnknown);
+    if (freeb) *freeb = f;
+    if (total) *total = t;
     return good();
+
 }
 cudaError_t cudaGetDevice(int *d) { if (!d) return fail(cudaErrorInvalidValue); *d = g_device; return good(); }
 cudaError_t cudaSetDevice(int d) {

@@ -50,6 +50,12 @@ pub struct MemoryManager {
     host_init: InitState,
     allocs: Vec<Allocation>,
     next: u64,
+    /// Bytes currently handed out. Real accounting, so `cudaMemGetInfo` can answer instead of
+    /// guessing: a free-memory figure that is not derived from what was allocated is a fabricated
+    /// number, and llama.cpp sizes its layer offload from it.
+    live_bytes: u64,
+    /// Highest `live_bytes` ever reached — the useful figure when deciding whether a larger model fits.
+    peak_bytes: u64,
 }
 
 impl Default for MemoryManager {
@@ -59,6 +65,8 @@ impl Default for MemoryManager {
             host_init: InitState::NotInitialised,
             allocs: Vec::new(),
             next: 0x1000,
+            live_bytes: 0,
+            peak_bytes: 0,
         }
     }
 }
@@ -96,6 +104,10 @@ impl MemoryManager {
         let ptr = DevicePtr(self.next);
         self.next += (bytes + 0xff) & !0xff; // page-aligned growth, internal bookkeeping only
         self.allocs.push(Allocation { ptr, bytes });
+        self.live_bytes += bytes;
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes;
+        }
         *slot = ptr;
         entry.finish(Some(CUDA_SUCCESS))
     }
@@ -114,7 +126,8 @@ impl MemoryManager {
         }
         match self.allocs.iter().position(|a| a.ptr == ptr) {
             Some(i) => {
-                self.allocs.swap_remove(i);
+                let a = self.allocs.swap_remove(i);
+                self.live_bytes -= a.bytes;
                 entry.finish(Some(CUDA_SUCCESS))
             }
             None => entry.finish(Some(CUDA_ERROR_INVALID_VALUE)),
@@ -208,6 +221,14 @@ impl MemoryManager {
             Ok(_) => CUDA_SUCCESS,
             Err(code) => code,
         }
+    }
+
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes
+    }
+
+    pub fn peak_bytes(&self) -> u64 {
+        self.peak_bytes
     }
 
     pub fn allocated(&self) -> usize {
@@ -305,6 +326,24 @@ mod tests {
         let mut d2 = DevicePtr(0xffff);
         assert_eq!(m.host_get_device_pointer(Some(&mut d2), 0, Flags::default()), CUDA_ERROR_INVALID_VALUE);
         assert_eq!(d2, DevicePtr(0), "zeroed before the validation fails");
+    }
+
+    #[test]
+    fn accounting_tracks_live_and_peak() {
+        // cudaMemGetInfo's free figure is a subtraction from this, so the counter has to be right.
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        let mut a = DevicePtr(0);
+        let mut b = DevicePtr(0);
+        assert_eq!(m.alloc(Some(&mut a), 1024), CUDA_SUCCESS);
+        assert_eq!(m.live_bytes(), 1024);
+        assert_eq!(m.alloc(Some(&mut b), 2048), CUDA_SUCCESS);
+        assert_eq!(m.live_bytes(), 3072);
+        assert_eq!(m.peak_bytes(), 3072);
+        assert_eq!(m.free(a), CUDA_SUCCESS);
+        assert_eq!(m.live_bytes(), 2048);
+        // Peak is a high-water mark: it must not fall when memory is released.
+        assert_eq!(m.peak_bytes(), 3072);
     }
 
     #[test]

@@ -370,6 +370,35 @@ pub extern "C" fn ocx_cu_device_total_mem(out: *mut u64, _dev: i32) -> i32 {
     )
 }
 
+/// Memory accounting: `(free, total)` in bytes. Free is `total - live`, derived from what was really
+/// handed out rather than invented.
+#[no_mangle]
+pub extern "C" fn ocx_mem_info(out_free: *mut u64, out_total: *mut u64) -> i32 {
+    with(
+        |d| {
+            let total = match d.contexts.profile() {
+                Some(p) if p.total_mem > 0 => p.total_mem as u64,
+                // No profile means no device, and inventing a capacity would be worse than saying so.
+                _ => return 999,
+            };
+            let live = d.memory.live_bytes();
+            // SAFETY: the two out-pointers are checked by the caller in ocrt; here each is optional.
+            unsafe {
+                if !out_total.is_null() { *out_total = total; }
+                if !out_free.is_null() { *out_free = total.saturating_sub(live); }
+            }
+            crate::entry::CUDA_SUCCESS
+        },
+        999,
+    )
+}
+
+/// Peak live allocation, for the "does this model fit" question.
+#[no_mangle]
+pub extern "C" fn ocx_mem_peak_bytes() -> u64 {
+    with(|d| d.memory.peak_bytes(), 0)
+}
+
 /// Backend identity, so a caller can tell which implementation answered.
 #[no_mangle]
 pub extern "C" fn ocx_backend_name() -> *const i8 {

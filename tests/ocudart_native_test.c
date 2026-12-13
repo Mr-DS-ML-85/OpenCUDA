@@ -37,6 +37,18 @@ int main(void) {
     cudaGetLastError();
     size_t fr = 1, tot = 1;
     ck("cudaMemGetInfo", cudaMemGetInfo(&fr, &tot) == cudaSuccess);
+    printf("     total=%zu free=%zu MB\n", tot >> 20, fr >> 20);
+    ck("total memory is 8 GiB", tot == (size_t)8 * 1024 * 1024 * 1024);
+    /* free must now be a real subtraction: allocate 1 MiB and watch it drop. */
+    size_t fr2 = 0, tot2 = 0;
+    void *blk = NULL;
+    ck("alloc 1 MiB", cudaMalloc(&blk, 1024 * 1024) == cudaSuccess);
+    cudaMemGetInfo(&fr2, &tot2);
+    ck("free dropped by ~1 MiB", fr == fr2 + (1024 * 1024) || (fr > fr2 && fr - fr2 == 1024 * 1024));
+    printf("     free after alloc = %zu MiB (delta %zu bytes)\n", fr2 >> 20, fr - fr2);
+    ck("cudaFree restores it", cudaFree(blk) == cudaSuccess);
+    cudaMemGetInfo(&fr2, &tot2);
+    ck("free restored", fr2 == fr);
 
     printf("\n-- allocation --\n");
     void *d = NULL;

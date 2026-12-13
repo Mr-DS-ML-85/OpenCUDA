@@ -29,6 +29,7 @@ int  oc_init(void);
 int  oc_device_count(int *out);
 int  oc_device_total_mem(size_t *out, int dev);
 int  oc_device_name(char *name, int len, int dev);
+int  oc_mem_info(size_t *freeb, size_t *total);
 int  oc_devattr(int attr, int dev, int *out);
 int  oc_set_profile(int major, int minor, int sm, long long total_mem,
                     int shared_per_block, int warp_size, int max_threads_per_block);                                    // 0 on success

@@ -27,6 +27,7 @@ extern int  ocx_cu_memset_d8(uint64_t dst, unsigned char value, uint64_t n);
 extern int  ocx_set_device_profile(int major, int minor, int sm, long long total_mem,
                                    int shared_per_block, int warp_size, int max_threads_per_block);
 extern int  ocx_cu_device_total_mem(uint64_t *out, int dev);
+extern int  ocx_mem_info(uint64_t *freeb, uint64_t *total);
 extern int  ocx_cu_module_load_data(uint64_t *out, const uint8_t *image, uint64_t len);
 extern int  ocx_cu_module_get_function(uint64_t *out, uint64_t module, const char *name);
 extern int  ocx_cu_launch_kernel(uint64_t func, int gx, int gy, int gz, int bx, int by);
@@ -101,6 +102,12 @@ int ocSetDeviceProfile(int major, int minor, int sm, long long total_mem,
                        int shared_per_block, int warp_size, int max_threads_per_block) {
     return ocx_set_device_profile(major, minor, sm, total_mem,
                                   shared_per_block, warp_size, max_threads_per_block);
+}
+
+// Not a CUDA name: real allocator accounting, so the runtime can report free memory instead of
+// guessing. Returns 0 on success.
+int ocMemInfo(unsigned long long *freeb, unsigned long long *total) {
+    return ocx_mem_info((uint64_t *)freeb, (uint64_t *)total);
 }
 
 const char *ocuda_backend_name(void) { return ocx_backend_name(); }
