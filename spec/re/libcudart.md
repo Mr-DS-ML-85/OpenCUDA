@@ -1063,3 +1063,51 @@ carries a ring of fixed-size commands). The difference is that the vendor's desc
 **stack** per call, while ours is a ring slot. That is a design difference, not a compatibility
 requirement: nothing outside the library ever sees the descriptor, since it is constructed and consumed
 entirely inside the two dispatch calls.
+
+## §26 — `cudaGetDeviceProperties` copies a pre-built blob (0x4fd90 → 0x12460)
+
+The exported function is 512 bytes and does no field gathering. It builds a 14-qword zeroed request
+(tag `0x78`, size `0x1b8`), dispatches through the state vtable, then calls the internal at `0x12460`,
+which does this:
+
+```
+mov 0x50(%rax),%rdx     ; blob[0]
+mov %rdx,(%rbx)         ; prop[0..8]
+mov 0x358(%rax),%rcx
+mov %rcx,0x308(%rbx)    ; prop+0x308
+rep movsq               ; 97 qwords = 776 bytes
+```
+
+So the driver hands back a **pre-formatted struct image** starting at table+0x50, and the runtime
+copies **0x310 = 784 bytes**. `offsetof(cudaDeviceProp, reserved)` measures **exactly 784**.
+
+That is the whole point: the driver writes the fixed fields and stops at the `reserved[56]` tail
+(224 bytes), which it never touches. Two independent things now agree — a compiled `offsetof` and a
+copy length recovered from disassembly — so the struct boundary is confirmed rather than assumed.
+
+NULL `prop` is `cudaErrorInvalidValue` (1), set before the diagnostic path, so returning 1 is correct.
+
+## §27 — three more per-API state offsets, and a shared request envelope
+
+| API | state read | offset | verdict flag |
+|---|---|---|---|
+| `cudaGetDeviceProperties` | `0x108(h)` | **`0x6e0`** | 4 when handle is NULL |
+| `cudaMemGetInfo` | `0x108(h)` | **`0x78`** | 4 |
+| `cudaMemset` | `0x108(h)` | **`0xc4`** | 4 |
+
+Same object, three different offsets — further confirmation that `0x108` is a per-API state table, not
+a single struct with a uniform stride (§25's withdrawal stands).
+
+All three build the **same envelope**: `rep stos` of 14 qwords, tag `0x78`, size `0x1b8`. That envelope
+is generic across properties/meminfo/memset, so `0x78`/`0x1b8` are request-header constants rather than
+API-specific sizes. The NULL-handle error is **4** (`cudaErrorInitializationError`) in all three.
+
+## §28 — `cudaMemset` does not reject a zero length
+
+`cudaMemset` (`0x7bd10`) saves the count to `%r14`, stores it into its request payload at `-0xc0(%rbp)`,
+and dispatches. **There is no test of the count before the call.** A zero-byte memset is therefore
+forwarded to the driver, not refused by the runtime.
+
+Consequence for our implementation: refusing a zero-size copy or memset would reject a call NVIDIA
+accepts — a drop-in break disguised as strictness. `cudaMalloc(0)` remains an invalid value, so the two
+cases had to be separated rather than treated by one rule.

@@ -72,6 +72,21 @@ int main(void) {
     ck("cuMemFree_v2(valid)", freev(q), 0);
     ck("cuMemFree_v2(again = invalid)", freev(q), 1);
 
+    printf("\n-- zero length is a no-op, zero size is not (memset @0x7bd10 has no size test) --\n");
+    {
+        // NOTE: `p` was zeroed by the failed cuMemAlloc_v2(&p, 0) above - that is the measured
+        // output-zeroing behaviour, and it is why these checks allocate a fresh pointer.
+        unsigned long long fresh = 0;
+        ck("alloc fresh for zero-length checks", alloc(&fresh, 256), 0);
+        typedef int (*fn_cp)(unsigned long long, unsigned long long, unsigned long long);
+        fn_cp cp = dlsym(h, "cuMemcpyDtoD_v2");
+        ck("cuMemcpyDtoD_v2(0 bytes)", cp ? cp(fresh, fresh, 0) : -1, 0);
+        typedef int (*fn_ms)(unsigned long long, unsigned char, unsigned long long);
+        fn_ms ms = dlsym(h, "cuMemsetD8_v2");
+        ck("cuMemsetD8_v2(0 bytes)", ms ? ms(fresh, 0, 0) : -1, 0);
+        ck("cuMemsetD8_v2(null dst)", ms ? ms(0, 0, 16) : -1, 1);
+    }
+
     void *c = NULL;
     ck("cuCtxCreate_v2", ctx(&c, 0, 0), 0);
     ck("cuCtxCreate_v2(neg dev)", ctx(&c, 0, -1), 101);

@@ -145,8 +145,10 @@ impl MemoryManager {
     /// success would hide a bad size. `count` is 64-bit, matching the measurement.
     pub fn copy(&self, _dst: u64, _src: u64, count: u64, device_ready: bool) -> i32 {
         let mut entry = Entry::begin(if device_ready { InitState::Ready } else { InitState::NotInitialised });
+        // Zero bytes is a legal no-op, for the same reason as memset: the vendor runtime forwards the
+        // count without inspecting it.
         if count == 0 {
-            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+            return entry.finish(Some(CUDA_SUCCESS));
         }
         if !entry.ready() {
             return entry.finish(None);
@@ -156,12 +158,19 @@ impl MemoryManager {
 
     /// `cuMemsetD8_v2(CUdeviceptr dst, unsigned char value, size_t n)`.
     ///
-    /// Same entry protocol and the same zero-size refusal as the copies — and the same reason: a
-    /// silent success on a bad size hides a bug in the caller.
+    /// Same entry protocol as the copies. A NULL destination is refused; a zero length is a no-op,
+    /// because the measured vendor runtime forwards a zero count instead of rejecting it (§28).
     pub fn memset_d8(&self, dst: DevicePtr, value: u8, n: u64, device_ready: bool) -> i32 {
         let mut entry = Entry::begin(if device_ready { InitState::Ready } else { InitState::NotInitialised });
-        if n == 0 || dst == DevicePtr(0) {
+        // A NULL destination is invalid, but a zero LENGTH is not: `cudaMemset` at 0x7bd10 in
+        // libcudart.so.13.1.80 stores the count straight into its request payload and dispatches,
+        // with no size test anywhere before the call. Refusing zero here would make us reject a call
+        // the vendor accepts, which is a drop-in break rather than a safety win.
+        if dst == DevicePtr(0) {
             return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        if n == 0 {
+            return entry.finish(Some(CUDA_SUCCESS));
         }
         if !entry.ready() {
             return entry.finish(None);
@@ -259,7 +268,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_byte_operations_are_refused() {
+    fn zero_length_copies_succeed_but_zero_size_allocs_do_not() {
+        // The distinction is measured, not stylistic: cudaMemset (0x7bd10) forwards its count with no
+        // size test, while cudaMalloc(0) is an invalid value. Treating both the same would break one.
         let mut m = MemoryManager::new();
         m.initialise_device();
         m.initialise_host();
@@ -267,7 +278,9 @@ mod tests {
         let mut h = 0usize;
         assert_eq!(m.alloc(Some(&mut p), 0), CUDA_ERROR_INVALID_VALUE);
         assert_eq!(m.host_alloc(Some(&mut h), 0, Flags::default()), CUDA_ERROR_INVALID_VALUE);
-        assert_eq!(m.copy(1, 2, 0, true), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(m.copy(1, 2, 0, true), CUDA_SUCCESS);
+        assert_eq!(m.memset_d8(DevicePtr(0x1000), 0, 0, true), CUDA_SUCCESS);
+        assert_eq!(m.memset_d8(DevicePtr(0), 0, 16, true), CUDA_ERROR_INVALID_VALUE);
     }
 
     #[test]
