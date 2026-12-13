@@ -437,6 +437,7 @@ fn lower(f: &Fn) -> Result<Program, String> {
             params: Vec::new(),
             regs: Vec::new(),
             preds: Vec::new(),
+            shared: Vec::new(),
             body: Vec::new(),
         },
         regs: Default::default(),

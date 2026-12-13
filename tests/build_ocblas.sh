@@ -20,7 +20,10 @@ mkdir -p "$B"
 [ -x "$OCGEN" ] || { echo "build ocgen first: cargo build --release -p ocgen"; exit 1; }
 
 echo "[1/5] .otx -> PTX with ocgen  (no nvcc)"
-"$OCGEN" compile "$ROOT/libocblas/gemm.otx" -o "$B/ocblas.ptx"
+# Two kernels: the shared-memory tiled GEMM and the register-blocked fallback.
+"$OCGEN" compile "$ROOT/libocblas/gemm.otx"       -o "$B/gemm_rb.ptx"
+"$OCGEN" compile "$ROOT/libocblas/gemm_tiled.otx" -o "$B/gemm_tiled.ptx"
+python3 "$ROOT/tests/link_ptx.py" "$B/ocblas.ptx" "$B/gemm_rb.ptx" "$B/gemm_tiled.ptx"
 
 echo "[2/5] embed PTX"
 python3 "$ROOT/tests/embed_ptx.py" "$B/ocblas.ptx" "$B/ocblas_ptx.h" OC_BLAS_PTX

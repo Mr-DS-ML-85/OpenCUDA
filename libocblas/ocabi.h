@@ -269,6 +269,8 @@ size_t         cublasLtGetVersion(void);
 
 // OpenCUDA identification (not part of the vendor ABI)
 const char *ocblas_version(void);
+// OpenCUDA diagnostics: which GEMM kernel is actually in use.
+const char *ocblas_gemm_kernel(void);
 
 #ifdef __cplusplus
 }

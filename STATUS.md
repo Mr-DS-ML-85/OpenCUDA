@@ -56,7 +56,11 @@ runtime, and linked against nothing of NVIDIA's user space.
 
 `ldd libocblas.so` → `libopen_furylibcuda.so` (ours) + `libc.so.6`. Nothing else.
 
-**Measured on GT 710: 0.89 GFLOP/s, flat across 256³ and 1024³ — correct but slower than the CPU.**
+**Measured on GT 710, against the vendor's own number on the same card: ours 3.58 GFLOP/s vs
+cuBLAS 192.0 GFLOP/s at 1024³ — we are 54x slower.** The premise that cuBLAS is slow because it is
+bloated does not survive measurement; it reaches 52% of the card's 366 GFLOP/s peak, we reach 1%.
+A shared-memory tiled kernel is written and its parts are individually verified, but it is not
+correct as a whole, so it is gated behind `OC_GEMM_TILED=1` and not shipped as the default.
 Cause: no shared memory, no register blocking, so every output element re-reads a full A column and B
 row (O(N³) traffic). See `spec/oc-0006-nvcc-free-blas.md` §3–§5. This is not a hidden caveat; it is
 the headline.

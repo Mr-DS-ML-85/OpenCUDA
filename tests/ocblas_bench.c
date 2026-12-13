@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
 
     float *out = malloc((size_t)N * N * 4);
     oc_d2h(out, dC, (size_t)N * N * 4);
+    printf("  kernel: %s\n", ocblas_gemm_kernel());
     printf("  gemm %dx%dx%d x %d iters : %.2f ms  -> %.2f GFLOP/s\n",
            N, N, N, iters, ms, flops / (ms * 1e6));
     printf("  C[0]=%.3f  C[N*N-1]=%.3f  (expect %.3f)\n", out[0], out[(size_t)N * N - 1],

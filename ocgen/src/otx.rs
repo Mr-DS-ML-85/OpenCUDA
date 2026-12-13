@@ -67,6 +67,11 @@ pub enum Instr {
     MulU32 { a: String, b: String, dst: String },     // u32 * u32 -> u32
     SubU32 { a: String, b: String, dst: String },     // u32 - u32 -> u32
     ZeroF32 { dst: String },
+    TidY { dst: String },                          // threadIdx.y
+    ShAddr { dst: String, name: String },          // address of a .shared array
+    LdShared { ptr: String, dst: String },
+    StShared { ptr: String, val: String },
+    BarSync,
     CmpGe { a: String, b: String, p: String },
     BranchIf { p: String, label: String },
     MulWide { src: String, imm: i64, dst: String },
@@ -91,12 +96,29 @@ pub enum Instr {
 }
 
 #[derive(Debug, Default)]
+pub struct SharedDecl { pub name: String, pub bytes: u32 }
+
+impl Default for Program {
+    fn default() -> Self {
+        Program {
+            arch: "sm_80".to_string(),
+            entry: String::new(),
+            params: Vec::new(),
+            regs: Vec::new(),
+            preds: Vec::new(),
+            shared: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+}
+
 pub struct Program {
     pub arch: String,
     pub entry: String,
     pub params: Vec<(String, Ty)>,
     pub regs: Vec<(String, Ty)>,
     pub preds: Vec<String>,
+    pub shared: Vec<SharedDecl>,
     pub body: Vec<Instr>,
 }
 
@@ -143,6 +165,15 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
         }
         let ln = i + 1;
         if let Some(rest) = line.strip_prefix('.') {
+            // `.shared <name> <bytes>` — one shared array per line
+            if let Some(d) = rest.strip_prefix("shared ") {
+                let mut it = d.split_whitespace();
+                let name = it.next().ok_or(ParseError { line: ln, msg: "shared name".into() })?.to_string();
+                let bytes: u32 = it.next().and_then(|b| b.parse().ok())
+                    .ok_or(ParseError { line: ln, msg: "shared size".into() })?;
+                p.shared.push(SharedDecl { name, bytes });
+                continue;
+            }
             let parts: Vec<&str> = rest.split_whitespace().collect();
             match parts.first().copied() {
                 Some("otx") => {
@@ -215,6 +246,20 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 Instr::MulWideR { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
             }
             "zero.f32" => { need(0)?; Instr::ZeroF32 { dst: dst(&rhs)? } }
+            "tid.y" => { need(0)?; Instr::TidY { dst: dst(&rhs)? } }
+            "bar.sync" => Instr::BarSync,
+            "shared.addr" => {
+                need(1)?;
+                Instr::ShAddr { dst: dst(&rhs)?, name: args[0].clone() }
+            }
+            "ld.shared" => {
+                need(1)?;
+                Instr::LdShared { ptr: args[0].clone(), dst: dst(&rhs)? }
+            }
+            "st.shared" => {
+                need(2)?;
+                Instr::StShared { ptr: args[0].clone(), val: args[1].clone() }
+            }
             "cmp.ge" => { need(2)?; Instr::CmpGe { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
             "branch.if" => {
                 need(2)?;
@@ -319,6 +364,10 @@ pub fn to_ptx(p: &Program) -> String {
         s.push_str(&format!("\n\t.param .{} {}", ptx_ty(*t), n));
     }
     s.push_str("\n)\n{\n");
+    // shared memory declarations live inside the entry body
+    for sh in &p.shared {
+        s.push_str(&format!("\t.shared .align 16 .b8 {}[{}];\n", sh.name, sh.bytes));
+    }
 
     // register declarations
     let mut decl: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -378,6 +427,19 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::MulWideR { a, b, dst } => {
                 s.push_str(&format!("\tmul.wide.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
+            Instr::TidY { dst } => {
+                s.push_str(&format!("\tmov.u32\t{}, %tid.y;\n", r(dst)));
+            }
+            Instr::ShAddr { dst, name } => {
+                s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), name));
+            }
+            Instr::LdShared { ptr, dst } => {
+                s.push_str(&format!("\tld.shared.f32\t{}, [{}];\n", r(dst), r(ptr)));
+            }
+            Instr::StShared { ptr, val } => {
+                s.push_str(&format!("\tst.shared.f32\t[{}], {};\n", r(ptr), r(val)));
+            }
+            Instr::BarSync => s.push_str("\tbar.sync\t0;\n"),
             Instr::ZeroF32 { dst } => {
                 s.push_str(&format!("\tmov.f32\t{}, 0f00000000;\n", r(dst)));
             }
@@ -698,6 +760,11 @@ pub fn to_otx(p: &Program) -> String {
             Instr::MulU32 { a, b, dst } => format!("mul.u32 {}, {} -> {}", a, b, dst),
             Instr::SubU32 { a, b, dst } => format!("sub.u32 {}, {} -> {}", a, b, dst),
             Instr::ZeroF32 { dst } => format!("zero.f32 -> {dst}"),
+            Instr::TidY { dst } => format!("tid.y -> {dst}"),
+            Instr::ShAddr { dst, name } => format!("shared.addr {} -> {}", name, dst),
+            Instr::LdShared { ptr, dst } => format!("ld.shared {} -> {}", ptr, dst),
+            Instr::StShared { ptr, val } => format!("st.shared {}, {}", ptr, val),
+            Instr::BarSync => "bar.sync".to_string(),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),
             Instr::CmpNe { a, b, p } => format!("cmp.ne {}, {} -> {}", a, b, p),
