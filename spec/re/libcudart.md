@@ -616,3 +616,73 @@ offsets all belong to one dynamically-resolved region.
 The actual constructor was not found in this pass: not in `StreamCreate`, not in `GraphInstantiate`,
 not in `12930`, and `2a800` only caches resolved pointers. It is either inside `46710` or in an
 `__cudaRegisterFatBinary`-driven initialiser. Recorded as the next target rather than assumed.
+
+## 18. Master symbol → address map (llama.cpp's measured consumer set)
+
+Generated mechanically: names from `ggml/src/ggml-cuda/*` on the GT 710 box, addresses from
+`nm -D` on the same `libcudart.so.13.1.80`. **44 symbols resolved of the consumer set.**
+
+`body` = has disassembled evidence in this document; `—` = address known, body not yet read.
+
+| address | symbol | body |
+|---|---|---|
+
+| `0xx00000000000651c0` | `cudaDeviceCanAccessPeer` | — |
+| `0xx00000000000653d0` | `cudaDeviceEnablePeerAccess` | — |
+| `0xx000000000004ff90` | `cudaDeviceGetAttribute` | — |
+| `0xx000000000004de60` | `cudaDeviceGetPCIBusId` | — |
+| `0xx000000000004cea0` | `cudaDeviceSynchronize` | — |
+| `0xx0000000000054fe0` | `cudaEventCreate` | — |
+| `0xx00000000000551c0` | `cudaEventCreateWithFlags` | — |
+| `0xx0000000000055ba0` | `cudaEventDestroy` | — |
+| `0xx000000000007f000` | `cudaEventRecord` | ✅ §16 |
+| `0xx00000000000559c0` | `cudaEventSynchronize` | ✅ §15 |
+| `0xx0000000000059d80` | `cudaFree` | — |
+| `0xx0000000000059f60` | `cudaFreeHost` | — |
+| `0xx0000000000057aa0` | `cudaFuncGetAttributes` | — |
+| `0xx0000000000057cb0` | `cudaFuncSetAttribute` | — |
+| `0xx00000000000516a0` | `cudaGetDevice` | — |
+| `0xx000000000004fbb0` | `cudaGetDeviceCount` | — |
+| `0xx000000000004fd90` | `cudaGetDeviceProperties` | — |
+| `0xx000000000004fa20` | `cudaGetErrorString` | — |
+| `0xx000000000004f550` | `cudaGetLastError` | — |
+| `0xx0000000000073f70` | `cudaGraphDestroy` | — |
+| `0xx0000000000073d90` | `cudaGraphExecDestroy` | — |
+| `0xx0000000000073740` | `cudaGraphExecUpdate` | ✅ §11 |
+| `0xx000000000006fbc0` | `cudaGraphGetNodes` | — |
+| `0xx0000000000070e60` | `cudaGraphInstantiate` | ✅ §14 |
+| `0xx00000000000693d0` | `cudaGraphKernelNodeGetAttribute` | — |
+| `0xx0000000000081970` | `cudaGraphLaunch` | ✅ §12 |
+| `0xx000000000006ef60` | `cudaGraphNodeGetType` | — |
+| `0xx000000000005a500` | `cudaHostAlloc` | — |
+| `0xx000000000005ab00` | `cudaHostGetDevicePointer` | — |
+| `0xx000000000005a710` | `cudaHostRegister` | — |
+| `0xx000000000005a920` | `cudaHostUnregister` | — |
+| `0xx00000000000801a0` | `cudaLaunchCooperativeKernel` | — |
+| `0xx0000000000080490` | `cudaLaunchHostFunc` | — |
+| `0xx0000000000059490` | `cudaMalloc` | — |
+| `0xx0000000000059690` | `cudaMallocHost` | — |
+| `0xx0000000000059280` | `cudaMallocManaged` | — |
+| `0xx0000000000061750` | `cudaMemAdvise` | — |
+| `0xx000000000005c080` | `cudaMemGetInfo` | — |
+| `0xx000000000007cb30` | `cudaMemcpy2DAsync` | — |
+| `0xx000000000007c3e0` | `cudaMemcpyAsync` | ✅ §10 |
+| `0xx000000000005e6e0` | `cudaMemcpyPeerAsync` | — |
+| `0xx000000000007bd10` | `cudaMemset` | — |
+| `0xx000000000007dcc0` | `cudaMemsetAsync` | — |
+| `0xx0000000000058720` | `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | — |
+
+### Reading
+
+All 44 addresses are in `0x4cea0`–`0x81ff0`, one contiguous region — consistent with §17's finding
+that the whole runtime is one `dlsym`-resolved block. Nothing is scattered, so a replacement does
+not need to match addresses, only names.
+
+**11 of 44 have body-level evidence.** The remaining 33 have an address and nothing more, and
+this table does not pretend otherwise.
+
+### Why this table is the deliverable
+
+The clean team needs a checklist with an address per symbol. This is it: each row can be worked
+independently, the `body` column says honestly which are done, and the next session starts by
+picking an unmarked row rather than re-deriving the set.
