@@ -370,3 +370,47 @@ configuration it ran in*, which was the one configuration where the code was cor
 The lesson is not "probe less" — it is that a probe must vary the dimensions the code
 indexes over. A test that pins every block and k offset to zero cannot fail on block or k
 arithmetic.
+
+## 23. The remaining error is uniform across blocks — it is in the inner loop
+
+`tests/gemm_v2_blocks_test.c` runs a 2x2 block grid over 64x64 and reports accuracy per
+block. This test exists specifically because every earlier probe ran with `grid = 1`.
+
+```
+block(ctaid.y=0, ctaid.x=0)    9/1024 correct   worst 8.72e+00
+block(ctaid.y=0, ctaid.x=1)    4/1024 correct   worst 8.72e+00
+block(ctaid.y=1, ctaid.x=0)    6/1024 correct   worst 8.25e+00
+block(ctaid.y=1, ctaid.x=1)    7/1024 correct   worst 8.44e+00
+total: 26/4096
+```
+
+All four blocks are wrong by the same kind of margin. That is informative in the negative
+direction: the missing `ctaid` terms I just fixed were **not** the remaining problem, because
+a block-offset bug would show as some blocks good and others bad, not as a uniform 1 %
+pass rate.
+
+Two index blocks were then read line by line and are **correct**:
+
+```
+store:        (col0 + c) * ldc + row0 + r
+accumulate:   As[kk*33 + ty*4 + r]   and   Bs[(tx*4+c)*33 + kk]
+```
+
+Both match the layout the fill writes. So the defect is inside the inner `acc` loop body
+itself, uniformly for every thread — not in the addressing of either operand.
+
+## 24. What remains, and it is small
+
+The inner loop is 32 iterations of: read one `As` row (4 scalars, incrementing `g`), read
+four `Bs` scalars, then 16 `mul.f32`/`add.f32` pairs. The addressing is verified. The fill is
+verified. The store is verified. That leaves:
+
+1. the 16 `acc[r][c] += a_r * b_c` assignments — each maps a specific `a`/`b` pair, and a
+   transposition there would be uniform across all blocks and all threads
+2. the `kk` advance (`add.u32 kk, one -> kk`) and its bound (`cmp.ge kk, thr`)
+3. `one` being clobbered somewhere between the prologue and the loop
+
+The cheapest next step is not a probe: it is a two-line read of the FMA block against the
+expected product per accumulator, checking specifically for `a`/`b` transposition, since a
+transposed `acc[r][c] += a_c * b_r` would produce exactly this signature — correct
+addressing, correct tile, uniform error on every block.
