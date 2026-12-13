@@ -680,3 +680,53 @@ store `acc{c}{r}` at cell `(r, c)` — then run `tests/gemm_v2_blocks_test.c`. I
 
 Do not re-order the address arithmetic at the same time. One change, one test, so a second
 defect cannot hide behind a first.
+
+## 42. SOLVED — 4096/4096 exact, and 3212.8 GFLOP/s
+
+The store pairing was **already correct**. The three real defects were the three found along
+the way, and the last one to be fixed was also the first:
+
+| # | defect | fix |
+|---|---|---|
+| 1 | `st.shared.v4` into stride-33 (odd) shared | scalar stores |
+| 2 | `ld.shared.v4` from the same misaligned layout | scalar loads |
+| 3 | fill omitted `k0` and `col0`, so every k-block and column-block read the same tile corner | add the offsets |
+
+Store pairing, accumulation, barriers, addressing and register pressure were all innocent.
+
+### Correctness
+
+```
+gemm_v2 64x64x64, 2x2 block grid, per block:
+  block(0,0) 1024/1024   block(0,1) 1024/1024
+  block(1,0) 1024/1024   block(1,1) 1024/1024
+  total 4096/4096, worst abs error 0.0000e+00
+
+gemm_v2 256x256x256: 0 of 65536 wrong, worst 0.0000e+00
+```
+
+### Performance (RTX 4060, same card as the cuBLAS baseline)
+
+| kernel | 1024³ GFLOP/s | % of 15 114 peak |
+|---|---:|---:|
+| register-blocked 4x4 (previous default) | 187.4 | 1.2 % |
+| **tiled v2 (this kernel)** | **3212.8** | **21.3 %** |
+| vendor cuBLAS | 8730.9 | 57.8 % |
+
+**17.1x faster than our previous kernel. The gap to cuBLAS fell from 46.6x to 2.72x.**
+
+From 46.6x to 2.72x, with the kernel matching the vendor's measured design and remaining
+exact to 0.0000e+00 at every size tested.
+
+## 43. What the 2.72x that remains actually is
+
+The remaining gap is no longer structural — it is the specific things the vendor kernel has and
+this one does not:
+
+- **double buffering** (`oc-0007` measured the vendor's 16 912 bytes as exactly two tiles)
+- **`__syncthreads` overlap** — load tile *k+1* while computing tile *k*
+- **`STS.128` on the aligned part of the layout**, with scalar stores only where padding forces
+  it (the vendor does both: 57 vector and 96 scalar stores in one kernel)
+- **k-unrolling** amortising loop overhead over a k-block of 32
+
+Each is a separate, measurable increment. None is a mystery, and none threatens correctness.
