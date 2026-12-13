@@ -170,3 +170,44 @@ Reproduce with `tests/sass_encode.py`.
 
 One instruction format is now genuinely encoded. Eleven are not, and a single format is
 not an assembler.
+
+## 9. Clean-room implementation: `ocgen/src/sass.rs`
+
+The measured facts above are now an implementation, under the discipline this project
+requires: the **dirty** side produced `spec/oc-0016` (harvesting and field verification);
+the **clean** side wrote `ocgen/src/sass.rs` from the spec alone. No vendor binary is
+linked, disassembled or consulted at build or run time — the vendor words appear only as
+test vectors.
+
+```rust
+pub const DST_BIT: u32 = 2;            // verified 8/8 against operand text
+pub const MOV32I_IMM_BIT: u32 = 23;    // derived from the XOR of two instances
+pub const MOV32I_BASE: Word = 0x7400_0000_001f_c002;
+
+pub fn mov32i(dst: u8, imm: u32) -> Word
+pub fn decode_mov32i(word: Word) -> Option<(u8, u32)>
+```
+
+Four tests, all green (16 in the crate now):
+
+| test | asserts |
+|---|---|
+| `reproduces_vendor_words_exactly` | `mov32i(6,0x3f800000) == 0x741fc000001fc01a` and `mov32i(3,4) == 0x74000000021fc00e` |
+| `base_is_shared_across_instances` | both vendor words strip to the same `MOV32I_BASE` — the property that makes the split real rather than a masked identity |
+| `round_trips` | encode/decode over 48 dst/imm combinations |
+| `refuses_to_decode_other_formats` | `MOV` and `EXIT` words return `None` instead of being misread |
+
+The last test matters as much as the others. An encoder that silently accepts a word it
+does not understand is how a compiler produces plausible, wrong SASS — the same class of
+silent failure that `spec/oc-0017` records three times in the GEMM work.
+
+## 10. Scope, stated plainly
+
+One format of twelve. `MOV32I` is the easiest instruction in the set — no predication, no
+constant bank, no control bits. What is proven is the **method**: harvest a vendor word,
+verify a field against operand text, require two instances to share a base, implement, and
+keep the vendor word as the test vector. Eleven formats remain, and the control/scheduling
+bits that Kepler packs into every eighth slot are not encoded at all yet.
+
+An `.otx` kernel cannot be emitted as SASS by this file today. What it can do is encode
+one instruction, correctly, reproducibly, and refuse the rest.

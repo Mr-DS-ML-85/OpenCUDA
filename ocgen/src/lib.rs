@@ -11,6 +11,7 @@
 //! `.oc` containers carry the emitted `.ptx` section; `open-furylibcuda`
 //! hands it to `cuModuleLoadData`.
 
+pub mod sass;
 pub mod cu;
 pub mod otx;
 
