@@ -1,0 +1,49 @@
+# libcudart consumer symbols: callsite profile by LABELLED FUNCTION EXTENT
+# target libcudart.so.13.1.80 sha256 9955aa41ec390676be408b6c615f3d94f067f64cb756ef3cdf2b656ac2a81900
+# method: objdump -d over whole .text, split on objdump's own <label>: lines.
+#         NOT fixed windows - three window sizes gave three different answers (spec/re/libcudart.md 23)
+# format: <symbol> <address> ops_reads state_reads flags
+cudaDeviceSynchronize 0x000000000004cea0 2 1 0x484
+cudaDeviceGetPCIBusId 0x000000000004de60 4 1 -
+cudaGetLastError 0x000000000004f550 2 1 -
+cudaGetErrorString 0x000000000004fa20 2 1 -
+cudaGetDeviceCount 0x000000000004fbb0 2 1 -
+cudaGetDeviceProperties 0x000000000004fd90 4 1 -
+cudaDeviceGetAttribute 0x000000000004ff90 4 1 -
+cudaGetDevice 0x00000000000516a0 2 1 -
+cudaEventCreate 0x0000000000054fe0 2 1 -
+cudaEventCreateWithFlags 0x00000000000551c0 4 1 -
+cudaEventSynchronize 0x00000000000559c0 2 1 -
+cudaEventDestroy 0x0000000000055ba0 2 1 -
+cudaFuncGetAttributes 0x0000000000057aa0 4 1 -
+cudaFuncSetAttribute 0x0000000000057cb0 4 1 0x444
+cudaOccupancyMaxActiveBlocksPerMultiprocessor 0x0000000000058720 2 1 -
+cudaMallocManaged 0x0000000000059280 4 1 -
+cudaMalloc 0x0000000000059490 4 1 -
+cudaMallocHost 0x0000000000059690 4 1 -
+cudaFree 0x0000000000059d80 2 1 -
+cudaFreeHost 0x0000000000059f60 2 1 -
+cudaHostAlloc 0x000000000005a500 4 1 -
+cudaHostRegister 0x000000000005a710 4 1 -
+cudaHostUnregister 0x000000000005a920 2 1 -
+cudaHostGetDevicePointer 0x000000000005ab00 4 1 -
+cudaMemGetInfo 0x000000000005c080 4 1 -
+cudaMemcpyPeerAsync 0x000000000005e6e0 6 4 -
+cudaMemAdvise 0x0000000000061750 2 1 -
+cudaDeviceCanAccessPeer 0x00000000000651c0 4 1 -
+cudaDeviceEnablePeerAccess 0x00000000000653d0 4 1 -
+cudaGraphKernelNodeGetAttribute 0x00000000000693d0 4 1 0x54c
+cudaGraphNodeGetType 0x000000000006ef60 4 1 0x4bc
+cudaGraphGetNodes 0x000000000006fbc0 4 1 0x508
+cudaGraphInstantiate 0x0000000000070e60 4 1 -
+cudaGraphExecUpdate 0x0000000000073740 4 1 0x53c
+cudaGraphExecDestroy 0x0000000000073d90 2 1 0x4e4
+cudaGraphDestroy 0x0000000000073f70 2 1 0x4e8
+cudaMemset 0x000000000007bd10 4 1 -
+cudaMemcpyAsync 0x000000000007c3e0 5 11 -
+cudaMemcpy2DAsync 0x000000000007cb30 2 5 -
+cudaMemsetAsync 0x000000000007dcc0 2 1 -
+cudaEventRecord 0x000000000007f000 2 1 -
+cudaLaunchCooperativeKernel 0x00000000000801a0 4 1 0x434
+cudaLaunchHostFunc 0x0000000000080490 2 1 0x470
+cudaGraphLaunch 0x0000000000081970 2 1 0x4dc
