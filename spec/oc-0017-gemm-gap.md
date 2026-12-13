@@ -456,3 +456,49 @@ Run `tests/gemm_traj.otx` with **grid 1x1** and the same 64x64 inputs restricted
 block. If `kk=0` then equals `1.25`, the patched fill is correct and the divergence is
 introduced by multi-block execution. If it is still `0.1875`, the patch itself broke the
 fill, and the comparison is against the pre-patch dump baseline cell by cell.
+
+## 28. Grid 1x1 gives the identical trajectory — so the patch is implicated
+
+Running the same trajectory probe with **one block** produced byte-identical values:
+
+```
+grid 2x2 and grid 1x1 both:
+  kk=0  got 0.187500   CPU 1.250000
+  kk=1  got 0.812500   CPU 0.625000
+  kk=2  got 1.812500   CPU 0.531250
+  kk=3  got 1.343750   CPU 0.718750
+```
+
+That eliminates multi-block execution. Combined with §25 (the first product alone is wrong),
+the fill is the only remaining stage — and the fill is exactly what my `k0`/`col0` patch
+changed. The pre-patch fill was proven exact by `tests/tiledump`; the patched fill has never
+been re-verified.
+
+## 29. Blocked: the verification probe will not resolve its entry point
+
+`tests/gemm_fill2.otx` was built to dump the patched tile back out, so the patch can be
+compared cell by cell the way `tiledump` compared the original. It compiles cleanly
+(`entry=oc_filldump`, 11 params, 4776 bytes) but `oc_module_fn` fails with
+`ocModuleGetFunction failed (rc=400)` — CUDA_ERROR_NOT_FOUND on a symbol that is present in
+the PTX as `.visible .entry oc_filldump`.
+
+Unresolved. The next agent should not treat this as a kernel bug: it is a probe-harness
+failure that happens before any launch, and `oc_gemm_v2` resolves fine through the same path,
+so the difference between the two modules is the thing to find first.
+
+## 30. Where the fix now stands
+
+| stage | state |
+|---|---|
+| tile fill, pre-patch | ✅ exact (tiledump) |
+| tile fill, post-patch | ❓ **never re-verified — prime suspect** |
+| accumulate reads | ✅ exact (accdump, pre-patch) |
+| first product | ❌ wrong by 0.1875 vs 1.25 |
+| multi-block | ✅ eliminated (grid 1x1 identical) |
+| accumulation order | ❌ increments do not match terms |
+
+The evidence points at the `k0`/`col0` patch: it changed the only stage that had been proven
+correct and was never proven correct again. The fastest path forward is not another probe —
+it is to **revert the patch, confirm the trajectory returns to its pre-patch behaviour, then
+re-apply it one operand at a time**, re-running `tests/tiledump` after each half. That turns
+an unbounded search into two known-good states.
