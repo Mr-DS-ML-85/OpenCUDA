@@ -92,6 +92,21 @@ impl DeviceManager {
         self.name_init = InitState::Ready;
     }
 
+    /// Inject the discovered device count.
+    ///
+    /// What the vendor's enumeration (`0x187b2a0`) actually reads is **not** established (§12), so the
+    /// count is supplied by the platform layer rather than probed here.
+    pub fn set_count(&mut self, n: u32) {
+        self.count = n;
+        self.list_populated = true;
+    }
+
+    /// The device name to report. Not measured — the vendor fills it from its own enumeration — so this
+    /// returns a clearly-ours string rather than pretending to reproduce a vendor value.
+    pub fn device_name(&self) -> String {
+        "OpenCUDA device".to_string()
+    }
+
     pub fn is_populated(&self) -> bool {
         self.list_populated
     }
