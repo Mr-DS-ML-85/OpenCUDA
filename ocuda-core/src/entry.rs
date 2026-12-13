@@ -21,9 +21,13 @@ pub const CUDA_ERROR_UNKNOWN: i32 = 999;
 pub const CUDA_SUCCESS: i32 = 0;
 
 /// Initialisation state the protocol consults first.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+///
+/// `Default` is `NotInitialised` because every measured global is `.bss` — zero at load, meaning "not
+/// initialised" (`spec/re/libcuda.md` §12).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum InitState {
     Ready,
+    #[default]
     NotInitialised,
 }
 

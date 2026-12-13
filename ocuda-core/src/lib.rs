@@ -5,7 +5,9 @@
 #![deny(unsafe_code)]
 
 pub mod abi;
+pub mod context;
 pub mod device;
 pub mod entry;
 pub mod memory;
+pub mod module;
 pub mod state;
