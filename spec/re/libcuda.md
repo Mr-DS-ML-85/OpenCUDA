@@ -601,3 +601,78 @@ It gives an ordering the clean-room driver must not violate:
 Whether the two arrays are bounded (how many API slots exist), and what a *set* init byte means versus a
 cleared one beyond "already initialised". The `0x6066916`–`0x606691f` range is contiguous, but the
 binary contains no measured length for it, so no bound is claimed.
+
+## 14. Correction to §13 — the init flags are **scattered**, not a dense array
+
+§13 claimed "two parallel dense arrays" from two data points. Reading all 17 refutes it:
+
+| implementation | init byte | | implementation | init byte |
+|---|---|---|---|---|
+| `cuInit` | `0x6066916` | | `cuMemHostAlloc` | `0x606693c` |
+| `cuDeviceGetCount` | `0x6066919` | | `cuMemFreeHost` | `0x606693b` |
+| `cuDeviceGetName` | `0x606691a` | | `cuMemHostGetDevicePointer_v2` | `0x6066a0c` |
+| `cuDeviceGetAttribute` | `0x606691e` | | `cuMemcpyHtoD_v2` | `0x6066a29` |
+| `cuCtxSynchronize` | `0x6066926` | | `cuMemcpyDtoH_v2` | `0x6066a2b` |
+| `cuModuleLoadData` | `0x6066928` | | `cuMemcpyDtoD_v2` | `0x6066a2d` |
+| `cuModuleGetFunction` | `0x606692c` | | `cuLaunchKernel` | `0x6066a48` |
+| `cuCtxCreate_v2` | `0x6066a00` | | `cuMemAlloc_v2` | `0x6066a08` |
+| `cuMemFree_v2` | `0x6066a0a` | | | |
+
+**Gaps between sorted offsets:** `3, 1, 4, 8, 2, 4, 15, 1, 196, 8, 2, 2, 29, 2, 2, 27`.
+
+There is no stride. The correct description is: **one region (`0x6066916`–`0x6066a48`, 306 bytes)
+containing a per-API initialisation byte at a compiler-chosen offset, interleaved with other members.**
+Two data points 1 and 4 apart looked like an array; 17 points show a struct.
+
+The *state* slots are better behaved — `0x6052570`, `0x6052574`, `0x60525a4` all sit on a 4-byte grid —
+but §13's "parallel arrays" framing is withdrawn for both until checked, because one verified half does
+not license an unverified half.
+
+## 15. The universal accessor — `0x3aa0d0`, called by every implementation
+
+Every implementation in §10 calls the same helper with a 16-byte-identical call sequence:
+
+```
+3dbc3b: lea -0x98(%rbp),%r12     ; out state slot
+3dbc42: lea -0xa0(%rbp),%rsi     ; &out
+3dbc49: mov %r12,%rdi            ; the HANDLE
+3dbc4c: call 3aa0d0
+3dbc51: test %eax,%eax
+3dbc53: je   ...                 ; 0 == success, proceed
+```
+
+and it is small enough to read completely:
+
+```
+3aa0d0: push %rbp ; mov %rsp,%rbp
+3aa0d6: mov %rsi,%r13            arg2 = out pointer
+3aa0db: mov (%rdi),%rax          <-- handle->[0x0]
+3aa0de: test %rax,%rax
+3aa0e1: je  3aa0f0               NULL -> initialise
+3aa0e3: mov %rax,0x0(%r13)       *out = cached state
+3aa0e7: xor %eax,%eax            return 0 (success)
+...
+3aa0f0: mov 0x6067c7c,%eax       global init state
+3aa0fa: cmp $0x2,%eax            state 2 is special
+3aa0ff: mov 0x6067c60,%eax       global counter
+3aa108: lea -0x1(%rax),%edi      count-1
+```
+
+So it is **get-or-create**: `(handle, &out) -> 0 | error`, where the handle caches its state pointer at
+`+0x0` and a null cache triggers initialisation. This is structurally the same idea as `libcublas`'s
+`0x16fd50` thread-context getter (§12 there) — arrived at independently, because both solve "one runtime
+object, many entry points".
+
+### The complete measured protocol, in order
+
+```
+per-API init byte check   (scattered, §14)
+error slot := 999         (§11)
+zero every output         (§11)
+0x3aa0d0(handle, &state)  (this section)
+build a sized descriptor  (§25 of libcudart: leading tag == total size)
+submit
+overwrite error only on a determined outcome (§11)
+```
+
+That is now a specification a clean-room driver can be built against, entry point by entry point.
