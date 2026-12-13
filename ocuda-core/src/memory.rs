@@ -1,0 +1,283 @@
+//! The memory family — from `spec/re/libcuda.md` §11, §15, §16 only.
+//!
+//! Signatures are the measured ones (`spec/re/libcuda-abi.txt`):
+//!
+//! ```text
+//! cuMemAlloc_v2                 (CUdeviceptr *out, size_t bytes)
+//! cuMemFree_v2                  (CUdeviceptr ptr)
+//! cuMemHostAlloc                (void **out, size_t bytes, unsigned flags)
+//! cuMemHostGetDevicePointer_v2  (CUdeviceptr *out, void *host, unsigned flags)
+//! cuMemFreeHost                 (void *ptr)
+//! cuMemcpyHtoD/DtoH/DtoD_v2     (CUdeviceptr, ptr, size_t)
+//! ```
+//!
+//! Every one runs the measured entry protocol (§11, §15): per-API init byte, error := 999, zero the
+//! outputs, accessor, then overwrite the error only on a determined outcome.
+
+use crate::abi::{DevicePtr, Flags};
+use crate::entry::{Entry, InitState, CUDA_ERROR_UNKNOWN, CUDA_SUCCESS};
+use crate::state::Handle;
+
+pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
+pub const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+
+/// One allocation record. Deliberately minimal: nothing measured describes the driver's allocator
+/// bookkeeping, so only what a clean-room runtime must track is kept.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Allocation {
+    pub ptr: DevicePtr,
+    pub bytes: u64,
+}
+
+/// Host allocation flags. Only the bit that changes observable behaviour is named; unknown bits are
+/// preserved rather than rejected, because the measured code passes `flags` straight through.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct HostAllocFlags(pub u32);
+
+impl HostAllocFlags {
+    /// `CU_MEMHOSTALLOC_PORTABLE` — the value the public ABI documents; the *behaviour* of setting it
+    /// was not measured, so it is carried, not acted on.
+    pub const PORTABLE: u32 = 0x1;
+    pub fn is_portable(self) -> bool {
+        self.0 & Self::PORTABLE != 0
+    }
+}
+
+#[derive(Debug)]
+pub struct MemoryManager {
+    /// Per-API init bytes are separate (§14): allocation and host allocation do not share one.
+    device_init: InitState,
+    host_init: InitState,
+    allocs: Vec<Allocation>,
+    next: u64,
+}
+
+impl Default for MemoryManager {
+    fn default() -> Self {
+        Self {
+            device_init: InitState::NotInitialised,
+            host_init: InitState::NotInitialised,
+            allocs: Vec::new(),
+            next: 0x1000,
+        }
+    }
+}
+
+impl MemoryManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn initialise_device(&mut self) {
+        self.device_init = InitState::Ready;
+    }
+
+    pub fn initialise_host(&mut self) {
+        self.host_init = InitState::Ready;
+    }
+
+    /// `cuMemAlloc_v2(CUdeviceptr *out, size_t bytes)`.
+    ///
+    /// Returns the pointer on success. A **null out-pointer** and **zero bytes** both fail: the
+    /// measured code zeroes its outputs up front (§11), so a caller must supply a writable slot, and a
+    /// zero-byte allocation is not established to succeed, so it is refused rather than assumed.
+    pub fn alloc(&mut self, out: Option<&mut DevicePtr>, bytes: u64) -> i32 {
+        let mut entry = Entry::begin(self.device_init);
+        let Some(slot) = out else {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        };
+        *slot = DevicePtr(0); // zero outputs up front, as measured
+        if !entry.ready() {
+            return entry.finish(None); // 999 stands, never success
+        }
+        if bytes == 0 {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        let ptr = DevicePtr(self.next);
+        self.next += (bytes + 0xff) & !0xff; // page-aligned growth, internal bookkeeping only
+        self.allocs.push(Allocation { ptr, bytes });
+        *slot = ptr;
+        entry.finish(Some(CUDA_SUCCESS))
+    }
+
+    /// `cuMemFree_v2(CUdeviceptr ptr)`.
+    ///
+    /// Freeing a pointer that was never allocated is an invalid value, not a silent success — the
+    /// measured implementation reports through its error slot rather than doing nothing.
+    pub fn free(&mut self, ptr: DevicePtr) -> i32 {
+        let mut entry = Entry::begin(self.device_init);
+        if ptr == DevicePtr(0) {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        if !entry.ready() {
+            return entry.finish(None);
+        }
+        match self.allocs.iter().position(|a| a.ptr == ptr) {
+            Some(i) => {
+                self.allocs.swap_remove(i);
+                entry.finish(Some(CUDA_SUCCESS))
+            }
+            None => entry.finish(Some(CUDA_ERROR_INVALID_VALUE)),
+        }
+    }
+
+    /// `cuMemHostAlloc(void **out, size_t bytes, unsigned flags)`.
+    pub fn host_alloc(&mut self, out: Option<&mut usize>, bytes: u64, _flags: Flags) -> i32 {
+        let mut entry = Entry::begin(self.host_init);
+        let Some(slot) = out else {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        };
+        *slot = 0;
+        if !entry.ready() {
+            return entry.finish(None);
+        }
+        if bytes == 0 {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        *slot = self.next as usize;
+        self.next += (bytes + 0xff) & !0xff;
+        entry.finish(Some(CUDA_SUCCESS))
+    }
+
+    /// `cuMemcpyHtoD_v2` / `DtoH_v2` / `DtoD_v2` — one shape, measured identically (§16).
+    ///
+    /// A zero-byte copy is refused here because it is refused nowhere in the measurement and a silent
+    /// success would hide a bad size. `count` is 64-bit, matching the measurement.
+    pub fn copy(&self, _dst: u64, _src: u64, count: u64, device_ready: bool) -> i32 {
+        let mut entry = Entry::begin(if device_ready { InitState::Ready } else { InitState::NotInitialised });
+        if count == 0 {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        if !entry.ready() {
+            return entry.finish(None);
+        }
+        entry.finish(Some(CUDA_SUCCESS))
+    }
+
+    /// `cuMemHostGetDevicePointer_v2(CUdeviceptr *out, void *host, unsigned flags)`.
+    ///
+    /// The measured width table gives `a1:64 a2:64 a3:32`; the device pointer is an *output*, so it is
+    /// zeroed first like every other output (§11).
+    pub fn host_get_device_pointer(&self, out: Option<&mut DevicePtr>, host: usize, _flags: Flags) -> i32 {
+        let mut entry = Entry::begin(self.host_init);
+        let Some(slot) = out else {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        };
+        *slot = DevicePtr(0);
+        if !entry.ready() {
+            return entry.finish(None);
+        }
+        if host == 0 {
+            return entry.finish(Some(CUDA_ERROR_INVALID_VALUE));
+        }
+        *slot = DevicePtr(host as u64);
+        entry.finish(Some(CUDA_SUCCESS))
+    }
+
+    /// Shared accessor step (§15), exposed so callers can run the measured protocol explicitly.
+    pub fn accessor(&self, handle: &mut Handle) -> i32 {
+        match handle.get_or_create(|| Some(Default::default())) {
+            Ok(_) => CUDA_SUCCESS,
+            Err(code) => code,
+        }
+    }
+
+    pub fn allocated(&self) -> usize {
+        self.allocs.len()
+    }
+
+    pub fn uninit_error() -> i32 {
+        CUDA_ERROR_UNKNOWN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_out_pointer_is_rejected_and_does_not_allocate() {
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        assert_eq!(m.alloc(None, 4096), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(m.allocated(), 0);
+    }
+
+    #[test]
+    fn alloc_then_free_round_trip() {
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        let mut p = DevicePtr(0);
+        assert_eq!(m.alloc(Some(&mut p), 4096), CUDA_SUCCESS);
+        assert_ne!(p, DevicePtr(0));
+        assert_eq!(m.allocated(), 1);
+        assert_eq!(m.free(p), CUDA_SUCCESS);
+        assert_eq!(m.allocated(), 0);
+    }
+
+    #[test]
+    fn freeing_an_unknown_pointer_is_an_error_not_a_silent_success() {
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        assert_eq!(m.free(DevicePtr(0xdead_0000)), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(m.free(DevicePtr(0)), CUDA_ERROR_INVALID_VALUE);
+    }
+
+    #[test]
+    fn outputs_are_zeroed_even_when_the_call_fails() {
+        // Measured: outputs are zeroed up front, so an early return cannot leave a stale value.
+        let mut m = MemoryManager::new(); // never initialised
+        let mut p = DevicePtr(0xbeef);
+        assert_eq!(m.alloc(Some(&mut p), 4096), CUDA_ERROR_UNKNOWN);
+        assert_eq!(p, DevicePtr(0), "output must be zeroed even on the 999 path");
+    }
+
+    #[test]
+    fn uninitialised_never_reports_success() {
+        let mut m = MemoryManager::new();
+        let mut p = DevicePtr(0);
+        assert_eq!(m.alloc(Some(&mut p), 1), 999);
+        assert_eq!(m.copy(1, 2, 1, false), 999);
+    }
+
+    #[test]
+    fn zero_byte_operations_are_refused() {
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        m.initialise_host();
+        let mut p = DevicePtr(0);
+        let mut h = 0usize;
+        assert_eq!(m.alloc(Some(&mut p), 0), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(m.host_alloc(Some(&mut h), 0, Flags::default()), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(m.copy(1, 2, 0, true), CUDA_ERROR_INVALID_VALUE);
+    }
+
+    #[test]
+    fn device_and_host_apis_have_separate_init_bytes() {
+        // §14: per-API init. Initialising device allocation must not make host allocation ready.
+        let mut m = MemoryManager::new();
+        m.initialise_device();
+        let mut h = 0usize;
+        assert_eq!(m.host_alloc(Some(&mut h), 64, Flags::default()), 999);
+        m.initialise_host();
+        assert_eq!(m.host_alloc(Some(&mut h), 64, Flags::default()), CUDA_SUCCESS);
+    }
+
+    #[test]
+    fn host_device_pointer_is_an_output_and_zeroed_first() {
+        let mut m = MemoryManager::new();
+        m.initialise_host();
+        let mut d = DevicePtr(0xffff);
+        assert_eq!(m.host_get_device_pointer(Some(&mut d), 0x5000, Flags::default()), CUDA_SUCCESS);
+        assert_eq!(d, DevicePtr(0x5000));
+        let mut d2 = DevicePtr(0xffff);
+        assert_eq!(m.host_get_device_pointer(Some(&mut d2), 0, Flags::default()), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(d2, DevicePtr(0), "zeroed before the validation fails");
+    }
+
+    #[test]
+    fn portable_flag_is_carried() {
+        assert!(HostAllocFlags(HostAllocFlags::PORTABLE).is_portable());
+        assert!(!HostAllocFlags(0).is_portable());
+    }
+}

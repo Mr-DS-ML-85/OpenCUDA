@@ -7,4 +7,5 @@
 pub mod abi;
 pub mod device;
 pub mod entry;
+pub mod memory;
 pub mod state;
