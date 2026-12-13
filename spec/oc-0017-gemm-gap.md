@@ -166,3 +166,43 @@ Rebuild `gemm_v2.otx` with scalar shared stores on the stride-33 tile and re-run
 and 128x128 correctness tests. Everything else in that kernel is already to the measured
 vendor spec. If it comes back exact, benchmark against the 46.6x gap — the first honest
 attempt at it.
+
+## 12. The alignment fix is real but not sufficient — a second defect exists
+
+`gemm_v2.otx` rebuilt with scalar shared stores, tested on both sizes:
+
+```
+N=64   rc=0  4096 of 4096 wrong, worst 4.6875e+00, C[0]=0.00 (ref 0.88)
+N=128  rc=0  16384 of 16384 wrong, worst 4.1875e+00, C[0]=0.00 (ref 1.03)
+```
+
+Still zero. So the misaligned vector store was **a** genuine defect — the dump proves it,
+and the dump is now exact — but it was not the only one. Recording that honestly matters
+more than the fix itself: had I stopped at "root cause found", I would have shipped a
+claim that a test immediately refutes.
+
+What is now established versus still unknown:
+
+| | state |
+|---|---|
+| tile fill into stride-33 shared, scalar stores | ✅ **exact, 0/1024 wrong** |
+| tile fill into stride-33 shared, vector stores | ❌ 964/1024 lost — real bug, fixed |
+| `gemm_v2` fill path | inherits the fix, so the fill is not the remaining problem |
+| accumulate loop / store-to-C path | ❌ still returns zero — **second defect** |
+
+The dump kernel and `gemm_v2` now share the same verified fill. Everything that differs
+between them is accumulation and storing, which is a much smaller space than where the
+last fifteen probes were looking.
+
+## 13. Next probe, by elimination
+
+`gemm_v2` already has an instrumented-store variant that proved the store address is
+sane. What has never been dumped from the real kernel is **the accumulator itself
+mid-loop**: after the first k-iteration, write `acc00`, `acc33` and one `As`/`Bs` value
+the accumulator used, to a global buffer, then exit.
+
+Three cells. Two iterations not needed — one is enough, because the dump kernel already
+proves the tile holds the right numbers at that point. If `acc00` is non-zero and correct
+for the k-block, the product and accumulate work and the defect is in the store. If it is
+zero, `ld.shared` is returning zero for values the dump can read — which would mean the
+read addressing differs from the write addressing, and that is one line to compare.

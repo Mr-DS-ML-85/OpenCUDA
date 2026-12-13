@@ -145,7 +145,19 @@ mul.u32 cc, t33 -> g                 ; As[cc][idx]
 add.u32 g, idx -> g
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
-st.shared.v4 pa, a0, a1, a2, a3
+st.shared pa, a0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a3
 add.u32 gi, one -> gi
 branch fillA
 label fillAdone
@@ -182,7 +194,19 @@ mul.u32 cc, t33 -> g                 ; Bs[cc][idx]
 add.u32 g, idx -> g
 mul.wide g, 4 -> off
 add.ptr sb, off -> pb
-st.shared.v4 pb, b0, b1, b2, b3
+st.shared pb, b0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, b3
 add.u32 gi, one -> gi
 branch fillB
 label fillBdone
