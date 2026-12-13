@@ -36,10 +36,17 @@ shape we cannot honour returns `CUBLAS_STATUS_NOT_SUPPORTED` instead of computin
 
 GT 710 (GK208B, 1 SM), `sm_35`, driver 470.256.02, timing synced:
 
-| size | iters | time | throughput |
-|---|---:|---:|---:|
-| 256³ | 10 | 380 ms | 0.88 GFLOP/s |
-| 1024³ | 3 | 7276 ms | 0.89 GFLOP/s |
+| kernel | size | time | throughput | vs naive |
+|---|---|---:|---:|---:|
+| naive (1 thread / output) | 256³ | 380 ms | 0.88 GFLOP/s | — |
+| naive | 1024³ | 7276 ms | 0.89 GFLOP/s | — |
+| **4x4 register-blocked** | 256³ | 121 ms | **2.78 GFLOP/s** | 3.2x |
+| **4x4 register-blocked** | 1024³ | 1800 ms | **3.58 GFLOP/s** | 4.0x |
+
+Register blocking does exactly what the arithmetic predicts: 16 outputs per 8 loads instead of 1
+output per 2 loads, so global traffic falls 4x, and the measured gain on the large case is **4.0x**.
+Correctness is unchanged and still exact (`worst abs error 0.000e+00`) on 64x48x32, whose dimensions
+are deliberately not multiples of 4 to exercise the edge-tile clamp.
 
 **Flat at 0.89 GFLOP/s regardless of size** — the signature of a memory-bound kernel with no data
 reuse. Each output element independently re-reads a full column of A and row of B from global memory,

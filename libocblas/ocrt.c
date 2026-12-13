@@ -40,6 +40,7 @@ static int fail(const char *what, int rc) {
 }
 
 const char *oc_last_error(void) { return g_err[0] ? g_err : "ok"; }
+void oc_clear_error(void) { g_err[0] = 0; }
 
 int oc_init(void) {
     if (g_ready) return 0;

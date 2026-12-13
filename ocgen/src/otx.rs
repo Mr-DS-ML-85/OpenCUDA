@@ -65,6 +65,7 @@ pub enum Instr {
     Tid { dst: String },            // threadIdx.x alone
     MulWideR { a: String, b: String, dst: String },  // u32 * u32 -> u64
     MulU32 { a: String, b: String, dst: String },     // u32 * u32 -> u32
+    SubU32 { a: String, b: String, dst: String },     // u32 - u32 -> u32
     ZeroF32 { dst: String },
     CmpGe { a: String, b: String, p: String },
     BranchIf { p: String, label: String },
@@ -201,6 +202,10 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "ctaid.x" | "ctaid" => { need(0)?; Instr::Ctaid { dst: dst(&rhs)? } }
             "ctaid.y" => { need(0)?; Instr::CtaidY { dst: dst(&rhs)? } }
             "tid.x" | "tid" => { need(0)?; Instr::Tid { dst: dst(&rhs)? } }
+            "sub.u32" => {
+                need(2)?;
+                Instr::SubU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
+            }
             "mul.u32" => {
                 need(2)?;
                 Instr::MulU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? }
@@ -363,6 +368,9 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::Tid { dst } => {
                 s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst)));
+            }
+            Instr::SubU32 { a, b, dst } => {
+                s.push_str(&format!("\tsub.s32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
             Instr::MulU32 { a, b, dst } => {
                 s.push_str(&format!("\tmul.lo.u32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -688,6 +696,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::Tid { dst } => format!("tid.x -> {dst}"),
             Instr::MulWideR { a, b, dst } => format!("mul.wide.r {}, {} -> {}", a, b, dst),
             Instr::MulU32 { a, b, dst } => format!("mul.u32 {}, {} -> {}", a, b, dst),
+            Instr::SubU32 { a, b, dst } => format!("sub.u32 {}, {} -> {}", a, b, dst),
             Instr::ZeroF32 { dst } => format!("zero.f32 -> {dst}"),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),

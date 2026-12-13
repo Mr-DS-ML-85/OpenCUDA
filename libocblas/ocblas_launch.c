@@ -21,6 +21,10 @@ static int load_once(void) {
     g_fh   = oc_module_fn(g_mod, "oc_gemm_fh");
     g_hf   = oc_module_fn(g_mod, "oc_gemm_hf");
     g_trsm = oc_module_fn(g_mod, "oc_trsm_kernel");
+    // Those four are optional; their absence is reported at call time as
+    // NOT_SUPPORTED. Clear the error so a caller is not shown a 500 from a lookup
+    // we deliberately tolerate.
+    if (g_ff) oc_clear_error();
     return g_ff ? 0 : 1;
 }
 
@@ -47,7 +51,9 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     // front shifts alpha/beta out and every result comes back multiplied by zero.
     // That is precisely the bug this comment replaced.
     if (ta != 0 || tb != 0) return 2;   // only op(A)=A, op(B)=B is implemented
-    if (n > 1u << 20) return 2;         // sanity bound, not a capability limit
+    // The register-blocked kernel owns a 4x4 tile per thread and clamps the last
+    // tile by overlap, which requires at least one full tile in each direction.
+    if (m < 4 || n < 4) return 2;
 
     void *args[11];
     args[0] = (void *)&A;    args[1] = (void *)&B;    args[2] = (void *)&C;
@@ -55,12 +61,14 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     args[6] = (void *)&lda;  args[7] = (void *)&ldb;  args[8] = (void *)&ldc;
     args[9] = (void *)&alpha; args[10] = (void *)&beta;
 
-    // Grid: x = output row, y = 1024-column block. The kernel recomposes the
-    // column as ctaid.y*1024 + tid.x, so n is not limited by the block size.
-    const unsigned cblk = 1024;
-    const unsigned gy = (unsigned)((n + (int)cblk - 1) / (int)cblk);
-    const unsigned bx = (unsigned)(n < (int)cblk ? n : (int)cblk);
-    if (oc_run3(fn, (unsigned)m, gy, 1, bx, 1, 1, 0, args)) return 1;
+    // Each thread computes a 4x4 tile of C. 256 threads (the kernel's block size)
+    // therefore cover 1024 columns, and grid.y walks those column bands; grid.x
+    // walks row tiles.
+    const unsigned threads = 256;
+    const unsigned cols_per_band = threads * 4u;
+    const unsigned gx = ((unsigned)m + 3u) / 4u;
+    const unsigned gy = ((unsigned)n + cols_per_band - 1u) / cols_per_band;
+    if (oc_run3(fn, gx, gy, 1, threads, 1, 1, 0, args)) return 1;
     return 0;
 }
 

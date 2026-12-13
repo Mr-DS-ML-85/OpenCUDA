@@ -56,6 +56,7 @@ double oc_now_ms(void);
 
 // ---- diagnostics ---------------------------------------------------------
 const char *oc_last_error(void);
+void        oc_clear_error(void);   // forget a handled error (e.g. an optional symbol)
 
 #ifdef __cplusplus
 }
