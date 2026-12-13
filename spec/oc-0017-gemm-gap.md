@@ -206,3 +206,54 @@ proves the tile holds the right numbers at that point. If `acc00` is non-zero an
 for the k-block, the product and accumulate work and the defect is in the store. If it is
 zero, `ld.shared` is returning zero for values the dump can read — which would mean the
 read addressing differs from the write addressing, and that is one line to compare.
+
+## 14. Second defect found: misaligned 128-bit shared LOAD
+
+The accumulator dump read the tile with **scalar** `ld.shared` and got everything right:
+
+```
+rc=0  As read: 0/64 wrong  Bs read: 0/64 wrong  product: 0/64 wrong
+thread0: As=-8 (want -8)  Bs=-5 (want -5)  prod=40 (want 40)
+```
+
+But `gemm_v2`'s accumulate loop still used `ld.shared.v4`. Same alignment trap as the
+stores, on the read side: a 128-bit load from `(kk*33 + ty*4)*4` is aligned only when
+`(kk*33 + ty*4) % 4 == 0`.
+
+Replacing that one vector load with four scalar loads changed the result from *all zeros*
+to *non-zero and wrong*:
+
+```
+before:  C[0]=0.00  (ref 0.88)     4096/4096 wrong
+after:   C[0]=3.94  (ref 0.88)     4077/4096 wrong
+```
+
+So the kernel now computes something. That is the third distinct defect in this file, and
+the progression is now:
+
+| defect | symptom | state |
+|---|---|---|
+| 1. misaligned `st.shared.v4` | tile mostly empty | ✅ fixed, dump exact |
+| 2. misaligned `ld.shared.v4` | accumulator stayed zero | ✅ fixed, now non-zero |
+| 3. remaining index/logic error | sum is wrong | ❌ open |
+
+## 15. What defect 3 is not
+
+The tile is verified correct, the reads are verified correct, the product is verified
+correct, and the accumulator now moves. So the error is in how the k-loop *combines* them:
+either the k-block advance, a double count, or the `acc[r][c]` to `C(row,col)` mapping.
+`worst 1.54e+01` against values of order 1 suggests accumulation is happening more times
+than it should rather than the wrong elements being picked.
+
+## 16. Honest position on the 46.6x
+
+Unchanged in the one number that matters: **no speedup has been delivered.** The gap is
+still 46.6x on Ada and 53.6x on Kepler, because the kernel that would close it still does
+not produce a correct result.
+
+What did change is the size of the remaining unknown. This file now records three distinct
+defects found by measurement, two of them fixed with before/after evidence, and the third
+narrowed to a k-loop combination error rather than "everything is zero and nothing is
+known". Two of the fifteen earlier probes would have found defect 1 and 2 immediately if
+they had compared a *tile* against a reference instead of comparing a *scalar* against
+itself.

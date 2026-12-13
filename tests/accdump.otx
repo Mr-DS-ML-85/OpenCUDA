@@ -1,0 +1,154 @@
+.otx 1
+.arch sm_35
+.entry oc_accdump
+.param A u64
+.param B u64
+.param outA u64
+.param outB u64
+.param m u32
+.param n u32
+.param lda u32
+.param ldb u32
+.shared As 4356
+.shared Bs 4356
+.reg tx u32
+.reg ty u32
+.reg lt u32
+.reg gi u32
+.reg g u32
+.reg cidx u32
+.reg roff u32
+.reg idx u32
+.reg tmp u32
+.reg one u32
+.reg four u32
+.reg t33 u32
+.reg s8 u32
+.reg s64 u32
+.reg k1056 u32
+.reg off u64
+.reg sa u64
+.reg sb u64
+.reg pa u64
+.reg pb u64
+.reg ga u64
+.reg v f32
+.reg a0 f32
+.reg a1 f32
+.reg a2 f32
+.reg a3 f32
+.pred p
+.pred p2
+---
+set.imm 1 -> one
+set.imm 4 -> four
+set.imm 33 -> t33
+set.imm 8 -> s8
+set.imm 64 -> s64
+set.imm 1056 -> k1056
+tid.x -> tx
+tid.y -> ty
+mul.u32 ty, 8 -> lt
+add.u32 lt, tx -> lt
+shared.addr As -> sa
+shared.addr Bs -> sb
+
+; ---- fill As[k][row] and Bs[col][k], one 32x32 tile, k-block 0 ----
+set.imm 0 -> gi
+label fillA
+cmp.ge gi, four -> p
+branch.if p, fillAdone
+mul.u32 gi, s64 -> g
+add.u32 g, lt -> g
+shr.u32 g, 3 -> cidx
+and.u32 g, 7 -> roff
+mul.u32 roff, four -> roff
+zero.f32 -> a0
+zero.f32 -> a1
+zero.f32 -> a2
+zero.f32 -> a3
+add.u32 cidx, 0 -> tmp
+cmp.ge tmp, 32 -> p2
+branch.if p2, skipA
+mul.u32 cidx, lda -> g
+add.u32 g, roff -> g
+mul.wide g, 4 -> off
+add.ptr A, off -> ga
+ld.global.v4 ga -> a0, a1, a2, a3
+label skipA
+mul.u32 cidx, t33 -> g
+add.u32 g, roff -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a0
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a1
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a2
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+st.shared pa, a3
+; same decomposition fills Bs[col][k]
+zero.f32 -> a0
+zero.f32 -> a1
+zero.f32 -> a2
+zero.f32 -> a3
+add.u32 roff, 0 -> tmp
+mul.u32 cidx, ldb -> g
+add.u32 g, roff -> g
+mul.wide g, 4 -> off
+add.ptr B, off -> ga
+ld.global.v4 ga -> a0, a1, a2, a3
+mul.u32 cidx, t33 -> g
+add.u32 g, roff -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, a0
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, a1
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, a2
+add.u32 g, 1 -> g
+mul.wide g, 4 -> off
+add.ptr sb, off -> pb
+st.shared pb, a3
+add.u32 gi, one -> gi
+branch fillA
+label fillAdone
+bar.sync
+
+
+; ---- dump what the ACCUMULATE path actually reads, per thread ----
+mov.u32 lt -> idx
+mul.u32 ty, four -> tmp
+mul.wide tmp, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a0
+mul.wide lt, 4 -> off
+add.ptr outA, off -> pb
+store.f32 pb, a0
+mul.u32 tx, four -> tmp
+mul.u32 tmp, t33 -> tmp
+mul.wide tmp, 4 -> off
+add.ptr sb, off -> pa
+ld.shared pa -> v
+add.u32 lt, s64 -> idx
+mul.wide idx, 4 -> off
+add.ptr outA, off -> pb
+store.f32 pb, v
+mul.f32 a0, v -> a0
+add.u32 lt, s64 -> idx
+add.u32 idx, s64 -> idx
+mul.wide idx, 4 -> off
+add.ptr outA, off -> pb
+store.f32 pb, a0
+ret

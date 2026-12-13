@@ -223,7 +223,19 @@ mul.u32 ty, four -> tmp
 add.u32 idx, tmp -> g
 mul.wide g, 4 -> off
 add.ptr sa, off -> pa
-ld.shared.v4 pa -> a0, a1, a2, a3
+ld.shared pa -> a0
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a1
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a2
+add.u32 g, one -> g
+mul.wide g, 4 -> off
+add.ptr sa, off -> pa
+ld.shared pa -> a3
 add.u32 idx, ty, 1 -> g
 mul.u32 ty, four -> tmp
 add.u32 tmp, 1 -> tmp
