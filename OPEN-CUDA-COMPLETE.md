@@ -81,7 +81,32 @@ without doing the work**:
 
 The contract test now pins the refusal (`801` when no executor) instead of the old fake success.
 
-## Step 4b — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
+## Step 4b — Negotiate with the open kernel driver  ✅ DONE (protocol proven without hardware)
+
+`libocuda` now probes the `0xda` escape on `/dev/nvidiactl` (or `$OCUDA_NODE`) before it considers the
+shim. The protocol logic lives in `libocuda/ocuda_escape_client.c` with the ioctl **injected**, so it is
+provable with no kernel module loaded:
+
+```bash
+bash tests/nvdriver_escape_test.sh     # PASS — mock kernel, 19 assertions
+```
+
+What the mock proves, byte for byte: we send escape `0xda`, magic `0x4143554f`, version `1`, and a probe
+carries **no buffer**; and every failure mode is distinct rather than collapsed —
+
+| reply from the kernel | our verdict |
+|---|---|
+| ioctl refused | `-2` not supported |
+| magic echoed wrong | `-3` answered by something else |
+| unknown wire version | `-5` refused, never assumed compatible |
+| ceiling of zero | `-6` cannot accept work |
+
+On a real node the probe negotiates and **stops there**, printing what it learned. Backend 2 is reported
+as *"nvdriver (0xda escape negotiated; execution not wired)"* and `ocuda_exec_ready()` stays 0, so
+submission still refuses instead of pretending. That is the honest state until the channel-side wiring
+lands in nvdriver.
+
+## Step 4c — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
 
 The code side is ready: `libocuda` + `libocudart` build with **0 NVIDIA linkage** and pass contract
 tests. What is missing is a kernel driver that accepts our submissions:

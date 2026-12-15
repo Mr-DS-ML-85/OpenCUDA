@@ -24,6 +24,18 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include "opencuda_escape.h"
+
+/* The escape client's protocol logic is in ocuda_escape_client.c and is tested against a mock kernel. */
+typedef int (*oc_ioctl_fn)(int fd, unsigned long request, void *arg);
+typedef struct { uint32_t version, flags, max_commands, align; } ocuda_escape_caps;
+extern int ocuda_escape_probe(oc_ioctl_fn fn, int fd, ocuda_escape_caps *out);
+extern int ocuda_escape_submit(oc_ioctl_fn fn, int fd, uint64_t commands, uint32_t len, uint32_t flags);
+
+static int raw_ioctl(int fd, unsigned long request, void *arg) { return ioctl(fd, request, arg); }
 
 /* ---- the shim backend's ABI (declared by us, resolved at run time) ---- */
 /* The shim exports the CUDA ABI names for device/memory and its own oc* names for module load and
@@ -92,15 +104,41 @@ int ocuda_exec_init(void) {
         }
     }
 
-    /* An open kernel driver would be probed here through the 0xda escape. Until that path is wired the
-     * backend stays unknown, and every submission refuses instead of pretending. */
+    /*
+     * The open kernel driver (nvidia_rs.ko, patched with our 0xda escape).
+     *
+     * We negotiate here, and we stop at negotiate. The kernel side reports its wire version, flags,
+     * ceiling and alignment; it deliberately does NOT accept command words yet, because submission on
+     * this driver belongs to its existing channel path (spec/re/nvdriver-integration.md section 9).
+     *
+     * So backend 2 means "the open driver is present and speaking our protocol", and ocuda_exec_ready()
+     * stays 0 - meaning submission still refuses rather than pretending. When the channel-side wiring
+     * lands, this is the branch that starts returning 1.
+     */
+    const char *node = getenv("OCUDA_NODE");
+    if (!node) node = "/dev/nvidiactl";
+    int fd = open(node, O_RDWR | O_CLOEXEC);
+    if (fd >= 0) {
+        ocuda_escape_caps caps;
+        if (ocuda_escape_probe(raw_ioctl, fd, &caps) == 0) {
+            g_backend = 2;
+            fprintf(stderr, "[libocuda] nvdriver escape 0xda answered: version %u, flags 0x%x, "
+                            "ceiling %u, align %u. Negotiated only - submission follows the driver's "
+                            "channel path, so execution still refuses.\n",
+                    caps.version, caps.flags, caps.max_commands, caps.align);
+            close(fd);
+            return 1;
+        }
+        close(fd);
+    }
+
     return 1;
 }
 
 const char *ocuda_exec_backend(void) {
     switch (g_backend) {
         case 1: return "shim (open-furylibcuda -> vendor kernel driver)";
-        case 2: return "nvdriver (0xda escape)";
+        case 2: return "nvdriver (0xda escape negotiated; execution not wired)";
         default: return "none";
     }
 }
