@@ -209,3 +209,31 @@ bash tests/bench_wide.c          # both kernels, batch timing, same harness
 ```
 `gemm_wide_tile.sh` is the first thing to run when the product is wrong, because it splits the kernel into
 "the tiles" and "everything after the tiles" in one command. Both bugs 1 and 4 were found by it.
+
+## 10. Wired in, and what it is worth through the library
+
+`oc_gemm_wide` is now the **default** SGEMM path in `libocblas` for shapes that satisfy its gate:
+
+```
+f32 x f32, no transposes, m % 64 == 0, n % 64 == 0, k % 32 == 0, lda % 4 == 0, ldb % 4 == 0
+grid (n/64, m/64), block 8x8
+OC_GEMM_WIDE_OFF=1 forces the 32x32 kernel
+```
+
+Outside that gate `oc_gemm_wide` is **not selected** — the 32x32 kernel, then the register-blocked one,
+handle the shape. That is a refusal, never a mis-computation, and `tests/ocblas_shape_gate_test.c` covers
+six shapes including 100x76x100, 127x63x95 and 256x32x64: **0 wrong in all of them.**
+
+Measured through `cublasSgemm`, 1024³, 20 iterations, `tests/ocblas_bench.c`:
+
+| kernel | ms | GFLOP/s |
+|---|---|---|
+| **wide (64x64 tile)** | **10.46** | **4106.0** |
+| tiled v2 (32x32 tile) | 13.58 | 3163.4 |
+| vendor cuBLAS (reference) | — | 8730.9 |
+
+**1.30x over v2 through the library**, and the gap to cuBLAS closes from 2.72x to **2.13x**.
+
+The library number is higher than the raw-kernel number (3430) because the batch harness pays a full 4 MiB
+read-back per iteration for every kernel, while the library path amortises a single `oc_sync`. Both are
+honest; they answer different questions.

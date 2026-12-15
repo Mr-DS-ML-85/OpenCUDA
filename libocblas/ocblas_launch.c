@@ -9,7 +9,7 @@
 #include "ocblas_ptx.h"
 
 static oc_module *g_mod;
-static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_tr;
+static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_wide, *g_tr;
 
 static int load_once(void) {
     if (g_mod) return 0;
@@ -29,6 +29,12 @@ static int load_once(void) {
     // (tests/gemm_v2_blocks_test.c, spec/oc-0020) but only under its shape
     // gate in ocblas_dispatch below; other shapes fall back, never miscompute.
     g_v2 = oc_module_fn(g_mod, "oc_gemm_v2");
+    // The 64x64 tile, 8x8 accumulators (spec/oc-0022). Exact at 64/128/256/512 and ~1.2x faster than
+    // v2 at 1024^3, so it is tried FIRST. Its gate is wider-but-different: m and n must be multiples of
+    // the 64 tile and k a multiple of the 32 k-block. Outside that gate it is simply not selected -
+    // a refusal, never a mis-computation.
+    g_wide = oc_module_fn(g_mod, "oc_gemm_wide");
+    if (g_wide && getenv("OC_GEMM_WIDE_OFF")) g_wide = NULL;
     // v2 is the default now that it is exact (spec/oc-0017 section 42);
     // OC_GEMM_RB=1 forces the old register-blocked kernel for comparison.
     if (g_v2 && getenv("OC_GEMM_RB")) g_v2 = NULL;
@@ -49,7 +55,8 @@ int ocblas_ready(void) { return load_once(); }
 // measure a fallback and be believed.
 const char *ocblas_gemm_kernel(void) {
     if (load_once()) return "none (module load failed)";
-    if (g_v2) return "tiled v2 (shared memory 32x32, default; OC_GEMM_RB=1 for the old one)";
+    if (g_wide) return "wide (64x64 tile, 8x8 acc, default for m%64==0 and n%64==0; OC_GEMM_WIDE_OFF=1 for v2)";
+    if (g_v2) return "tiled v2 (shared memory 32x32; OC_GEMM_RB=1 for the old one)";
     if (g_ff) return "register-blocked (4x4)";
     return "none";
 }
@@ -70,6 +77,18 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     // be misaligned, so m, n and k must be multiples of the 32 tile and lda,
     // ldb multiples of 4. Shapes outside the gate fall through to the
     // register-blocked kernel below (clean refusal of v2, exact result).
+    if (a_f32 && b_f32 && g_wide && ta == 0 && tb == 0 &&
+        m % 64 == 0 && n % 64 == 0 && k % 32 == 0 && lda % 4 == 0 && ldb % 4 == 0) {
+        void *wargs[11];
+        wargs[0] = (void *)&A;    wargs[1] = (void *)&B;    wargs[2] = (void *)&C;
+        wargs[3] = (void *)&m;    wargs[4] = (void *)&n;    wargs[5] = (void *)&k;
+        wargs[6] = (void *)&lda;  wargs[7] = (void *)&ldb;  wargs[8] = (void *)&ldc;
+        wargs[9] = (void *)&alpha; wargs[10] = (void *)&beta;
+        const unsigned wx = (unsigned)n / 64u;   // columns
+        const unsigned wy = (unsigned)m / 64u;   // rows
+        if (oc_run3(g_wide, wx, wy, 1, 8, 8, 1, 0, wargs)) return 1;
+        return 0;
+    }
     if (a_f32 && b_f32 && g_v2 && ta == 0 && tb == 0 &&
         m % 32 == 0 && n % 32 == 0 && k % 32 == 0 &&
         lda % 4 == 0 && ldb % 4 == 0 && m / 32 <= 65535) {

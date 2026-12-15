@@ -300,7 +300,7 @@ opencuda/
 |---|---|
 | M0 `.oc` container round-trip | ✅ **done** — CRC-32 per section, corruption detected |
 | M1 `libocblas` GEMM for pre-Volta | ✅ **done** — GT 710, 7/7 `*Ex` calls fixed |
-| M1b tiled SGEMM v2 (32x32 shared) | ✅ **default and exact** — 4096/4096 over a 2x2 block grid at 64³, worst error 0.0000e+00; **3216 GFLOP/s** at 1024³ on RTX 4060 (21.3 % of peak) vs 185 GFLOP/s for the previous register-blocked kernel. Vendor cuBLAS is 8731 GFLOP/s on the same card, so the gap is **2.72x**, down from 46.6x. Shapes that are not multiples of 32 fall back to the exact register-blocked kernel. `OC_GEMM_RB=1` forces the old kernel for comparison. See `spec/oc-0017` §42-46 |
+| M1b wide SGEMM (64x64 tile, 8x8 acc) | ✅ **exact and default for m%64==0, n%64==0** — 0 wrong at 64/128/256/512, worst error 0.0000e+00; **4106 GFLOP/s** at 1024³ on the RTX 4060 through `cublasSgemm` (vs 3163 for the 32x32 kernel, 1.30x). Vendor cuBLAS is 8731 on the same card, so the gap is **2.13x**, down from 46.6x. Shapes outside the gate fall back to the exact 32x32 kernel, then to the register-blocked one; `OC_GEMM_WIDE_OFF=1` forces the 32x32 kernel. See `spec/oc-0022` §9-10 |
 | M2 driver API + load + launch | ✅ **done** — RTX 4060 and GT 710, `c[10]=30.0` correct |
 | M3 `.cu` frontend (own parser, no clang) | ✅ **done** — `.cu -> .otx -> PTX -> .oc -> GPU` verified |
 | M4 `.otx` ISA + serialiser | ✅ **done** — round-trip produces byte-identical PTX |
