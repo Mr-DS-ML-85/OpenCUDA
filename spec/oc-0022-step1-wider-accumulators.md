@@ -299,3 +299,56 @@ per-group branch and three comparisons cost more than those slots are worth at t
 
 The shipped kernel is therefore the **scalar** version, and this section exists so the next session does not
 re-derive it. A negative result with a mechanism beats an unmeasured optimisation.
+
+## 13. Disassembling the vendor, and the fix it named
+
+Sections 9–12 tuned this kernel by measuring ourselves. That was the wrong method, and it cost a session:
+the kernel was 2.13× off cuBLAS and the one optimisation attempted (`v4` global loads) measured *slower*.
+
+`spec/re/libcublas-gemm-kernels.md` disassembles `libcublasLt.so.13.2.1.1` instead. Its findings, in the
+form that changed this kernel:
+
+```
+ampere_sgemm_128x64_nn   REG 122  SHARED 12544   = 2 stages x (A 128x8x4 + B 64x8x4 = 6144) + 256
+ampere_sgemm_128x128_nn  REG 118  SHARED 16640   = 2 stages x (4096 + 4096 = 8192) + 256
+FFMA 520 = 512 + 8  ->  64 accumulators x 8 k-steps  ->  k unrolled 8 deep
+LDS.128 52, LDS 60, LDG.E 59, LDGSTS 0
+```
+
+The load counts are the actionable part. cuBLAS issues ~4 **vector** shared loads per 64 FFMAs. Ours issued
+**16 scalar** `LDS` for the same 64 FFMAs — four times the shared-memory instructions — and it could not be
+otherwise: the tile was stored with strides 65 and 33, and an odd stride can never be 16-byte aligned. That
+is a design consequence, not a tuning parameter.
+
+### The change, and what it bought
+
+| | before | after |
+|---|---|---|
+| `As` stride | 65 (odd) | **64** (16-byte aligned) |
+| `Bs` layout | `[col][k]`, stride 33 | **`[k][col]`**, stride 64 |
+| accumulate shared reads | 16 × `LDS` | **4 × `LDS.128`** |
+| 1024³ through `cublasSgemm` | 4215 GFLOP/s | **4936 / 4818** |
+
+**+17 %**, and the gap to cuBLAS closes from 2.13× to **1.77×**. The transposition of `Bs` on the way in is
+the price: four scalar stores per group instead of one vector store. Stores are inside the k-loop budget;
+the inner-loop *loads* are what the SASS says to economise on, and they are 32× more frequent.
+
+### Where the same change did nothing, and why that is informative
+
+| shape | before | after |
+|---|---|---|
+| 1000³ (edge path) | 3374 | 3293 / 3449 |
+| 250³ (edge path) | 694 | 695 |
+
+No gain at all. The edge kernel's cost is in its **fills** — scalar, individually bounds-checked global
+loads — so cutting shared-memory instructions moved nothing. That is a measurement, not a disappointment:
+it says the next work on the edge path is the fills, and that a vectorised fill is only possible when the
+group is interior (which is exactly the case §12 showed to be unprofitable, so the edge path may simply be
+near its structural limit at this tile size).
+
+### Still open, and now specified rather than guessed
+
+1. k unrolled 8 deep with register reuse across the k-steps (the 512-FFMA evidence).
+2. A **128×64** tile with 128 threads — the vendor's choice, and the 12 544 B two-stage budget is known.
+3. A swizzle. Stride 64 removes the alignment block on `LDS.128` but leaves a 2-way bank conflict
+   (`8 * 64 mod 32 == 0`); cuBLAS's XOR swizzle is what removes it, and it is the next measurable step.

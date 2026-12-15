@@ -12,8 +12,8 @@
 .param ldc u32
 .param alpha f32
 .param beta f32
-.shared As 8320
-.shared Bs 8448
+.shared As 8192
+.shared Bs 16384
 .reg tx u32
 .reg ty u32
 .reg lt u32
@@ -245,7 +245,7 @@
   add.ptr A, off -> pa
   ld.global.v4 pa -> a0, a1, a2, a3
   label ska
-  mul.u32 tmp, 65 -> g
+  mul.u32 tmp, 64 -> g
   add.u32 g, roff -> g
   mul.wide g, 4 -> off
   add.ptr sa, off -> pa
@@ -288,20 +288,27 @@
   add.ptr B, off -> pb
   ld.global.v4 pb -> a0, a1, a2, a3
   label skb
-  mul.u32 tmp, 33 -> g
-  add.u32 g, roff -> g
+  add.u32 roff, 0 -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, tmp -> g
   mul.wide g, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a0
-  add.u32 g, one -> g
+  add.u32 roff, 1 -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, tmp -> g
   mul.wide g, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a1
-  add.u32 g, one -> g
+  add.u32 roff, 2 -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, tmp -> g
   mul.wide g, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a2
-  add.u32 g, one -> g
+  add.u32 roff, 3 -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, tmp -> g
   mul.wide g, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a3
@@ -313,94 +320,23 @@
   label acc
   cmp.ge g, thr -> p
   branch.if p, accd
-  mul.u32 g, 65 -> kk2
+  mul.u32 g, 64 -> kk2
   add.u32 kk2, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr sa, off -> pa
-  ld.shared pa -> a0
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 1 -> tmp
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
   mul.wide tmp, 4 -> off
   add.ptr sa, off -> pa
-  ld.shared pa -> a1
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a2
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a3
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a4
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a5
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a6
-  add.u32 kk2, ty8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a7
-  add.u32 tx8, 0 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 kk2, tx8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr sb, off -> pb
-  ld.shared pb -> b0
-  add.u32 tx8, 1 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 tmp, four -> tmp
   mul.wide tmp, 4 -> off
   add.ptr sb, off -> pb
-  ld.shared pb -> b1
-  add.u32 tx8, 2 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b2
-  add.u32 tx8, 3 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b3
-  add.u32 tx8, 4 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b4
-  add.u32 tx8, 5 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b5
-  add.u32 tx8, 6 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b6
-  add.u32 tx8, 7 -> tmp
-  mul.u32 tmp, 33 -> tmp
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b7
+  ld.shared.v4 pb -> b4, b5, b6, b7
   mul.f32 a0, b0 -> vt
   add.f32 acc00, vt -> acc00
   mul.f32 a0, b1 -> vt

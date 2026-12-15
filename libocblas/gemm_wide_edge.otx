@@ -12,8 +12,8 @@
 .param ldc u32
 .param alpha f32
 .param beta f32
-.shared As 8320
-.shared Bs 8448
+.shared As 8192
+.shared Bs 16384
 .reg tx u32
 .reg ty u32
 .reg lt u32
@@ -225,7 +225,7 @@
   and.u32 g, 15 -> roff
   mul.u32 roff, 4 -> roff
   shr.u32 g, 4 -> n1
-  mul.u32 n1, 65 -> n2
+  mul.u32 n1, 64 -> n2
   add.u32 kk2, n1 -> cb
   cmp.ge cb, k -> p3
   zero.f32 -> a0
@@ -310,7 +310,7 @@
   cmp.ge cb, n -> p2
   add.u32 kk2, roff -> rb
   cmp.ge rb, k -> p3
-  mul.u32 n1, 33 -> n2
+  mul.u32 n1, 64 -> n2
   zero.f32 -> a0
   branch.if p2, kb0
   mul.u32 cb, ldb -> n3
@@ -319,7 +319,9 @@
   add.ptr B, off -> pb
   load.f32 pb -> a0
   label kb0
-  add.u32 n2, roff -> n3
+  add.u32 roff, 0 -> n3
+  mul.u32 n3, 64 -> n3
+  add.u32 n3, n1 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a0
@@ -332,8 +334,9 @@
   add.ptr B, off -> pb
   load.f32 pb -> a1
   label kb1
-  add.u32 n2, roff -> n3
-  add.u32 n3, 1 -> n3
+  add.u32 roff, 1 -> n3
+  mul.u32 n3, 64 -> n3
+  add.u32 n3, n1 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a1
@@ -346,8 +349,9 @@
   add.ptr B, off -> pb
   load.f32 pb -> a2
   label kb2
-  add.u32 n2, roff -> n3
-  add.u32 n3, 2 -> n3
+  add.u32 roff, 2 -> n3
+  mul.u32 n3, 64 -> n3
+  add.u32 n3, n1 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a2
@@ -360,8 +364,9 @@
   add.ptr B, off -> pb
   load.f32 pb -> a3
   label kb3
-  add.u32 n2, roff -> n3
-  add.u32 n3, 3 -> n3
+  add.u32 roff, 3 -> n3
+  mul.u32 n3, 64 -> n3
+  add.u32 n3, n1 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
   st.shared pb, a3
@@ -373,94 +378,23 @@
   label acc_e
   cmp.ge g, thr -> p
   branch.if p, accd_e
-  mul.u32 g, 65 -> n1
+  mul.u32 g, 64 -> n1
   add.u32 n1, ty8 -> n3
   mul.wide n3, 4 -> off
   add.ptr sa, off -> pa
-  ld.shared pa -> a0
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 1 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a1
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 2 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a2
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 3 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a3
-  add.u32 n1, ty8 -> n3
+  ld.shared.v4 pa -> a0, a1, a2, a3
   add.u32 n3, 4 -> n3
   mul.wide n3, 4 -> off
   add.ptr sa, off -> pa
-  ld.shared pa -> a4
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 5 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a5
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 6 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a6
-  add.u32 n1, ty8 -> n3
-  add.u32 n3, 7 -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sa, off -> pa
-  ld.shared pa -> a7
-  add.u32 tx8, 0 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 n1, tx8 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
-  ld.shared pb -> b0
-  add.u32 tx8, 1 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n3, 4 -> n3
   mul.wide n3, 4 -> off
   add.ptr sb, off -> pb
-  ld.shared pb -> b1
-  add.u32 tx8, 2 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b2
-  add.u32 tx8, 3 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b3
-  add.u32 tx8, 4 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b4
-  add.u32 tx8, 5 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b5
-  add.u32 tx8, 6 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b6
-  add.u32 tx8, 7 -> n3
-  mul.u32 n3, 33 -> n3
-  add.u32 n3, g -> n3
-  mul.wide n3, 4 -> off
-  add.ptr sb, off -> pb
-  ld.shared pb -> b7
+  ld.shared.v4 pb -> b4, b5, b6, b7
   mul.f32 a0, b0 -> vt
   add.f32 acc00, vt -> acc00
   mul.f32 a0, b1 -> vt

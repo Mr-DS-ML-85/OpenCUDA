@@ -20,7 +20,7 @@ are tile origins and must never be used as scratch. All scratch is n1/n2/n3, and
 k offset for the whole iteration.
 """
 T, KL, NT = 64, 32, 8
-PAD_A, PAD_B = 65, 33
+PAD_A, PAD_B = 64, 64   # aligned: a 16-byte load is impossible through an odd stride
 AC = T // NT
 P = []
 
@@ -68,7 +68,7 @@ def body():
     e("mul.u32 gi, s64 -> g"); e("add.u32 g, lt -> g")
     e("and.u32 g, 15 -> roff"); e("mul.u32 roff, 4 -> roff")
     e("shr.u32 g, 4 -> n1")                         # k within this block
-    e("mul.u32 n1, 65 -> n2")                       # destination base k*PAD_A
+    e("mul.u32 n1, %d -> n2" % PAD_A)                       # destination base k*PAD_A
     e("add.u32 kk2, n1 -> cb")                      # absolute k
     e("cmp.ge cb, k -> p3")                         # whole group past k: leave zeros
     for i in range(4):
@@ -101,7 +101,7 @@ def body():
     e("cmp.ge cb, n -> p2")                         # off the right edge: leave the tile zeroed
     e("add.u32 kk2, roff -> rb")                    # absolute k of this group
     e("cmp.ge rb, k -> p3")
-    e("mul.u32 n1, 33 -> n2")                       # destination base col*PAD_B
+    e("mul.u32 n1, %d -> n2" % PAD_B)                       # destination base col*PAD_B
     for i in range(4):
         e(f"zero.f32 -> a{i}")
         e("branch.if p2, kb%d" % i)                 # column past n: keep zeros
@@ -112,9 +112,8 @@ def body():
         e("mul.wide n3, 4 -> off"); e("add.ptr B, off -> pb")
         e(f"load.f32 pb -> a{i}")
         e("label kb%d" % i)
-        e("add.u32 n2, roff -> n3")
-        if i:
-            e(f"add.u32 n3, {i} -> n3")
+        e("add.u32 roff, %d -> n3" % i)          # Bs[k][col]: transposed on the way in
+        e("mul.u32 n3, %d -> n3" % PAD_B); e("add.u32 n3, n1 -> n3")
         e("mul.wide n3, 4 -> off"); e("add.ptr sb, off -> pb")
         e(f"st.shared pb, a{i}")
     e("add.u32 gi, one -> gi"); e("branch fb_e")
@@ -125,19 +124,20 @@ def body():
     e("set.imm 0 -> g")
     e("label acc_e")
     e("cmp.ge g, thr -> p"); e("branch.if p, accd_e")
-    e("mul.u32 g, 65 -> n1")
-    for r in range(AC):
-        e("add.u32 n1, ty8 -> n3")
-        if r:
-            e(f"add.u32 n3, {r} -> n3")
-        e("mul.wide n3, 4 -> off"); e("add.ptr sa, off -> pa")
-        e(f"ld.shared pa -> a{r}")
-    for c in range(AC):
-        e("add.u32 tx8, %d -> n3" % c)
-        e("mul.u32 n3, 33 -> n3")
-        e("add.u32 n3, g -> n3")
-        e("mul.wide n3, 4 -> off"); e("add.ptr sb, off -> pb")
-        e(f"ld.shared pb -> b{c}")
+    e("mul.u32 g, %d -> n1" % PAD_A)          # k*64 floats: 16-byte aligned
+    # Four LDS.128, not sixteen scalar LDS (spec/re/libcublas-gemm-kernels.md section 3).
+    e("add.u32 n1, ty8 -> n3")
+    e("mul.wide n3, 4 -> off"); e("add.ptr sa, off -> pa")
+    e("ld.shared.v4 pa -> a0, a1, a2, a3")
+    e("add.u32 n3, 4 -> n3")
+    e("mul.wide n3, 4 -> off"); e("add.ptr sa, off -> pa")
+    e("ld.shared.v4 pa -> a4, a5, a6, a7")
+    e("add.u32 n1, tx8 -> n3")
+    e("mul.wide n3, 4 -> off"); e("add.ptr sb, off -> pb")
+    e("ld.shared.v4 pb -> b0, b1, b2, b3")
+    e("add.u32 n3, 4 -> n3")
+    e("mul.wide n3, 4 -> off"); e("add.ptr sb, off -> pb")
+    e("ld.shared.v4 pb -> b4, b5, b6, b7")
     for r in range(AC):
         for c in range(AC):
             e(f"mul.f32 a{r}, b{c} -> vt")

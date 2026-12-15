@@ -6,7 +6,10 @@ Scalar shared accesses only: stride 65 and 33 are both odd, so a .v4 store or lo
 there is silently dropped (spec/oc-0017 §34).
 """
 T, KL, NT = 64, 32, 8          # tile, k-block, threads per side
-PAD_A, PAD_B = 65, 33
+# Strides are 64, not 65/33. RE finding (spec/re/libcublas-gemm-kernels.md section 3): cuBLAS issues
+# LDS.128 in the inner loop - ~52 of them for 520 FFMA - while we issued 16 SCALAR LDS for 64 FFMA.
+# An odd stride cannot be 16-byte aligned, so vectorised shared loads were impossible by construction.
+PAD_A, PAD_B = 64, 64
 AC = T // NT                   # 8 accumulators per side
 P = []
 
@@ -82,7 +85,7 @@ def body():
             e("add.u32 g, one -> g"); e("mul.wide g, 4 -> off"); e("add.ptr sa, off -> pa")
     e("add.u32 gi, one -> gi"); e("branch fa")
     e("label fad")
-    # ---- fill Bs[col][k]: 512 v4-groups ----
+    # ---- fill Bs[k][col]: transposed on the way in, so the accumulate reads 8 contiguous floats ----
     e("set.imm 0 -> gi")
     e("label fb")
     e("cmp.ge gi, 8 -> p"); e("branch.if p, fbd")
@@ -97,12 +100,13 @@ def body():
     e("mul.wide g, 4 -> off"); e("add.ptr B, off -> pb")
     e("ld.global.v4 pb -> a0, a1, a2, a3")
     e("label skb")
-    e("mul.u32 tmp, %d -> g" % PAD_B); e("add.u32 g, roff -> g")
-    e("mul.wide g, 4 -> off"); e("add.ptr sb, off -> pb")
+    # Bs[k][col]: four scalar stores down a k-column. Stores are cheap relative to the inner loop's
+    # loads, and this transposition is what lets the accumulate issue LDS.128.
     for i in range(4):
-        e(f"st.shared pb, a{i}")
-        if i < 3:
-            e("add.u32 g, one -> g"); e("mul.wide g, 4 -> off"); e("add.ptr sb, off -> pb")
+        e("add.u32 roff, %d -> g" % i)
+        e("mul.u32 g, %d -> g" % PAD_B); e("add.u32 g, tmp -> g")
+        e("mul.wide g, 4 -> off"); e("add.ptr sb, off -> pb")
+        e("st.shared pb, a%d" % i)
     e("add.u32 gi, one -> gi"); e("branch fb")
     e("label fbd")
     e("bar.sync")
@@ -114,19 +118,21 @@ def body():
     # BEFORE the next iteration's fill. Using it here meant every iteration after the first saw
     # idx = 31*65, failed the row bounds check, and filled the tile with zeros - so the loop ran
     # kn times and still contributed only the first k-block. (spec/oc-0022 section 9)
-    e("mul.u32 g, %d -> kk2" % PAD_A)
-    for r in range(AC):
-        e("add.u32 kk2, ty8 -> tmp")
-        if r:
-            e(f"add.u32 tmp, {r} -> tmp")
-        e("mul.wide tmp, 4 -> off"); e("add.ptr sa, off -> pa")
-        e(f"ld.shared pa -> a{r}")
-    for c in range(AC):
-        e("add.u32 tx8, %d -> tmp" % c)
-        e("mul.u32 tmp, %d -> tmp" % PAD_B)
-        e("add.u32 tmp, g -> tmp")
-        e("mul.wide tmp, 4 -> off"); e("add.ptr sb, off -> pb")
-        e(f"ld.shared pb -> b{c}")
+    e("mul.u32 g, %d -> kk2" % PAD_A)          # k * 64: this k row's base, and 64 floats is 16B aligned
+    # A: the 8 rows this thread owns are contiguous in [k][row], so two 128-bit loads cover them.
+    e("add.u32 kk2, ty8 -> tmp")
+    e("mul.wide tmp, 4 -> off"); e("add.ptr sa, off -> pa")
+    e("ld.shared.v4 pa -> a0, a1, a2, a3")
+    e("add.u32 tmp, four -> tmp")
+    e("mul.wide tmp, 4 -> off"); e("add.ptr sa, off -> pa")
+    e("ld.shared.v4 pa -> a4, a5, a6, a7")
+    # B: [k][col], so the same eight columns are contiguous too.
+    e("add.u32 kk2, tx8 -> tmp")
+    e("mul.wide tmp, 4 -> off"); e("add.ptr sb, off -> pb")
+    e("ld.shared.v4 pb -> b0, b1, b2, b3")
+    e("add.u32 tmp, four -> tmp")
+    e("mul.wide tmp, 4 -> off"); e("add.ptr sb, off -> pb")
+    e("ld.shared.v4 pb -> b4, b5, b6, b7")
     for r in range(AC):
         for c in range(AC):
             e(f"mul.f32 a{r}, b{c} -> vt")
