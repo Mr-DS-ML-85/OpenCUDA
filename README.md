@@ -7,7 +7,13 @@
 **Honest summary:** four components are hardware-verified on real GPUs (a GT 710 for `sm_35`, an
 RTX 4060 for `sm_89`), one is working-but-a-tie on performance, one has a mock where a real device
 doorbell should be, and the reverse-engineering coverage of the wider NVIDIA stack is ~6 %.
-See [`spec/ecosystem-re-coverage.md`](spec/ecosystem-re-coverage.md).
+See [`spec/ecosystem-re-coverage.md`](spec/ecosystem-re-coverage.md) and the costed plan in
+[`spec/re/campaign-plan.md`](spec/re/campaign-plan.md).
+
+**Two things now run with no NVIDIA library loaded at all** — `libocuda` (driver API, 21 exports) and
+`libocudart` (runtime API, 46 `cuda*` exports), both built from a Rust clean-room core and both passing
+contract tests that `dlopen` them, so the absence of `libcuda.so` is a runtime fact rather than a
+link-time hope. Kernel *submission* is refused, not faked. See the section below.
 
 **What runs today, end to end, with zero third-party compilers:**
 
@@ -21,6 +27,50 @@ ocmc put vadd.oc .ptx=vadd.ptx .otx=vadd.otx  # our container
 No `nvcc`, no `clang`, no LLVM, no `cicc`. A `.cu` file goes in, correct GPU results come out.
 
 ---
+
+## The zero-vendor path — what actually works
+
+Two libraries, no NVIDIA user-space anywhere in the loop:
+
+```
+libocuda      21 exports   cuInit, cuDeviceGetCount/Name/Attribute, cuCtxCreate/Synchronize,
+                           cuMemAlloc/Free/HostAlloc/HostGetDevicePointer/Memcpy*/MemsetD8,
+                           cuModuleLoadData, cuModuleGetFunction, cuLaunchKernel, total mem, meminfo
+libocudart    46 exports   the cuda* runtime surface above that
+```
+
+Measured, not asserted:
+
+| check | result |
+|---|---|
+| `nm -D` exports | 18, then 20, then **21** as work landed |
+| `ldd` NVIDIA entries | **0** |
+| contract test (`libocuda`) | **PASS**, 27 assertions |
+| contract test (`libocudart`, native) | **PASS**, 32 assertions |
+| `sizeof(cudaDeviceProp)` | nvidia **1008** / ours **1008** |
+| 41 field offsets | **identical**, verified by compiled `offsetof` |
+| `cudaMemGetInfo` accounting | 1 MiB alloc moved free by **exactly 1048576 bytes**, and free restored |
+
+```
+$ /tmp/libocuda_test
+backend: ocuda-core (OpenCUDA clean-room, no libcuda)
+  ok   cuDeviceGetCount before cuInit     999     <- 17/17 vendor impls seed this
+  ok   cuMemFree_v2(again = invalid)      1
+  ok   cuDeviceGetAttribute(9999)         1       <- refused, not defaulted
+  ok   cuMemsetD8_v2(0 bytes)             0       <- vendor forwards zero length (spec 28)
+
+$ /tmp/ocud_native/native_test
+  name=OpenCUDA device cc=8.9 sm=24 warp=32 maxthreads=1024 shared/block=16384
+     total=8192 free=8192 MB
+     free after alloc = 8191 MiB (delta 1048576 bytes)
+  ok   launch refused                     rc = 1 (cudaErrorInvalidValue)
+PASS (0 failures)
+```
+
+**What this is not.** It is the API *contract*, not GPU execution. `oc_submit_stub.c` returns
+`CUDA_ERROR_NOT_SUPPORTED` for every submission symbol on purpose: a launch that reported success
+without running would let a caller read stale memory, which is the worst failure a compute library can
+have. Submission needs an open kernel driver, and both available hosts run closed ones.
 
 ## 0. Proven so far (not theory)
 
@@ -229,6 +279,13 @@ opencuda/
 ├── ocmc/         443 lines   .oc container: pack / put / inspect, CRC-32
 ├── open-furylibcuda/ 499     driver API: init, enum, alloc, copy, module load, launch, sync
 ├── libocblas/    310 lines  GEMM replacing cuBLAS *Ex + Q4_K quantised matvec
+├── libocuda/                DEPENDENCY-FREE driver API: ocuda_abi.c (symbol table) + build.sh
+├── libocudart/              same runtime surface with zero vendor: oc_submit_stub.c refuses kernels
+│                            cuda_device_prop.h GENERATED from driver_types.h, offset-verified
+│                            oc_devattr.h parsed from cuda.h (5 of 39 names were guessed wrong)
+├── ocuda-core/              Rust: entry protocol, abi, state, device, memory, module, context, capi
+├── ocudart-core/            Rust: memcpy, capture, gate, handle, event, launch, lifecycle, capi
+├── occublas-core/           Rust: context, stream, sgemm, dispatch, lt (cublasLt descriptors)
 ├── ocring/       356 lines   user-space submission ring, 32-byte commands
 ├── ocbench/      403 lines   behavioural specs: launch costs, persistent dispatch
 ├── ocdrm/        196 lines   direct DRM UAPI probe (read-only)
@@ -249,6 +306,11 @@ opencuda/
 | M7b Q6_K / batched GEMM | not started |
 | M8 numeric parity harness (ULP bounds) | not started |
 | M9 own PTX->SASS compiler | blocked — needs `libnvidia-gpucomp` (130 MB, 0 % RE) |
+| M10 `libocuda` — driver API, zero NVIDIA | ✅ **done** — 21 exports, no nvidia linkage, contract test PASS |
+| M11 `libocudart` — runtime API, zero NVIDIA | ✅ **done** — 46 exports, PASS; kernels refused by design |
+| M12 `cudaGetDeviceProperties` | ✅ **done** — layout identical to NVIDIA's (1008 B, 41 offsets) |
+| M13 real memory accounting | ✅ **done** — `cudaMemGetInfo` free is a subtraction, verified to the byte |
+| M14 `libcublasLt` descriptors | 🔨 **spec + Rust core done** — 187 exports censused, 6 `*Init_internal` mapped, guards and computeType window modelled; `cublasLtMatmul` body not yet |
 
 ### M0 + M3 in action
 
@@ -388,8 +450,20 @@ accumulated over ten architectures, not essential capability.
 
 ## 9. RE coverage — honest number
 
-See `spec/ecosystem-re-coverage.md`. Measured on this machine: **341 MB across 14 NVIDIA libraries**,
-of which **1 of ~17 subsystems has been deeply reverse-engineered (~6%)**.
+See `spec/ecosystem-re-coverage.md` and the costed plan in `spec/re/campaign-plan.md`. Measured on this
+machine: **341 MB across 14 NVIDIA libraries**, of which **1 of ~17 subsystems has been deeply
+reverse-engineered (~6%)**.
+
+**File count is the wrong unit, and the plan says so.** The toolkit is 2587 entry points across 141
+files, but a llama.cpp run touches **90 distinct symbols** and a minimal kernel run touches **17 driver
+entry points**. We satisfy 108 entry points — 4.2 % of the toolkit and **100 % of the measured GEMM
+requirement**. Priority therefore follows dependency closure: `libcublasLt`'s ~40 needed exports beat
+`libcufft`'s 58 unused ones, and 100+ test/sample `.so` files in the toolkit are not worth opening.
+
+**Four binaries read** — `libcudart` 757 KB, `libcublas` 54 MB, `libcuda` 101 MB to depth, plus
+`libcublasLt` 502 MB censused with its descriptor core modelled. Measured rate, so the estimates are
+honest: export map of a 54 MB library = one session; body-level read of one function = 5–15 minutes; a
+full state machine = 2–3 sessions. Tier 1 is about 5 sessions to a llama.cpp with no NVIDIA user-space.
 
 The three findings that shape the plan:
 

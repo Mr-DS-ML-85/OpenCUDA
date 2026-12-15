@@ -252,7 +252,11 @@ Written from `spec/re/libcuda*.md` only. **48 tests.** Every one of the 17 bindi
 | `ocudart-core` | 58 | `libcudart` |
 | `ocuda-core` | 48 | `libcuda`, all 17 entry points |
 | `occublas-core` | 23 | `libcublas` |
-| **total** | **129** | three binaries, four crates, `deny(unsafe_code)` |
+| `occublas-core` (+ `lt.rs`) | 32 | `libcublasLt` descriptor core |
+| **total** | **139 Rust + 59 C** | four binaries, four crates, `deny(unsafe_code)` |
+
+The 59 C assertions are the two `dlopen` contract tests: **27** for `libocuda`, **32** for
+`libocudart` native. They are separate from the Rust count because they test the *ABI*, not the rules.
 
 ## `libocuda` — first working dependency-free driver artefact
 
@@ -272,3 +276,60 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 
 **Honest limit:** this is the API contract, not GPU execution. No work is submitted to hardware;
 `openlibcuda`'s submission path is still blocked on a host with an open kernel driver.
+
+## `libocblas` / `libocudart` — zero-vendor additions
+
+| component | state | evidence |
+|---|---|---|
+| `libocuda` (driver API) | ✅ 21 exports, 0 NVIDIA linkage | `dlopen` contract test, 27 assertions |
+| `libocudart` native | ✅ 46 `cuda*` exports, 0 NVIDIA linkage | contract test, 32 assertions |
+| `cudaGetDeviceProperties` | ✅ layout proven identical | `sizeof` 1008/1008, 41 offsets equal |
+| `cudaMemGetInfo` | ✅ real accounting | 1 MiB alloc moved free by exactly 1048576 B |
+| kernel submission | ⛔ **refused by design** | `oc_submit_stub.c` → `CUDA_ERROR_NOT_SUPPORTED` |
+
+`libocuda/ocuda_abi.c` is a **symbol table, not an implementation**: every name forwards into
+`ocuda-core` (Rust), where the rules and their spec citations live. Two copies of the 999 default or the
+validation order would drift apart; there is one.
+
+## `libcublasLt` — censused, descriptor core modelled (binary #4)
+
+`502 605 048 B`, sha256 `a171fffeac32be8f…`, **187 exports, all `cublasLt*`**. Notes in
+`spec/re/libcublaslt.md`, census in `spec/re/libcublaslt-exports.txt`.
+
+| what | measured |
+|---|---|
+| family split | descriptor **103**, other 28, utility 18, matmul 18, lifecycle 15, selection 5 |
+| `*Init_internal` functions | **6** — so 103 descriptor exports are not 103 implementations |
+| init-guard layout | per-API guards, **uniform `0x40` stride**, pair `0x10` apart |
+| `computeType` gate | validated to **64..79**, dispatched by a 16-entry jump table at `0x693cc58` |
+| `MatmulDescCreate` size | 1136 bytes — a real body, not a forwarder |
+| `MatmulDescSetAttribute` | `(desc, attr, buf, size)` — 64 / 32 / 64 / 64 |
+
+**The fourth distinct init design in four libraries**, and none of them transfers:
+
+| library | init-state design |
+|---|---|
+| `libcudart` | per-handle state object, `.bss` flags at scattered offsets |
+| `libcublas` | two global guard bytes, then a global pointer |
+| `libcuda` | per-API bytes at compiler-chosen offsets, gaps 3,1,4,8,2,4,15,1,196,… |
+| `libcublasLt` | per-API guards on a **uniform `0x40` grid** |
+
+`occublas-core/src/lt.rs` implements the measured parts: the guard grid, the unsigned `computeType`
+window (with a test proving `0x3f` is rejected rather than wrapping into the table), the range-check
+before-reject order, and opaque attribute storage. `cublasLtMatmul`'s body is **not** implemented.
+
+## What is next, with cost
+
+`spec/re/campaign-plan.md` holds the plan and the arithmetic behind it. In short: file count is the
+wrong unit — a llama.cpp run needs **90 symbols**, a minimal kernel run needs **17 driver entry points**,
+and we satisfy 108 entry points = 4.2 % of the toolkit but **100 % of the measured GEMM need**.
+
+| next | cost |
+|---|---|
+| `cublasLtMatmul` descriptor walk (Tier 1) | 3–4 sessions — modern llama.cpp calls this, not `cublasSgemm` |
+| `libnvrtc` API shape | 1–2 sessions |
+| `libcusolver` / `libcufft` / `libcurand` (Tier 2) | 1–2 each for export maps |
+| all 141 files (Tier 3 included) | 30+ sessions, most of it on libraries nothing imports |
+
+Every estimate is anchored to a measured rate: export map of a 54 MB library = one session, one
+function's body = 5–15 minutes, one library's full state machine = 2–3 sessions.

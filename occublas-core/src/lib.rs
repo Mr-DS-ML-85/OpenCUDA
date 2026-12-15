@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod dispatch;
+pub mod lt;
 pub mod sgemm;
 pub mod stream;
 
