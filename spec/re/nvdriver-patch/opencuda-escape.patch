@@ -1,6 +1,8 @@
---- /tmp/rmapi_base.c	2026-12-15 12:50:05.482115246 +0600
-+++ kernel-open/nvidia/rmapi_node.c	2026-12-15 12:50:05.497036726 +0600
-@@ -584,6 +584,24 @@
+diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
+index e29d73e..ea2b712 100644
+--- a/kernel-open/nvidia/rmapi_node.c
++++ b/kernel-open/nvidia/rmapi_node.c
+@@ -584,6 +584,24 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
  #define NV_RS_ESC_QUERY_DEVICE_INTR 0xd5
  #define NV_RS_ESC_SET_NUMA_STATUS 0xd8
  #define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
@@ -25,7 +27,7 @@
  #define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
  struct nv_rs_file_map_record {
      u64 owner;
-@@ -9105,6 +9123,42 @@
+@@ -9105,6 +9123,42 @@ reply:
      return 0;
  }
  
@@ -68,7 +70,7 @@
  static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
  {
      struct nv_rs_rmapi_file *context = file->private_data;
-@@ -9137,6 +9191,23 @@
+@@ -9137,6 +9191,23 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned
      BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
      BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
  
