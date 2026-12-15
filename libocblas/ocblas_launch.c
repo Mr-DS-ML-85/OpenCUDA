@@ -9,7 +9,7 @@
 #include "ocblas_ptx.h"
 
 static oc_module *g_mod;
-static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_wide, *g_we, *g_tr;
+static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_wide, *g_w2, *g_we, *g_tr;
 
 static int load_once(void) {
     if (g_mod) return 0;
@@ -37,6 +37,12 @@ static int load_once(void) {
     if (g_wide && getenv("OC_GEMM_WIDE_OFF")) g_wide = NULL;
     // The same tile with scalar, bounds-checked fills and guarded stores: correct for ANY m, n, k, so it
     // replaces the 32x32 kernel for every shape the fast kernel cannot take (spec/oc-0022 section 11).
+    // 128x64 tile, 128 threads: the vendor's shape (spec/re/libcublas-gemm-kernels.md section 2).
+    g_w2 = oc_module_fn(g_mod, "oc_gemm_wide2");
+    // DEFAULT. 1024^3 over 10 runs of 50 iterations: median 6141 GFLOP/s vs 5178 for the 64x64 tile,
+    // +18%. The first verdict on this kernel was "6% slower" - a single run of 20 iterations, which is
+    // inside this machine's noise. spec/oc-0022 section 15 records both numbers and why.
+    if (g_w2 && getenv("OC_GEMM_W2_OFF")) g_w2 = NULL;
     g_we = oc_module_fn(g_mod, "oc_gemm_wide_edge");
     if (g_we && getenv("OC_GEMM_EDGE_OFF")) g_we = NULL;
     // v2 is the default now that it is exact (spec/oc-0017 section 42);
@@ -59,6 +65,9 @@ int ocblas_ready(void) { return load_once(); }
 // measure a fallback and be believed.
 const char *ocblas_gemm_kernel(void) {
     if (load_once()) return "none (module load failed)";
+    // Order matters for honesty: this reports what the DISPATCHER will pick first, not what happens to
+    // be loaded. wide2 is the default, so it is named first.
+    if (g_w2) return "wide2 (128x64 tile, 128 threads, default; OC_GEMM_W2_OFF steps back)";
     if (g_wide) return "wide (64x64 tile; fast path for m%64==0 and n%64==0, edge path otherwise)";
     if (g_v2) return "tiled v2 (shared memory 32x32; OC_GEMM_RB=1 for the old one)";
     if (g_ff) return "register-blocked (4x4)";
@@ -81,6 +90,18 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     // be misaligned, so m, n and k must be multiples of the 32 tile and lda,
     // ldb multiples of 4. Shapes outside the gate fall through to the
     // register-blocked kernel below (clean refusal of v2, exact result).
+    // 128x64 tile: the vendor's own shape. m must be a multiple of 128 now, not 64.
+    if (a_f32 && b_f32 && g_w2 && ta == 0 && tb == 0 &&
+        m % 128 == 0 && n % 64 == 0 && k % 32 == 0 &&
+        lda % 4 == 0 && ldb % 4 == 0 && ldc % 4 == 0) {
+        void *targs2[11];
+        targs2[0] = (void *)&A;    targs2[1] = (void *)&B;    targs2[2] = (void *)&C;
+        targs2[3] = (void *)&m;    targs2[4] = (void *)&n;    targs2[5] = (void *)&k;
+        targs2[6] = (void *)&lda;  targs2[7] = (void *)&ldb;  targs2[8] = (void *)&ldc;
+        targs2[9] = (void *)&alpha; targs2[10] = (void *)&beta;
+        if (oc_run3(g_w2, (unsigned)n / 64u, (unsigned)m / 128u, 1, 8, 16, 1, 0, targs2)) return 1;
+        return 0;
+    }
     if (a_f32 && b_f32 && g_wide && ta == 0 && tb == 0 &&
         m % 64 == 0 && n % 64 == 0 && k % 32 == 0 && lda % 4 == 0 && ldb % 4 == 0 &&
         // ldc % 4: the epilogue stores 8 contiguous rows with two 128-bit writes (spec/oc-0022 §14),

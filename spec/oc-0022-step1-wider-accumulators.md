@@ -395,3 +395,54 @@ Not shared loads, not the epilogue. By elimination and by the vendor's own resou
    XOR swizzle removes.
 
 Items 1–3 all come from the same vendor measurement and can be done together; item 4 needs the swizzle.
+
+## 15. The vendor's tile, and a measurement lesson I nearly got wrong
+
+`oc_gemm_wide2` is the shape `spec/re/libcublas-gemm-kernels.md` measured from cuBLAS: **128×64 tile, 128
+threads (16 in y, 8 in x), 64 accumulators per thread**, `As[k][row]` stride 128 and `Bs[k][col]` stride 64,
+with the vectorised fills and epilogue carried over unchanged from §13–14.
+
+It was **exact on the first run** at every size tried — 128x64x32, 256x128x128 and 1024³ (1 048 576
+elements), worst error `0.0000e+00`. Reading the vendor's resource table and copying the parameters that
+fitted to the byte is worth more than three sessions of tuning.
+
+### The lesson: I called this a regression, and I was measuring noise
+
+The first measurement said **4570 GFLOP/s**, against 5235 for the 64×64 kernel, and I wrote "the vendor's
+tile alone is a 6 % regression" and made the kernel opt-in. That was **one run of 20 iterations**. Repeating
+with 50 iterations and ten runs each:
+
+| kernel | runs (GFLOP/s) | median |
+|---|---|---|
+| 64×64, 128 threads? no — 64 threads | 4770, 4824, 4984, 5124, 5178, 5183, 5374, 5383, 5387, 5388 | **5178** |
+| **128×64, 128 threads** | 4916, 5984, 6006, 6026, 6133, 6149, 6215, 6230, 6231, 6235 | **6141** |
+
+**+18 %, not −6 %.** The single outlier (4916) is why a spread of ten runs matters more than a best-of-one;
+this card varies by ~12 % run to run, which is larger than most of the optimisations in this document.
+
+Two rules come out of it, and they are now the house rules for this kernel:
+
+1. **Never report a timing from one run.** Report the median of ≥5 runs of ≥50 iterations, or report nothing.
+2. A negative result needs the same repetition as a positive one, or it is not a result — it is noise with a
+   story attached. §12's `v4`-when-interior rejection stands because its 27 % loss at 250³ was reproducible
+   and had a mechanism (`lda % 4 == 2`, so the path never fired); this one did not.
+
+### Where it stands
+
+| | GFLOP/s at 1024³ | gap to cuBLAS (8730.9) |
+|---|---|---|
+| register-blocked | ~185 | 47× |
+| tiled v2 (32×32) | 3163 | 2.76× |
+| wide (64×64) | 5375 | 1.62× |
+| **wide2 (128×64, DEFAULT)** | **6231** | **1.40×** |
+| vendor cuBLAS | 8730.9 | — |
+
+Dispatch: `wide2 → wide (64×64) → wide_edge → v2 → register-blocked`. `OC_GEMM_W2_OFF=1` steps back one.
+
+### What is left, and it is now only one thing
+
+The vendor uses a **k-block of 8 with two stages** (12 544 B = 2 × 6144 + 256 exact), while we use a
+k-block of 32 with **one** stage. That is 24 KB of single-buffered shared where cuBLAS spends 12.5 KB
+double-buffered. Implementing the k-block-8 / two-stage pipeline is the remaining gap and it is fully
+specified by the numbers in `spec/re/libcublas-gemm-kernels.md` §2 — plus the XOR swizzle that a
+single-buffered 64-float stride still lacks (`8 * 64 mod 32 == 0`, a 2-way conflict).

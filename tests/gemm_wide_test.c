@@ -9,6 +9,9 @@
 int main(int argc, char **argv) {
     const char *ptxfile = argc > 1 ? argv[1] : "/tmp/wide.ptx";
     const char *entry = argc > 5 ? argv[5] : "oc_gemm_wide";
+    // tile rows x cols, so a 128x64 kernel can be checked with the same harness
+    int tileR = 64, tileC = 64;
+    if (argc > 6) sscanf(argv[6], "%dx%d", &tileR, &tileC);
     // Size overridable, because "is the body right?" and "is the k-loop right?" are different
     // questions: K=32 exercises exactly one k-block.
     int M = argc > 2 ? atoi(argv[2]) : 128;
@@ -52,7 +55,8 @@ int main(int argc, char **argv) {
     // 64x64 tile, 8x8 threads.
     // CEILING, not truncation: 100/64 is 1, which would silently never launch the second tile and
     // made a correct edge kernel look 3504-of-7600 wrong.
-    int rc = launch(fn, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1, 8, 8, 1, 0, NULL, args, NULL);
+    const unsigned bx = (unsigned)((N + tileC - 1) / tileC), by = (unsigned)((M + tileR - 1) / tileR);
+    int rc = launch(fn, bx, by, 1, 8, (unsigned)(tileR / 8), 1, 0, NULL, args, NULL);
     d2h(C, dC, 4 * M * N);
     int wrong = 0; float worst = 0;
     for (int i = 0; i < M * N; i++) {
