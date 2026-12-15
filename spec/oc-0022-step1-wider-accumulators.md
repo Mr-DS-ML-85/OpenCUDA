@@ -544,3 +544,45 @@ contended — and that is stated rather than hidden.
    busy, pair the runs or say nothing (§17).
 3. Correct the record publicly. The 6934 in §16 is a clean-GPU number and stands; the 3550/3117 pair does not
    exist as evidence and is retracted in writing rather than quietly overwritten.
+
+## 18. 93.7 % of cuBLAS, measured on an idle card
+
+The contended measurements in §17 are replaced by a clean run: `nvidia-smi` at 2 % utilisation, 50 iterations
+per run, five runs each, ours and the vendor's interleaved by hand in the same window.
+
+| | runs (GFLOP/s) | median |
+|---|---|---|
+| **ours, `oc_gemm_wide3`** | 7976.4, 7974.5, 7701.4, 7975.9, 7977.8 | **7976** |
+| vendor cuBLAS (`tests/cublas_ref.c`) | 8514.1, 8507.8, 8505.3, 8507.6, 8507.4 | **8508** |
+
+**93.7 % of cuBLAS. The gap is 1.07×.**
+
+The whole ladder, all measured on this card, all at 1024³:
+
+| kernel | GFLOP/s | vs cuBLAS |
+|---|---|---|
+| register-blocked (4×4) | ~185 | 46× |
+| tiled v2 (32×32) | 3163 | 2.7× |
+| wide (64×64) | 5375 | 1.58× |
+| wide2 (128×64, k-block 32, 1 stage) | 6223 | 1.37× |
+| wide3, k-block 8 + 2 stages | 6934 | 1.23× |
+| **wide3 + conflict-free B mapping** | **7976** | **1.07×** |
+| vendor cuBLAS | 8508 | — |
+
+Every step after "wide" came from disassembling the vendor and copying a parameter that its own resource
+table pinned to the byte, not from tuning.
+
+### The reference harness needed three fixes before it was usable
+
+`tests/cublas_ref.c` measured **868 000 GFLOP/s** on its first run, then **514 000** after a synchronise was
+added. Both were fiction:
+
+1. cuBLAS queues and returns; the loop timed submission (§15's lesson, repeated by me in new code).
+2. A `cudaDeviceSynchronize` resolved through `libcudart.so` never loaded, so `sync` was NULL and silently
+   skipped — a NULL function pointer treated as "no sync needed".
+3. The allocations had failed and `cublasSgemm_v2` was returning an error 50 times in 3 µs. **Status codes
+   were not checked.**
+
+The working version checks every `cudaMalloc`, every handle, and every `cublasSgemm` status, and forces
+completion with a blocking device→host copy rather than trusting a synchronise. A benchmark is code and needs
+the same discipline as the kernel: the number it prints is only as trustworthy as its error handling.
