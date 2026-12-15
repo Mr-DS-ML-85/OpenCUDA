@@ -29,7 +29,13 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
                     int m, int n, int k, int lda, int ldb, int ldc,
                     float alpha, float beta, int dtype_a, int dtype_b);
 
-struct ocblas_lt { uint32_t magic; };
+struct ocblas_lt {
+    uint32_t magic;
+    // The measured cublasLtMatmul refuses when the byte at handle+0xb8 is zero
+    // (spec/re/libcublaslt.md §7): a handle can EXIST and still be unusable. Modelled here
+    // so "created" and "usable" are not the same state - collapsing them was a real gap.
+    unsigned char operational;
+};
 
 struct ocblas_lt_desc {
     uint32_t magic;
@@ -59,6 +65,7 @@ cublasStatus_t cublasLtCreate(cublasLtHandle_t *h) {
     struct ocblas_lt *x = (struct ocblas_lt *)calloc(1, sizeof *x);
     if (!x) return CUBLAS_STATUS_ALLOC_FAILED;
     x->magic = LT_MAGIC;
+    x->operational = 1;   // cublasLtCreate produces a usable handle
     *h = x;
     return CUBLAS_STATUS_SUCCESS;
 }
@@ -250,9 +257,16 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
                               void *D, cublasLtMatrixLayout_t Ddesc,
                               const cublasLtMatmulAlgo_t *algo,
                               void *workspace, size_t workspace_bytes, cudaStream_t stream) {
-    (void)h; (void)algo; (void)workspace; (void)workspace_bytes; (void)stream; (void)Ddesc;
-    if (!ok_desc(desc, LT_MAGIC) || !ok_desc(Adesc, LT_MAGIC) || !ok_desc(Bdesc, LT_MAGIC) ||
-        !ok_desc(Cdesc, LT_MAGIC))
+    (void)algo; (void)workspace; (void)workspace_bytes; (void)stream;
+    // ORDER IS MEASURED (spec/re/libcublaslt.md §7): the vendor tests the handle first, then
+    // the compute descriptor, then alpha, and only then the layouts. A caller debugging its
+    // own misuse therefore sees the same first failure here as it would from cuBLAS.
+    if (!h || h->magic != LT_MAGIC) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!h->operational) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!ok_desc(desc, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!alpha) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!ok_desc(Adesc, LT_MAGIC) || !ok_desc(Bdesc, LT_MAGIC) ||
+        !ok_desc(Cdesc, LT_MAGIC) || !ok_desc(Ddesc, LT_MAGIC))
         return CUBLAS_STATUS_INVALID_VALUE;
     if (desc->epilogue != CUBLASLT_EPILOGUE_DEFAULT)
         return CUBLAS_STATUS_NOT_SUPPORTED;   // a fused bias/GELU we cannot apply
@@ -269,6 +283,11 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
     const int k = (int)(ta == CUBLAS_OP_N ? Adesc->cols : Adesc->rows);
     const int n = (int)(tb == CUBLAS_OP_N ? Bdesc->cols : Bdesc->rows);
     if (m <= 0 || n <= 0 || k <= 0) return CUBLAS_STATUS_INVALID_VALUE;
+    // D is the output: its declared shape must be the product's. Previously Ddesc was
+    // discarded entirely, so a caller with a transposed-output layout would have had its
+    // result written into the wrong shape and read back as garbage.
+    if ((int)Ddesc->rows != m || (int)Ddesc->cols != n) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((int)Bdesc->rows != k && tb == CUBLAS_OP_N) return CUBLAS_STATUS_INVALID_VALUE;
 
     // Scalars may live in host or device memory; reading them from whichever the
     // descriptor names is the whole point of pointer_mode. Reading device scalars is a

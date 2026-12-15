@@ -146,3 +146,67 @@ Two facts worth keeping:
 `cublasLtGetEnvironmentMode` (`0xd71ee0`) is consulted again, reading `+0x40` (mode vs `4`), `+0x44`
 (`& 0x10`) and `+0x48` (byte) — the same three fields as `MatmulDescCreate`, so the environment struct
 gates both construction and execution.
+
+## §8 — `MatmulDescInit_internal` (`0xf46f50`), read with Capstone via revula
+
+68 instructions, disassembled from the exact function bytes. `Create` reaches it, so this is where the
+real work is.
+
+```
+mov  r13d, edx                  ; computeType arrives in EDX here (it is ESI in Create)
+mov  rbx, rdi                   ; rdi = descriptor being initialised
+mov  [rbp-0x58], rsi            ; rsi = scaleType (carried)
+mov  [rbp-0x5c], ecx            ; rcx = epilogue (carried)
+movzx eax, [rip+...]            ; guard #1
+je   +0x2e8                     ; -> initialise path
+movzx eax, [rip+...]            ; guard #2
+je   +0x290
+cmp  [r12+0x40], 4              ; environment: mode
+jg   ...
+test byte [r12+0x44], 0x10      ; environment: flag bit
+lea  eax, [r13-0x40]            ; *** computeType - 0x40
+cmp  eax, 0xf
+ja   +0x5d0                     ; *** reject outside 64..79
+lea  rdx, [rip+0x59f5be7]       ; *** 16-entry jump table
+movsxd rax, [rdx+rax*4]
+add  rax, rdx
+jmp  rax
+```
+
+**The `computeType` range check and its jump table live inside `MatmulDescInit_internal`, not in
+`cublasLtMatmulDescCreate`.** §5 saw the same check in `Create`; this shows `Create` performs it and then
+`Init_internal` performs it *again*. A duplicated gate, so both entry points reject identically.
+
+Note the environment struct is read at **`+0x40` / `+0x44`**, the same two fields `cublasLtMatmul`
+consults (§7) — one shared config object gates construction and execution.
+
+### The init is a dispatched request, op-id 5
+
+After the switch, the function builds a request and calls through a pointer:
+
+```
+mov   rdi, r12                  ; context
+mov   esi, 5                    ; *** operation id 5
+mov   edx, 0x10                 ; request size 16
+lea   rcx, [rbp-0x30]
+lea   r8,  [rbp-0x50]
+lea   r9,  [rbp-0x58]
+push  &[rbp-0x5c]
+push  &[rbp-0x48]
+call  <indirect>
+```
+
+So descriptor construction is **not** local field-writing: it submits a typed request (id `5`, size
+`0x10`) carrying the descriptor and its parameters. That is the same request-envelope architecture the
+`libcudart` entry points use, reached independently — which is why the clean-room design separates
+"validate" from "execute" instead of writing fields in place.
+
+### Corrected internal signature
+
+```
+MatmulDescInit_internal(desc /*rdi*/, scaleType /*rsi*/, computeType /*edx*/, epilogue /*ecx*/)
+```
+
+`computeType` is in **`edx`** here, while `cublasLtMatmulDescCreate` receives it in **`esi`**. Same
+values, different register — worth recording because a naive "the internal takes the same arguments"
+assumption would read the wrong one.

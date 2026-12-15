@@ -21,10 +21,14 @@ extern int cuInit(unsigned flags);
 extern int cuDeviceGetCount(int *count);
 extern int cuDeviceGetAttribute(int *out, int attr, int dev);
 extern int cuDeviceGetName(char *name, int len, int dev);
-extern int cuDeviceTotalMem_v2(size_t *bytes, int dev);
-extern int ocMemInfo(unsigned long long *freeb, unsigned long long *total);
+// WEAK on purpose. These three exist only in libocuda (the clean-room driver). libocblas links
+// open-furylibcuda instead, so a hard reference broke that build outright - which it should not:
+// lacking a memory-info query is a missing FEATURE, not a broken link. Each use site checks for
+// NULL, so an absent implementation degrades honestly instead of failing at link time.
+extern int cuDeviceTotalMem_v2(size_t *bytes, int dev) __attribute__((weak));
+extern int ocMemInfo(unsigned long long *freeb, unsigned long long *total) __attribute__((weak));
 extern int ocSetDeviceProfile(int major, int minor, int sm, long long total_mem,
-                              int shared_per_block, int warp_size, int max_threads_per_block);
+                              int shared_per_block, int warp_size, int max_threads_per_block) __attribute__((weak));
 extern int cuCtxCreate_v2(void **ctx, unsigned flags, int dev);
 extern int cuMemAlloc_v2(uint64_t *ptr, size_t bytes);
 extern int cuMemHostAlloc(void **pp, size_t bytes, unsigned flags);
@@ -85,6 +89,7 @@ int oc_device_count(int *out) {
 int oc_device_total_mem(size_t *out, int dev) {
     if (!out) return fail("oc_device_total_mem: null out", 1);
     *out = 0;
+    if (!cuDeviceTotalMem_v2) return fail("cuDeviceTotalMem not provided by this driver backend", 1);
     int rc = cuDeviceTotalMem_v2(out, dev);
     return rc ? fail("cuDeviceTotalMem", rc) : 0;
 }
@@ -98,6 +103,11 @@ int oc_device_name(char *name, int len, int dev) {
 
 int oc_mem_info(size_t *freeb, size_t *total) {
     unsigned long long f = 0, t = 0;
+    if (!ocMemInfo) {
+        if (freeb) *freeb = 0;
+        if (total) *total = 0;
+        return fail("ocMemInfo not provided by this driver backend", 1);
+    }
     int rc = ocMemInfo(&f, &t);
     if (rc) {
         if (freeb) *freeb = 0;
@@ -117,6 +127,7 @@ int oc_devattr(int attr, int dev, int *out) {
 
 int oc_set_profile(int major, int minor, int sm, long long total_mem,
                    int shared_per_block, int warp_size, int max_threads_per_block) {
+    if (!ocSetDeviceProfile) return fail("ocSetDeviceProfile not provided by this driver backend", 1);
     int rc = ocSetDeviceProfile(major, minor, sm, total_mem,
                                 shared_per_block, warp_size, max_threads_per_block);
     return rc ? fail("ocSetDeviceProfile", rc) : 0;
