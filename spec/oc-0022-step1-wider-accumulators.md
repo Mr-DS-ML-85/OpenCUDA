@@ -273,3 +273,29 @@ The first run reported 3504 of 7600 wrong at 100x76x100, all of it rows >= 64 �
 The kernel was correct. The harness computed the grid as `M / 64` and `N / 64`, so 100/64 = 1 and the second
 tile **was never launched**. A ceiling is required, and the same mistake in a caller would silently drop
 work while returning success, which is the failure mode this project keeps having to hunt down.
+
+## 12. The `v4`-when-interior idea: measured, and it loses
+
+The obvious next optimisation is to use `ld.global.v4` in the edge fills whenever a group sits fully inside
+the matrix and the stride is 16-byte aligned, falling back to scalars only on the boundary groups. It was
+implemented (`tests/gen_gemm_wide_edge_v4_otx.py`, kept as an artifact) and it is **not faster**:
+
+| shape | scalar fills (shipped) | v4-when-interior |
+|---|---|---|
+| 250³ (`lda % 4 == 2`) | **694.3 / 694.9 / 695.5** | 511.1 |
+| 1000³ (aligned) | 3376.3 / 3371.6 / 3255.9 | 3329.9 |
+| 1024³ (fast kernel, unaffected) | 4213.0 | 4215.6 |
+
+Read honestly:
+
+* **250³ is a real loss of 27 %**, and the mechanism is understood: `lda = 250` means `lda % 4 == 2`, so the
+  `v4` path can **never** be taken and the three extra predicate checks per group are pure cost.
+* **1000³ is not a result at all.** 3330 sits inside the scalar version's own spread of 3256–3376, so there
+  is nothing to claim in either direction. Quoting the single best run of either would be a fiction.
+
+Why the `v4` path does not pay even when it fires: within a warp, consecutive `tx` already produce
+consecutive addresses, so the scalar loads coalesce well; the vector form saves issue slots but the
+per-group branch and three comparisons cost more than those slots are worth at this tile size.
+
+The shipped kernel is therefore the **scalar** version, and this section exists so the next session does not
+re-derive it. A negative result with a mechanism beats an unmeasured optimisation.
