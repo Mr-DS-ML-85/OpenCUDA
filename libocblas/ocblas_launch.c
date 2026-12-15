@@ -9,7 +9,7 @@
 #include "ocblas_ptx.h"
 
 static oc_module *g_mod;
-static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_wide, *g_tr;
+static void *g_ff, *g_hh, *g_fh, *g_hf, *g_trsm, *g_v2, *g_wide, *g_we, *g_tr;
 
 static int load_once(void) {
     if (g_mod) return 0;
@@ -35,6 +35,10 @@ static int load_once(void) {
     // a refusal, never a mis-computation.
     g_wide = oc_module_fn(g_mod, "oc_gemm_wide");
     if (g_wide && getenv("OC_GEMM_WIDE_OFF")) g_wide = NULL;
+    // The same tile with scalar, bounds-checked fills and guarded stores: correct for ANY m, n, k, so it
+    // replaces the 32x32 kernel for every shape the fast kernel cannot take (spec/oc-0022 section 11).
+    g_we = oc_module_fn(g_mod, "oc_gemm_wide_edge");
+    if (g_we && getenv("OC_GEMM_EDGE_OFF")) g_we = NULL;
     // v2 is the default now that it is exact (spec/oc-0017 section 42);
     // OC_GEMM_RB=1 forces the old register-blocked kernel for comparison.
     if (g_v2 && getenv("OC_GEMM_RB")) g_v2 = NULL;
@@ -55,7 +59,7 @@ int ocblas_ready(void) { return load_once(); }
 // measure a fallback and be believed.
 const char *ocblas_gemm_kernel(void) {
     if (load_once()) return "none (module load failed)";
-    if (g_wide) return "wide (64x64 tile, 8x8 acc, default for m%64==0 and n%64==0; OC_GEMM_WIDE_OFF=1 for v2)";
+    if (g_wide) return "wide (64x64 tile; fast path for m%64==0 and n%64==0, edge path otherwise)";
     if (g_v2) return "tiled v2 (shared memory 32x32; OC_GEMM_RB=1 for the old one)";
     if (g_ff) return "register-blocked (4x4)";
     return "none";
@@ -87,6 +91,19 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
         const unsigned wx = (unsigned)n / 64u;   // columns
         const unsigned wy = (unsigned)m / 64u;   // rows
         if (oc_run3(g_wide, wx, wy, 1, 8, 8, 1, 0, wargs)) return 1;
+        return 0;
+    }
+    // Edge path: any m, n and k. Scalar loads in the fills mean no alignment requirement beyond a
+    // 4-byte float either, which is why this covers almost every shape (spec/oc-0022 section 11).
+    if (a_f32 && b_f32 && g_we && ta == 0 && tb == 0) {
+        void *ears[11];
+        ears[0] = (void *)&A;    ears[1] = (void *)&B;    ears[2] = (void *)&C;
+        ears[3] = (void *)&m;    ears[4] = (void *)&n;    ears[5] = (void *)&k;
+        ears[6] = (void *)&lda;  ears[7] = (void *)&ldb;  ears[8] = (void *)&ldc;
+        ears[9] = (void *)&alpha; ears[10] = (void *)&beta;
+        const unsigned ex = (unsigned)((n + 63) / 64);   // CEILING: truncation would drop a tile
+        const unsigned ey = (unsigned)((m + 63) / 64);
+        if (oc_run3(g_we, ex, ey, 1, 8, 8, 1, 0, ears)) return 1;
         return 0;
     }
     if (a_f32 && b_f32 && g_v2 && ta == 0 && tb == 0 &&

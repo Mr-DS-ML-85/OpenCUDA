@@ -237,3 +237,39 @@ Measured through `cublasSgemm`, 1024³, 20 iterations, `tests/ocblas_bench.c`:
 The library number is higher than the raw-kernel number (3430) because the batch harness pays a full 4 MiB
 read-back per iteration for every kernel, while the library path amortises a single `oc_sync`. Both are
 honest; they answer different questions.
+
+## 11. The edge path: the same tile, for every shape
+
+The fast kernel only accepts `m % 64 == 0 && n % 64 == 0 && k % 32 == 0`, so most shapes fell back to the
+32x32 kernel or the register-blocked one. `oc_gemm_wide_edge` removes that restriction by paying for
+generality in exactly three places and nowhere else:
+
+| change | why |
+|---|---|
+| fills use **scalar, per-element** loads instead of `v4` | a `v4` group straddling a matrix edge reads past it |
+| stores are **guarded per cell** | the fast kernel has no store bounds checks at all |
+| k-blocks rounded **up** (`(k+31)>>5`) | a partial tail block is simply zero-filled by the k check |
+
+Tile shape, thread map, accumulate and index arithmetic are **identical** to the fast kernel, because that
+arithmetic is now proven. There is no alignment requirement beyond a 4-byte float, so this covers
+essentially every f32 shape.
+
+Progress: `wide (fast) -> wide_edge -> v2 -> register-blocked`. Each step is a refusal, never a guess.
+
+```bash
+bash tests/gemm_wide_edge_test.sh
+# 64x64x32  0 of   4096     100x76x100  0 of 7600     127x63x95  0 of 8001
+# 33x65x97  0 of   2145     1x1x1       0 of    1     128x128x128 0 of 16384
+# 250x250x250 0 of 62500                      worst error 0.0000e+00 in all
+```
+
+Through the library, 250³ (a shape the fast path cannot take): **697 GFLOP/s vs 501** for the
+register-blocked kernel, a 1.39x gain on the shape class that previously had no tiled path at all.
+1024³ is unchanged at 4209 GFLOP/s, because it still takes the fast path.
+
+### The bug here was in the test, not the kernel
+
+The first run reported 3504 of 7600 wrong at 100x76x100, all of it rows >= 64 — the whole second row tile.
+The kernel was correct. The harness computed the grid as `M / 64` and `N / 64`, so 100/64 = 1 and the second
+tile **was never launched**. A ceiling is required, and the same mistake in a caller would silently drop
+work while returning success, which is the failure mode this project keeps having to hunt down.

@@ -289,6 +289,7 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 | kernel submission | ✅ **executes** via the announced shim | `tests/libocuda_run.sh`: 0 of 256 wrong, `0.000e+00` |
 | real GEMM through our driver API | ✅ **verified** | `tests/libocuda_gemm.sh`: 0 of 4096 wrong, `0.0000e+00` |
 | `oc_gemm_wide` (64x64 tile) | ✅ **exact + DEFAULT** | 0 wrong at 64/128/256/512; through `cublasSgemm` **4106 GFLOP/s vs 3163 (v2)**, 1.30x |
+| `oc_gemm_wide_edge` (any shape) | ✅ **exact** | 0 wrong at 7 shapes incl. 1x1x1, 100x76x100, 127x63x95; 250³ **697 vs 501 GFLOP/s** (1.39x) |
 | no-executor path | ⛔ **refuses, never fakes** | returns `801`; a fake success gave 256/256 wrong results |
 
 `libocuda/ocuda_abi.c` is a **symbol table, not an implementation**: every name forwards into

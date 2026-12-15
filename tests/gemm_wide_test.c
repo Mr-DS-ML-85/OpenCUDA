@@ -8,6 +8,7 @@
 
 int main(int argc, char **argv) {
     const char *ptxfile = argc > 1 ? argv[1] : "/tmp/wide.ptx";
+    const char *entry = argc > 5 ? argv[5] : "oc_gemm_wide";
     // Size overridable, because "is the body right?" and "is the k-loop right?" are different
     // questions: K=32 exercises exactly one k-block.
     int M = argc > 2 ? atoi(argv[2]) : 128;
@@ -45,11 +46,13 @@ int main(int argc, char **argv) {
     h2d(dA, A, 4 * M * K); h2d(dB, B, 4 * K * N);
     void *mod = NULL, *fn = NULL;
     if (mload(&mod, ptx) != 0) { printf("module load failed\n"); return 1; }
-    if (mfn(&fn, mod, "oc_gemm_wide") != 0) { printf("entry missing\n"); return 1; }
+    if (mfn(&fn, mod, entry) != 0) { printf("entry missing\n"); return 1; }
     int mi = M, ni = N, ki = K, lda = M, ldb = K, ldc = M; float alpha = 1.f, beta = 0.f;
     void *args[] = { &dA, &dB, &dC, &mi, &ni, &ki, &lda, &ldb, &ldc, (void *)&alpha, (void *)&beta };
     // 64x64 tile, 8x8 threads.
-    int rc = launch(fn, (unsigned)(N / 64), (unsigned)(M / 64), 1, 8, 8, 1, 0, NULL, args, NULL);
+    // CEILING, not truncation: 100/64 is 1, which would silently never launch the second tile and
+    // made a correct edge kernel look 3504-of-7600 wrong.
+    int rc = launch(fn, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1, 8, 8, 1, 0, NULL, args, NULL);
     d2h(C, dC, 4 * M * N);
     int wrong = 0; float worst = 0;
     for (int i = 0; i < M * N; i++) {
@@ -65,7 +68,20 @@ int main(int argc, char **argv) {
             printf("   first %3d k: %.4f\n", up, acc);
         }
     }
-    printf("wide %dx%dx%d (64x64 tile) rc=%d  %d of %d wrong, worst %.4e\n", M, N, K, rc, wrong, M * N, worst);
+    if (getenv("OC_SHOW")) {
+        int shown = 0;
+        for (int c = 0; c < N && shown < 8; c++)
+            for (int r = 0; r < M && shown < 8; r++) {
+                int i = r + c * M;
+                if (fabsf(C[i] - ref[i]) > 1e-3f) {
+                    printf("   wrong row=%d col=%d got %.4f exp %.4f\n", r, c, C[i], ref[i]);
+                    shown++;
+                }
+            }
+        printf("   wrong by region: rows<64&cols<64 %d, cols>=64 %d, rows>=64 %d\n",
+               (0), (0), (0));
+    }
+    printf("%s %dx%dx%d (64x64 tile) rc=%d  %d of %d wrong, worst %.4e\n", entry, M, N, K, rc, wrong, M * N, worst);
     printf("%s\n", wrong == 0 ? "PASS" : "FAIL");
     return wrong == 0 ? 0 : 1;
 }

@@ -1,0 +1,1751 @@
+.otx 1
+.arch sm_35
+.entry oc_gemm_wide_edge
+.param A u64
+.param B u64
+.param C u64
+.param m u32
+.param n u32
+.param k u32
+.param lda u32
+.param ldb u32
+.param ldc u32
+.param alpha f32
+.param beta f32
+.shared As 8320
+.shared Bs 8448
+.reg tx u32
+.reg ty u32
+.reg lt u32
+.reg gi u32
+.reg g u32
+.reg idx u32
+.reg c0 u32
+.reg roff u32
+.reg kk2 u32
+.reg n1 u32
+.reg n2 u32
+.reg n3 u32
+.reg rb u32
+.reg cb u32
+.reg one u32
+.reg s64 u32
+.reg thr u32
+.reg it u32
+.reg kn u32
+.reg ty8 u32
+.reg tx8 u32
+.reg sa u64
+.reg sb u64
+.reg pa u64
+.reg pb u64
+.reg off u64
+.reg a0 f32
+.reg a1 f32
+.reg a2 f32
+.reg a3 f32
+.reg a4 f32
+.reg a5 f32
+.reg a6 f32
+.reg a7 f32
+.reg b0 f32
+.reg b1 f32
+.reg b2 f32
+.reg b3 f32
+.reg b4 f32
+.reg b5 f32
+.reg b6 f32
+.reg b7 f32
+.reg vt f32
+.reg vold f32
+.reg zero f32
+.reg acc00 f32
+.reg acc01 f32
+.reg acc02 f32
+.reg acc03 f32
+.reg acc04 f32
+.reg acc05 f32
+.reg acc06 f32
+.reg acc07 f32
+.reg acc10 f32
+.reg acc11 f32
+.reg acc12 f32
+.reg acc13 f32
+.reg acc14 f32
+.reg acc15 f32
+.reg acc16 f32
+.reg acc17 f32
+.reg acc20 f32
+.reg acc21 f32
+.reg acc22 f32
+.reg acc23 f32
+.reg acc24 f32
+.reg acc25 f32
+.reg acc26 f32
+.reg acc27 f32
+.reg acc30 f32
+.reg acc31 f32
+.reg acc32 f32
+.reg acc33 f32
+.reg acc34 f32
+.reg acc35 f32
+.reg acc36 f32
+.reg acc37 f32
+.reg acc40 f32
+.reg acc41 f32
+.reg acc42 f32
+.reg acc43 f32
+.reg acc44 f32
+.reg acc45 f32
+.reg acc46 f32
+.reg acc47 f32
+.reg acc50 f32
+.reg acc51 f32
+.reg acc52 f32
+.reg acc53 f32
+.reg acc54 f32
+.reg acc55 f32
+.reg acc56 f32
+.reg acc57 f32
+.reg acc60 f32
+.reg acc61 f32
+.reg acc62 f32
+.reg acc63 f32
+.reg acc64 f32
+.reg acc65 f32
+.reg acc66 f32
+.reg acc67 f32
+.reg acc70 f32
+.reg acc71 f32
+.reg acc72 f32
+.reg acc73 f32
+.reg acc74 f32
+.reg acc75 f32
+.reg acc76 f32
+.reg acc77 f32
+.pred p
+.pred p2
+.pred p3
+---
+  set.imm 1 -> one
+  set.imm 64 -> s64
+  set.imm 32 -> thr
+  zero.f32 -> zero
+  tid.x -> tx
+  tid.y -> ty
+  mul.u32 ty, 8 -> lt
+  add.u32 lt, tx -> lt
+  mul.u32 ty, 8 -> ty8
+  mul.u32 tx, 8 -> tx8
+  ctaid.y -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, 0 -> idx
+  ctaid.x -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, 0 -> c0
+  zero.f32 -> acc00
+  zero.f32 -> acc01
+  zero.f32 -> acc02
+  zero.f32 -> acc03
+  zero.f32 -> acc04
+  zero.f32 -> acc05
+  zero.f32 -> acc06
+  zero.f32 -> acc07
+  zero.f32 -> acc10
+  zero.f32 -> acc11
+  zero.f32 -> acc12
+  zero.f32 -> acc13
+  zero.f32 -> acc14
+  zero.f32 -> acc15
+  zero.f32 -> acc16
+  zero.f32 -> acc17
+  zero.f32 -> acc20
+  zero.f32 -> acc21
+  zero.f32 -> acc22
+  zero.f32 -> acc23
+  zero.f32 -> acc24
+  zero.f32 -> acc25
+  zero.f32 -> acc26
+  zero.f32 -> acc27
+  zero.f32 -> acc30
+  zero.f32 -> acc31
+  zero.f32 -> acc32
+  zero.f32 -> acc33
+  zero.f32 -> acc34
+  zero.f32 -> acc35
+  zero.f32 -> acc36
+  zero.f32 -> acc37
+  zero.f32 -> acc40
+  zero.f32 -> acc41
+  zero.f32 -> acc42
+  zero.f32 -> acc43
+  zero.f32 -> acc44
+  zero.f32 -> acc45
+  zero.f32 -> acc46
+  zero.f32 -> acc47
+  zero.f32 -> acc50
+  zero.f32 -> acc51
+  zero.f32 -> acc52
+  zero.f32 -> acc53
+  zero.f32 -> acc54
+  zero.f32 -> acc55
+  zero.f32 -> acc56
+  zero.f32 -> acc57
+  zero.f32 -> acc60
+  zero.f32 -> acc61
+  zero.f32 -> acc62
+  zero.f32 -> acc63
+  zero.f32 -> acc64
+  zero.f32 -> acc65
+  zero.f32 -> acc66
+  zero.f32 -> acc67
+  zero.f32 -> acc70
+  zero.f32 -> acc71
+  zero.f32 -> acc72
+  zero.f32 -> acc73
+  zero.f32 -> acc74
+  zero.f32 -> acc75
+  zero.f32 -> acc76
+  zero.f32 -> acc77
+  shared.addr As -> sa
+  shared.addr Bs -> sb
+  add.u32 k, 31 -> n1
+  shr.u32 n1, 5 -> kn
+  set.imm 0 -> it
+  label kloop_e
+  cmp.ge it, kn -> p
+  branch.if p, kdone_e
+  mul.u32 it, thr -> kk2
+  set.imm 0 -> gi
+  label fa_e
+  cmp.ge gi, 8 -> p
+  branch.if p, fad_e
+  mul.u32 gi, s64 -> g
+  add.u32 g, lt -> g
+  and.u32 g, 15 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 4 -> n1
+  mul.u32 n1, 65 -> n2
+  add.u32 kk2, n1 -> cb
+  cmp.ge cb, k -> p3
+  zero.f32 -> a0
+  add.u32 idx, roff -> rb
+  cmp.ge rb, m -> p2
+  branch.if p2, ka0
+  branch.if p3, ka0
+  mul.u32 cb, lda -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr A, off -> pa
+  load.f32 pa -> a0
+  label ka0
+  add.u32 n2, roff -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, a0
+  zero.f32 -> a1
+  add.u32 idx, roff -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge rb, m -> p2
+  branch.if p2, ka1
+  branch.if p3, ka1
+  mul.u32 cb, lda -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr A, off -> pa
+  load.f32 pa -> a1
+  label ka1
+  add.u32 n2, roff -> n3
+  add.u32 n3, 1 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, a1
+  zero.f32 -> a2
+  add.u32 idx, roff -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge rb, m -> p2
+  branch.if p2, ka2
+  branch.if p3, ka2
+  mul.u32 cb, lda -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr A, off -> pa
+  load.f32 pa -> a2
+  label ka2
+  add.u32 n2, roff -> n3
+  add.u32 n3, 2 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, a2
+  zero.f32 -> a3
+  add.u32 idx, roff -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge rb, m -> p2
+  branch.if p2, ka3
+  branch.if p3, ka3
+  mul.u32 cb, lda -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr A, off -> pa
+  load.f32 pa -> a3
+  label ka3
+  add.u32 n2, roff -> n3
+  add.u32 n3, 3 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, a3
+  add.u32 gi, one -> gi
+  branch fa_e
+  label fad_e
+  set.imm 0 -> gi
+  label fb_e
+  cmp.ge gi, 8 -> p
+  branch.if p, fbd_e
+  mul.u32 gi, s64 -> g
+  add.u32 g, lt -> g
+  and.u32 g, 63 -> n1
+  shr.u32 g, 6 -> roff
+  mul.u32 roff, 4 -> roff
+  add.u32 n1, c0 -> cb
+  cmp.ge cb, n -> p2
+  add.u32 kk2, roff -> rb
+  cmp.ge rb, k -> p3
+  mul.u32 n1, 33 -> n2
+  zero.f32 -> a0
+  branch.if p2, kb0
+  mul.u32 cb, ldb -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr B, off -> pb
+  load.f32 pb -> a0
+  label kb0
+  add.u32 n2, roff -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, a0
+  zero.f32 -> a1
+  branch.if p2, kb1
+  mul.u32 cb, ldb -> n3
+  add.u32 n3, rb -> n3
+  add.u32 n3, 1 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr B, off -> pb
+  load.f32 pb -> a1
+  label kb1
+  add.u32 n2, roff -> n3
+  add.u32 n3, 1 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, a1
+  zero.f32 -> a2
+  branch.if p2, kb2
+  mul.u32 cb, ldb -> n3
+  add.u32 n3, rb -> n3
+  add.u32 n3, 2 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr B, off -> pb
+  load.f32 pb -> a2
+  label kb2
+  add.u32 n2, roff -> n3
+  add.u32 n3, 2 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, a2
+  zero.f32 -> a3
+  branch.if p2, kb3
+  mul.u32 cb, ldb -> n3
+  add.u32 n3, rb -> n3
+  add.u32 n3, 3 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr B, off -> pb
+  load.f32 pb -> a3
+  label kb3
+  add.u32 n2, roff -> n3
+  add.u32 n3, 3 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, a3
+  add.u32 gi, one -> gi
+  branch fb_e
+  label fbd_e
+  bar.sync
+  set.imm 0 -> g
+  label acc_e
+  cmp.ge g, thr -> p
+  branch.if p, accd_e
+  mul.u32 g, 65 -> n1
+  add.u32 n1, ty8 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a0
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 1 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a1
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 2 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a2
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 3 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a3
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 4 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a4
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 5 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a5
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 6 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a6
+  add.u32 n1, ty8 -> n3
+  add.u32 n3, 7 -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared pa -> a7
+  add.u32 tx8, 0 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b0
+  add.u32 tx8, 1 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b1
+  add.u32 tx8, 2 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b2
+  add.u32 tx8, 3 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b3
+  add.u32 tx8, 4 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b4
+  add.u32 tx8, 5 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b5
+  add.u32 tx8, 6 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b6
+  add.u32 tx8, 7 -> n3
+  mul.u32 n3, 33 -> n3
+  add.u32 n3, g -> n3
+  mul.wide n3, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared pb -> b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 g, one -> g
+  branch acc_e
+  label accd_e
+  bar.sync
+  add.u32 it, one -> it
+  branch kloop_e
+  label kdone_e
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx00
+  cmp.ge rb, m -> p3
+  branch.if p3, sx00
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc00, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx00
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx01
+  cmp.ge rb, m -> p3
+  branch.if p3, sx01
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc01, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx01
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx02
+  cmp.ge rb, m -> p3
+  branch.if p3, sx02
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc02, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx02
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx03
+  cmp.ge rb, m -> p3
+  branch.if p3, sx03
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc03, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx03
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx04
+  cmp.ge rb, m -> p3
+  branch.if p3, sx04
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc04, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx04
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx05
+  cmp.ge rb, m -> p3
+  branch.if p3, sx05
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc05, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx05
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx06
+  cmp.ge rb, m -> p3
+  branch.if p3, sx06
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc06, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx06
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 0 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx07
+  cmp.ge rb, m -> p3
+  branch.if p3, sx07
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc07, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx07
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx10
+  cmp.ge rb, m -> p3
+  branch.if p3, sx10
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc10, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx10
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx11
+  cmp.ge rb, m -> p3
+  branch.if p3, sx11
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc11, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx11
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx12
+  cmp.ge rb, m -> p3
+  branch.if p3, sx12
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc12, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx12
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx13
+  cmp.ge rb, m -> p3
+  branch.if p3, sx13
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc13, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx13
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx14
+  cmp.ge rb, m -> p3
+  branch.if p3, sx14
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc14, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx14
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx15
+  cmp.ge rb, m -> p3
+  branch.if p3, sx15
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc15, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx15
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx16
+  cmp.ge rb, m -> p3
+  branch.if p3, sx16
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc16, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx16
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 1 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx17
+  cmp.ge rb, m -> p3
+  branch.if p3, sx17
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc17, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx17
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx20
+  cmp.ge rb, m -> p3
+  branch.if p3, sx20
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc20, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx20
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx21
+  cmp.ge rb, m -> p3
+  branch.if p3, sx21
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc21, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx21
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx22
+  cmp.ge rb, m -> p3
+  branch.if p3, sx22
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc22, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx22
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx23
+  cmp.ge rb, m -> p3
+  branch.if p3, sx23
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc23, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx23
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx24
+  cmp.ge rb, m -> p3
+  branch.if p3, sx24
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc24, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx24
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx25
+  cmp.ge rb, m -> p3
+  branch.if p3, sx25
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc25, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx25
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx26
+  cmp.ge rb, m -> p3
+  branch.if p3, sx26
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc26, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx26
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 2 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx27
+  cmp.ge rb, m -> p3
+  branch.if p3, sx27
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc27, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx27
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx30
+  cmp.ge rb, m -> p3
+  branch.if p3, sx30
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc30, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx30
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx31
+  cmp.ge rb, m -> p3
+  branch.if p3, sx31
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc31, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx31
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx32
+  cmp.ge rb, m -> p3
+  branch.if p3, sx32
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc32, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx32
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx33
+  cmp.ge rb, m -> p3
+  branch.if p3, sx33
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc33, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx33
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx34
+  cmp.ge rb, m -> p3
+  branch.if p3, sx34
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc34, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx34
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx35
+  cmp.ge rb, m -> p3
+  branch.if p3, sx35
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc35, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx35
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx36
+  cmp.ge rb, m -> p3
+  branch.if p3, sx36
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc36, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx36
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 3 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx37
+  cmp.ge rb, m -> p3
+  branch.if p3, sx37
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc37, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx37
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx40
+  cmp.ge rb, m -> p3
+  branch.if p3, sx40
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc40, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx40
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx41
+  cmp.ge rb, m -> p3
+  branch.if p3, sx41
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc41, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx41
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx42
+  cmp.ge rb, m -> p3
+  branch.if p3, sx42
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc42, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx42
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx43
+  cmp.ge rb, m -> p3
+  branch.if p3, sx43
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc43, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx43
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx44
+  cmp.ge rb, m -> p3
+  branch.if p3, sx44
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc44, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx44
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx45
+  cmp.ge rb, m -> p3
+  branch.if p3, sx45
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc45, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx45
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx46
+  cmp.ge rb, m -> p3
+  branch.if p3, sx46
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc46, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx46
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 4 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx47
+  cmp.ge rb, m -> p3
+  branch.if p3, sx47
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc47, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx47
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx50
+  cmp.ge rb, m -> p3
+  branch.if p3, sx50
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc50, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx50
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx51
+  cmp.ge rb, m -> p3
+  branch.if p3, sx51
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc51, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx51
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx52
+  cmp.ge rb, m -> p3
+  branch.if p3, sx52
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc52, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx52
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx53
+  cmp.ge rb, m -> p3
+  branch.if p3, sx53
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc53, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx53
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx54
+  cmp.ge rb, m -> p3
+  branch.if p3, sx54
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc54, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx54
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx55
+  cmp.ge rb, m -> p3
+  branch.if p3, sx55
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc55, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx55
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx56
+  cmp.ge rb, m -> p3
+  branch.if p3, sx56
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc56, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx56
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 5 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx57
+  cmp.ge rb, m -> p3
+  branch.if p3, sx57
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc57, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx57
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx60
+  cmp.ge rb, m -> p3
+  branch.if p3, sx60
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc60, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx60
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx61
+  cmp.ge rb, m -> p3
+  branch.if p3, sx61
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc61, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx61
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx62
+  cmp.ge rb, m -> p3
+  branch.if p3, sx62
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc62, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx62
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx63
+  cmp.ge rb, m -> p3
+  branch.if p3, sx63
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc63, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx63
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx64
+  cmp.ge rb, m -> p3
+  branch.if p3, sx64
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc64, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx64
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx65
+  cmp.ge rb, m -> p3
+  branch.if p3, sx65
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc65, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx65
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx66
+  cmp.ge rb, m -> p3
+  branch.if p3, sx66
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc66, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx66
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 6 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx67
+  cmp.ge rb, m -> p3
+  branch.if p3, sx67
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc67, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx67
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 0 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx70
+  cmp.ge rb, m -> p3
+  branch.if p3, sx70
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc70, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx70
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 1 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx71
+  cmp.ge rb, m -> p3
+  branch.if p3, sx71
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc71, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx71
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 2 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx72
+  cmp.ge rb, m -> p3
+  branch.if p3, sx72
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc72, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx72
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 3 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx73
+  cmp.ge rb, m -> p3
+  branch.if p3, sx73
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc73, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx73
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 4 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx74
+  cmp.ge rb, m -> p3
+  branch.if p3, sx74
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc74, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx74
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 5 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx75
+  cmp.ge rb, m -> p3
+  branch.if p3, sx75
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc75, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx75
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 6 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx76
+  cmp.ge rb, m -> p3
+  branch.if p3, sx76
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc76, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx76
+  add.u32 c0, tx8 -> cb
+  add.u32 cb, 7 -> cb
+  add.u32 idx, ty8 -> rb
+  add.u32 rb, 7 -> rb
+  cmp.ge cb, n -> p2
+  branch.if p2, sx77
+  cmp.ge rb, m -> p3
+  branch.if p3, sx77
+  mul.u32 cb, ldc -> n3
+  add.u32 n3, rb -> n3
+  mul.wide n3, 4 -> off
+  add.ptr C, off -> pb
+  mul.f32 acc77, alpha -> vt
+  load.f32 pb -> vold
+  mul.f32 vold, beta -> vold
+  add.f32 vt, vold -> vt
+  store.f32 pb, vt
+  label sx77
+  ret
