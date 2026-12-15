@@ -94,3 +94,231 @@ index e29d73e..ea2b712 100644
      result = nv_rs_plan(command, argument, NULL, &request);
      if (result == 1) {
          if (copy_from_user(&xfer, (void __user *)argument, sizeof(xfer)))
+diff --git a/src/nvidia/src/rmapi/mod.rs b/src/nvidia/src/rmapi/mod.rs
+index ebe161e..24e0b2b 100644
+--- a/src/nvidia/src/rmapi/mod.rs
++++ b/src/nvidia/src/rmapi/mod.rs
+@@ -34,6 +34,7 @@ pub mod ctrl_ext7;
+ pub mod ctrl_ext8;
+ pub mod ctrl_ext9;
+ pub mod escape;
++pub mod opencuda;
+ pub mod event;
+ pub mod gpu;
+ pub mod mem_mapper;
+diff --git a/src/nvidia/src/rmapi/opencuda.rs b/src/nvidia/src/rmapi/opencuda.rs
+new file mode 100644
+index 0000000..96ea163
+--- /dev/null
++++ b/src/nvidia/src/rmapi/opencuda.rs
+@@ -0,0 +1,210 @@
++//! OpenCUDA submission: an additive escape that carries our own ISA.
++//!
++//! Background: OpenCUDA replaces NVIDIA's *userspace* (driver API, runtime, cuBLAS, nvrtc) with a
++//! clean-room Rust implementation, and compiles CUDA C to its own ISA (`.otx`) as well as PTX. What it
++//! has never had is an open *kernel* driver to submit to. This module is the kernel-side half of that.
++//!
++//! Design rules this module keeps:
++//!
++//! 1. **Additive only.** The escape number is `0xda`, the first value after the highest one this driver
++//!    already uses, so no existing ioctl number moves and the legacy `libcuda.so` path cannot observe
++//!    it.
++//! 2. **Validate before submit.** Size, magic, version and a length ceiling are checked here, in kernel
++//!    context, before any word can reach a pushbuffer. A malformed request must fail at the boundary,
++//!    not on the GPU.
++//! 3. **Refuse rather than pretend.** A well-formed request that we cannot yet execute returns
++//!    `OcError::Unsupported`, never success. Reporting success for work that never ran would let
++//!    userspace read stale memory.
++//!
++//! The kick words come from the existing `fifo` helpers rather than new encodings: those are already
++//! the ones this driver uses for the vendor path, and a second encoding of the same doorbell would be
++//! a divergence waiting to happen.
++
++use crate::fifo;
++use crate::mmu::ramin::Aperture;
++
++/// First escape value after the driver's highest (`NV_RS_ESC_EXPORT_TO_DMABUF_FD = 0xd9`).
++pub const ESC_OPENCUDA: u32 = 0xda;
++
++/// `"OUCA"` read as a little-endian u32. Must match `NV_RS_OPENCUDA_MAGIC` in the C shim.
++pub const MAGIC: u32 = 0x4143_554f;
++
++/// Wire version of the parameter block.
++pub const VERSION: u32 = 1;
++
++/// Ceiling on one submission's command bytes. A kernel-side sanity bound, not a policy limit.
++pub const MAX_COMMANDS: u32 = 1 << 20;
++
++/// `flags` bit: the command words came from `.otx` (OpenCUDA's own ISA).
++pub const FLAG_ISA_OTX: u32 = 1;
++
++/// The parameter block, byte-for-byte the one in the C shim (`kernel-open/nvidia/rmapi_node.c`).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Request {
++    pub magic: u32,
++    pub version: u32,
++    pub commands: u64,
++    pub commands_len: u32,
++    pub flags: u32,
++    pub status: u32,
++    pub reserved: u32,
++}
++
++/// Why a request was refused. Values are errno-style so the C shim can return them directly.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum OcError {
++    /// Malformed: bad size, magic, length, or a null command pointer.
++    Invalid = 22, // EINVAL
++    /// Well formed, but this driver cannot execute it yet.
++    Unsupported = 95, // EOPNOTSUPP
++}
++
++impl OcError {
++    pub fn as_errno(self) -> i32 {
++        -(self as i32)
++    }
++}
++
++/// Validate a parameter block exactly as the C shim does, so the two cannot disagree.
++pub fn validate(req: &Request) -> Result<(), OcError> {
++    if req.magic != MAGIC {
++        return Err(OcError::Invalid);
++    }
++    if req.version != VERSION {
++        return Err(OcError::Unsupported);
++    }
++    if req.commands == 0 || req.commands_len == 0 || req.commands_len > MAX_COMMANDS {
++        return Err(OcError::Invalid);
++    }
++    // Unknown flag bits are refused rather than ignored: a caller that sets a bit we do not implement
++    // expects behaviour we are not providing.
++    if req.flags & !FLAG_ISA_OTX != 0 {
++        return Err(OcError::Unsupported);
++    }
++    Ok(())
++}
++
++/// The words a submission would ring, produced by the driver's existing `fifo` helpers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Kick {
++    /// GPFIFO submit token (GV100 encoding).
++    pub token: u32,
++    /// USERD pointer words written before the token.
++    pub userd: [u32; 2],
++}
++
++/// Plan a kick for `channel` whose USERD lives at `userd_address`.
++///
++/// Pure: no MMIO, no locking, no hardware. That is deliberate — it makes the encoding testable on a
++/// host, and leaves the actual write to the caller that already owns the FIFO submission mutex.
++pub fn plan_kick(channel: u32, userd_address: u64) -> Result<Kick, OcError> {
++    let token = fifo::gv100_submit_token(channel).map_err(|_| OcError::Invalid)?;
++    let userd = fifo::userd_words(userd_address, Aperture::SystemNoncoherent).map_err(|_| OcError::Invalid)?;
++    Ok(Kick { token, userd })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn good() -> Request {
++        Request {
++            magic: MAGIC,
++            version: VERSION,
++            commands: 0x1000,
++            commands_len: 4096,
++            flags: FLAG_ISA_OTX,
++            status: 0,
++            reserved: 0,
++        }
++    }
++
++    /// The parameter block crosses a user/kernel boundary: its size and every offset are contract.
++    #[test]
++    fn request_layout_is_pinned() {
++        assert_eq!(core::mem::size_of::<Request>(), 32);
++        assert_eq!(core::mem::align_of::<Request>(), 8);
++    }
++
++    #[test]
++    fn escape_number_is_free() {
++        // The escapes this driver already uses. 0xda must not collide with any of them.
++        let used = [0x52u32, 0xc9, 0xce, 0xcf, 0xd5, 0xd8, 0xd9];
++        assert!(!used.contains(&ESC_OPENCUDA));
++        assert_eq!(ESC_OPENCUDA, 0xda);
++    }
++
++    #[test]
++    fn a_well_formed_request_validates() {
++        assert_eq!(validate(&good()), Ok(()));
++    }
++
++    #[test]
++    fn bad_magic_is_invalid_not_unsupported() {
++        let mut r = good();
++        r.magic = 0xdead_beef;
++        assert_eq!(validate(&r), Err(OcError::Invalid));
++    }
++
++    #[test]
++    fn unknown_version_is_refused_rather_than_guessed() {
++        let mut r = good();
++        r.version = 2;
++        assert_eq!(validate(&r), Err(OcError::Unsupported));
++    }
++
++    #[test]
++    fn zero_and_oversized_lengths_are_invalid() {
++        let mut r = good();
++        r.commands_len = 0;
++        assert_eq!(validate(&r), Err(OcError::Invalid));
++        let mut r = good();
++        r.commands_len = MAX_COMMANDS + 1;
++        assert_eq!(validate(&r), Err(OcError::Invalid));
++        let mut r = good();
++        r.commands = 0;
++        assert_eq!(validate(&r), Err(OcError::Invalid));
++    }
++
++    #[test]
++    fn long_u64_pointer_is_not_truncated() {
++        // A 32-bit truncation here would submit to the wrong address for any buffer above 4 GiB.
++        let mut r = good();
++        r.commands = 0x1_2345_6789;
++        assert_eq!(validate(&r), Ok(()));
++        assert_eq!(r.commands, 0x1_2345_6789);
++    }
++
++    #[test]
++    fn unknown_flag_bits_are_refused() {
++        let mut r = good();
++        r.flags = 1 << 7;
++        assert_eq!(validate(&r), Err(OcError::Unsupported));
++    }
++
++    #[test]
++    fn errno_values_are_negative_einval_and_eopnotsupp() {
++        assert_eq!(OcError::Invalid.as_errno(), -22);
++        assert_eq!(OcError::Unsupported.as_errno(), -95);
++    }
++
++    #[test]
++    fn kick_reuses_the_drivers_own_fifo_encoding() {
++        // Not a new encoding: the same words the vendor path rings.
++        let k = plan_kick(3, 0x2000).expect("valid channel and aligned USERD");
++        assert_eq!(k.token, 3);
++        assert_eq!(k.userd, fifo::userd_words(0x2000, Aperture::SystemNoncoherent).unwrap());
++    }
++
++    #[test]
++    fn unaligned_userd_address_is_rejected() {
++        // fifo::userd_words requires 512-byte alignment; a misaligned USERD would corrupt the doorbell.
++        assert_eq!(plan_kick(3, 0x2001), Err(OcError::Invalid));
++    }
++
++    #[test]
++    fn channel_out_of_range_is_rejected() {
++        assert_eq!(plan_kick(4096, 0x2000), Err(OcError::Invalid));
++    }
++}
