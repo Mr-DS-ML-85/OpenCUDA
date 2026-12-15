@@ -715,3 +715,59 @@ read from each implementation's prologue register saves. Full table in **`spec/r
 Widths are the *stored* width in the prologue. A 64-bit register that is only ever read as 32-bit later
 would still appear as `a1:64` here if the first save was 64-bit. And no *semantics* is implied: this
 table fixes calling conventions, not behaviour.
+
+## 17. `cuModuleLoadData` — what the loader accepts, and the `e_shoff` measurement
+
+This section records libcuda's behaviour as **consumer** of a cubin, which is a different question from
+its export surface. It is where our own writer was wrong.
+
+### 17.1 The observation that located the bug
+
+`otxas` emitted a cubin with `e_type ET_EXEC`, `e_machine 190`, `e_flags 0x230523`, 9 sections with
+per-kernel naming, and metadata sections typed `0x70000000`/`0x7000000b`. Every field `readelf` printed
+looked correct — and `cuModuleLoadData` **SIGSEGV'd inside `libcuda.so.1`**.
+
+Ten earlier attempts had compared exactly those `readelf`-visible fields and found no difference. The
+field that was wrong is invisible in that comparison, because `readelf` reports it as a *consequence*:
+
+```
+$ readelf -S our.cubin
+There are 9 section headers, starting at offset 0
+```
+
+`e_shoff` was **zero**. Two assignments had been swallowed by a trailing comment in the writer:
+
+```c
+eh->e_flags=0x230523;  // ... high bits = toolkit eh->e_shoff=off_sh; eh->e_ehsize=...
+                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ inside the comment
+```
+
+So the section header table was never pointed at, and the "table" a loader walks is the ELF header
+followed by whatever bytes come next.
+
+### 17.2 Effect on the loader, measured
+
+| | `cuModuleLoadData` result |
+|---|---|
+| `e_shoff = 0` | **SIGSEGV** inside `libcuda.so.1` |
+| `e_shoff = 0x3c0` (correct) | **`rc = 209`** = `CUDA_ERROR_NO_BINARY_FOR_GPU` |
+
+A crash became a diagnosis. This matters beyond our writer: a fault inside the loader is unattributable,
+while `209` says *"the file was read and this GPU is not in it"* — and 209 is one of the 105 codes
+recovered from `.data.rel.ro` (§8), so the verdict is legible without symbols.
+
+### 17.3 What is still missing, now narrowed
+
+Patching `e_flags`' low byte from `0x23` (sm_35) to `0x59` (sm_89) and retesting still returns `209`.
+So **arch agreement is not carried by `e_flags`**. The remaining candidate class is the `.nv.info` entry
+attribute records (`EIATTR`), which are TLV: a wrong payload width shifts every later record silently.
+
+Known `EIATTR` names from the binary's own strings: `EIATTR_MERCURY_ISA_VERSION`,
+`EIATTR_MERCURY_FINALIZER_OPTIONS`, plus the `KPARAM` family. The next measurement is a record-by-record
+diff of `.nv.info.<entry>` between our cubin and one the driver accepts — mechanical, not another guess.
+
+### 17.4 Acceptance for this section
+
+`cuModuleLoadData` returns **0** on our cubin, and the kernel launched from it must produce correct
+results. Until then `otxas` reports *written but unverified* (exit 2) rather than claiming success, and
+`STATUS.md` lists cubin loading as blocked.

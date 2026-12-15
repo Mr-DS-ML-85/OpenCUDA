@@ -1064,7 +1064,7 @@ carries a ring of fixed-size commands). The difference is that the vendor's desc
 requirement: nothing outside the library ever sees the descriptor, since it is constructed and consumed
 entirely inside the two dispatch calls.
 
-## §26 — `cudaGetDeviceProperties` copies a pre-built blob (0x4fd90 → 0x12460)
+## 26. `cudaGetDeviceProperties` copies a pre-built blob (0x4fd90 → 0x12460)
 
 The exported function is 512 bytes and does no field gathering. It builds a 14-qword zeroed request
 (tag `0x78`, size `0x1b8`), dispatches through the state vtable, then calls the internal at `0x12460`,
@@ -1087,7 +1087,7 @@ copy length recovered from disassembly — so the struct boundary is confirmed r
 
 NULL `prop` is `cudaErrorInvalidValue` (1), set before the diagnostic path, so returning 1 is correct.
 
-## §27 — three more per-API state offsets, and a shared request envelope
+## 27. three more per-API state offsets, and a shared request envelope
 
 | API | state read | offset | verdict flag |
 |---|---|---|---|
@@ -1102,7 +1102,7 @@ All three build the **same envelope**: `rep stos` of 14 qwords, tag `0x78`, size
 is generic across properties/meminfo/memset, so `0x78`/`0x1b8` are request-header constants rather than
 API-specific sizes. The NULL-handle error is **4** (`cudaErrorInitializationError`) in all three.
 
-## §28 — `cudaMemset` does not reject a zero length
+## 28. `cudaMemset` does not reject a zero length
 
 `cudaMemset` (`0x7bd10`) saves the count to `%r14`, stores it into its request payload at `-0xc0(%rbp)`,
 and dispatches. **There is no test of the count before the call.** A zero-byte memset is therefore

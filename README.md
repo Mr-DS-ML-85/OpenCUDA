@@ -274,6 +274,9 @@ opencuda/
 │   ├── cublas-arch-gate.md          why cuBLAS rejects sm_35 (with a control)
 │   ├── oc-0002-driver-dispatch.md   measured launch costs
 │   ├── oc-0003-persistent-dispatch.md  persistent kernel: measured, and a self-correction
+│   ├── re/                          ONE DOCUMENT PER BINARY — see spec/re/README.md (index)
+│   │     libcudart.md  libcublas.md  libcuda.md  libcublaslt.md  libnvrtc.md
+│   │     + machine-measured tables: -exports.txt, -graph.txt, -errors.txt, -abi.txt, -full.txt
 │   ├── architecture-zero-overhead.md, toolkit-map.md, ecosystem-*.md, l10-open-driver-findings.md
 ├── ocgen/       1617 lines   .cu frontend, .otx parser/serialiser, PTX backend
 ├── ocmc/         443 lines   .oc container: pack / put / inspect, CRC-32
