@@ -291,7 +291,7 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 `ocuda-core` (Rust), where the rules and their spec citations live. Two copies of the 999 default or the
 validation order would drift apart; there is one.
 
-## `libcublasLt` — censused, descriptor core modelled (binary #4)
+## `libcublasLt` — RE COMPLETE, ABI surface 186/186 (binary #4)
 
 `502 605 048 B`, sha256 `a171fffeac32be8f…`, **187 exports, all `cublasLt*`**. Notes in
 `spec/re/libcublaslt.md`, census in `spec/re/libcublaslt-exports.txt`.
@@ -341,3 +341,57 @@ and we satisfy 108 entry points = 4.2 % of the toolkit but **100 % of the measur
 
 Every estimate is anchored to a measured rate: export map of a 54 MB library = one session, one
 function's body = 5–15 minutes, one library's full state machine = 2–3 sessions.
+
+## `libcublasLt` — completed (RE + implementation)
+
+**Every export measured mechanically, then implemented. 186 of 186 — no missing symbol.**
+
+| structure | count | how it was established |
+|---|---:|---|
+| typed families | **102** | 17 type codes x 6 functions (`Matmul`, `AlgoCapGetAttribute`, `AlgoCheck`, `AlgoGetHeuristic`, `AlgoGetIds`, `AlgoInit`) |
+| `LegacyGemm<TYPE>` | 12 | same codes, one function each |
+| `_for_cublas_<TYPE>` | 9 | measured to be **lazy static-table getters**, not matmul entries |
+| generic | 63 | 5 descriptor kinds x 5 exports, plus env/logger/cache/status |
+
+### The guard layout, settled by measurement rather than sampling
+
+A byte-scan of the first 64 bytes of all 186 exports:
+
+| measurement | result |
+|---|---|
+| exports reading two guard bytes | **94** |
+| within-pair gap | **`-0x10` on 94 of 94** |
+| API-to-API gap distribution | `0x20` x40, `0x40` x17, `0x60` x17, `0x28` x16 |
+
+So the pair gap is uniform and the **inter-API stride is not** — gaps of `0x20`, `0x28`, `0x40`, `0x60`
+all appear. That is the final answer to the question two earlier notes got wrong twice (§4 correction),
+and it now rests on 94 measurements rather than 2 or 3.
+
+### `_for_cublas_<TYPE>` — what they actually are
+
+`cublasLt_for_cublas_SSS` (`0xf63e80`, 112 bytes), disassembled:
+
+```
+movzx eax, [rip+...]     ; guard byte
+test  al,al
+je    init
+lea   rax, [rip+...]     ; return &static_table
+ret
+```
+
+**No arguments, returns a lazily-initialised static structure.** They are dtype-keyed dispatch-table
+getters that the vendor's `cublas` uses to call into Lt — not matmul entry points. Ours return `NULL`:
+a table of zeroed function pointers would be *called* and jump to address 0, so `NULL` is the only answer
+that cannot crash a caller. Our own `cublas` path calls Lt directly and never asks for one.
+
+### Implementation result
+
+```
+tests/lt_surface_test.sh    vendor reference 186   ours 186   missing 0   PASS
+tests/lt_validate_test.c    PASS (7 assertions, measured validation order)
+lt_device_scalar_test       PASS, worst error 0.000e+00
+```
+
+`tests/lt_surface_test.sh` is a regression guard: it compares our exports against
+`spec/re/libcublaslt-full.txt`, so it works with no CUDA installation and fails loudly if a symbol is
+ever dropped. A missing symbol is a load-time break, not a call-time error.

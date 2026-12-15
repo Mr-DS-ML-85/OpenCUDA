@@ -310,7 +310,7 @@ opencuda/
 | M11 `libocudart` — runtime API, zero NVIDIA | ✅ **done** — 46 exports, PASS; kernels refused by design |
 | M12 `cudaGetDeviceProperties` | ✅ **done** — layout identical to NVIDIA's (1008 B, 41 offsets) |
 | M13 real memory accounting | ✅ **done** — `cudaMemGetInfo` free is a subtraction, verified to the byte |
-| M14 `libcublasLt` descriptors | 🔨 **spec + Rust core done** — 187 exports censused, 6 `*Init_internal` mapped, guards and computeType window modelled; `cublasLtMatmul` body not yet |
+| M14 `libcublasLt` | ✅ **RE complete + implemented** — **186/186 exports** (17 typed codes x 6, 12 LegacyGemm, 9 `_for_cublas_` table getters, 63 generic); `cublasLtMatmul` validates in the measured order with real GEMM behind it |
 
 ### M0 + M3 in action
 

@@ -554,3 +554,601 @@ fail:
     free(ah); free(bh); free(ch);
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
+
+// =====================================================================================
+// Full libcublasLt export surface — the remainder of the 186 measured exports.
+//
+// Everything here is generated from the measured inventory (spec/re/libcublaslt-full.txt) so the
+// symbol set matches the vendor's exactly. Behaviour is deliberately conservative: where the vendor's
+// semantics were NOT established by measurement, the function refuses instead of guessing.
+//
+// The typed families (cublasLtSSSMatmul and 16 sibling codes x 6 functions) forward to the generic
+// path. The letter->datatype mapping was NOT measured, so these do not impose their own type gate;
+// the layouts decide, and an unsupported dtype is refused by the dispatcher rather than mislabelled.
+// =====================================================================================
+
+// ---- generic algorithm helpers (typed families forward here) ----
+static cublasStatus_t lt_algo_cap_get_attribute(const void *algo, int attr, void *buf, size_t n, size_t *w) {
+    (void)algo; (void)attr; (void)buf; (void)n; if (w) *w = 0;
+    // Capability bits are a vendor tuning surface we do not reproduce. Inventing caps would make a
+    // caller select an algorithm that does not exist.
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+static cublasStatus_t lt_algo_check(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+                                    const void *A, cublasLtMatrixLayout_t Ad,
+                                    const void *B, cublasLtMatrixLayout_t Bd,
+                                    const void *C, cublasLtMatrixLayout_t Cd,
+                                    const void *D, cublasLtMatrixLayout_t Dd,
+                                    const void *algo, void *result) {
+    (void)A; (void)B; (void)C; (void)D; (void)algo;
+    if (result) *(int *)result = 0;
+    if (!h || h->magic != LT_MAGIC) return CUBLAS_STATUS_INVALID_VALUE;
+    if (!ok_desc(d, LT_MAGIC) || !ok_desc(Ad, LT_MAGIC) || !ok_desc(Bd, LT_MAGIC) ||
+        !ok_desc(Cd, LT_MAGIC) || !ok_desc(Dd, LT_MAGIC))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t lt_algo_get_ids(cublasLtHandle_t h, void *ids, int req, int *written) {
+    (void)h; (void)ids; (void)req;
+    // We expose no algorithm ids: our execution does not choose between algorithms, so any id we
+    // handed out would be a promise we cannot keep.
+    if (written) *written = 0;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t lt_algo_init(cublasLtHandle_t h, void *algo, int algo_id,
+                                  int ctype, int scale, int atype, int btype,
+                                  int ctype_d, int dtype_d, int epilogue) {
+    (void)h; (void)algo_id; (void)ctype; (void)scale; (void)atype; (void)btype;
+    (void)ctype_d; (void)dtype_d; (void)epilogue;
+    // A zeroed algorithm is the honest "no specific algorithm" value; cublasLtMatmul ignores it.
+    if (algo) memset(algo, 0, 64);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t lt_heuristics_cache_create(void **c) { if (!c) return CUBLAS_STATUS_INVALID_VALUE; *c = calloc(1, 16); return *c ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_ALLOC_FAILED; }
+static cublasStatus_t lt_heuristics_cache_destroy(void *c) { free(c); return CUBLAS_STATUS_SUCCESS; }
+static cublasStatus_t lt_heuristics_cache_get(void *c, const void *k, void *e) { (void)c; (void)k; (void)e; return CUBLAS_STATUS_NOT_SUPPORTED; }
+static cublasStatus_t lt_heuristics_cache_put(void *c, const void *k, const void *e) { (void)c; (void)k; (void)e; return CUBLAS_STATUS_SUCCESS; }
+static cublasStatus_t lt_heuristics_cache_capacity(void *c, int *n) { (void)c; if (n) *n = 0; return CUBLAS_STATUS_SUCCESS; }
+static cublasStatus_t lt_heuristics_cache_set_capacity(void *c, int n) { (void)c; (void)n; return CUBLAS_STATUS_NOT_SUPPORTED; }
+
+// ---- generic exports ----
+
+cublasStatus_t cublasLtMatmulAlgoCapGetAttribute(const void *algo, int attr, void *buf, size_t n, size_t *w) { return lt_algo_cap_get_attribute(algo, attr, buf, n, w); }
+cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *result) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, result); }
+cublasStatus_t cublasLtMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *written) { return lt_algo_get_ids(h, ids, req, written); }
+cublasStatus_t cublasLtMatmulAlgoInit(cublasLtHandle_t h, void *algo, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, algo, id, ct, sc, at, bt, cdt, dt, ep); }
+cublasStatus_t cublasLtAlgoCharacteristicGetAttribute(const void *a, int attr, void *buf, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, attr, buf, n, w); }
+
+cublasStatus_t cublasLtMatmulAlgoConfigSetAttribute(void *a, int attr, const void *buf, size_t n) { (void)a; (void)attr; (void)buf; (void)n; return CUBLAS_STATUS_NOT_SUPPORTED; }
+cublasStatus_t cublasLtMatmulAlgoConfigGetAttribute(const void *a, int attr, void *buf, size_t n, size_t *w) { (void)a; (void)attr; (void)buf; (void)n; if (w) *w = 0; return CUBLAS_STATUS_NOT_SUPPORTED; }
+cublasStatus_t cublasLtMatmulAlgoConfigGetAttributeRange(const void *a, int attr, void *buf, size_t n, size_t *w) { (void)a; (void)attr; (void)buf; (void)n; if (w) *w = 0; return CUBLAS_STATUS_NOT_SUPPORTED; }
+
+cublasStatus_t cublasLtHeuristicsCacheCreate(void **c) { return lt_heuristics_cache_create(c); }
+cublasStatus_t cublasLtHeuristicsCacheDestroy(void *c) { return lt_heuristics_cache_destroy(c); }
+cublasStatus_t cublasLtHeuristicsCacheGet(void *c, const void *k, void *e) { return lt_heuristics_cache_get(c, k, e); }
+cublasStatus_t cublasLtHeuristicsCachePut(void *c, const void *k, const void *e) { return lt_heuristics_cache_put(c, k, e); }
+cublasStatus_t cublasLtHeuristicsCacheGetCapacity(void *c, int *n) { return lt_heuristics_cache_capacity(c, n); }
+cublasStatus_t cublasLtHeuristicsCacheSetCapacity(void *c, int n) { return lt_heuristics_cache_set_capacity(c, n); }
+cublasStatus_t cublasLtHeuristicLutSerializeEntry(void *buf, size_t n, const void *e) { (void)buf; (void)n; (void)e; return CUBLAS_STATUS_NOT_SUPPORTED; }
+
+// Logger configuration is the one family where a no-op SUCCESS is correct: logging is optional
+// diagnostics, and failing a matmul because its log level was set would be absurd.
+cublasStatus_t cublasLtLoggerSetLevel(int l) { (void)l; return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtLoggerSetMask(int m) { (void)m; return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtLoggerForceDisable(void) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtLoggerOpenFile(const char *f) { (void)f; return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtLoggerSetFile(void *f) { (void)f; return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtLoggerSetCallback(void *cb) { (void)cb; return CUBLAS_STATUS_SUCCESS; }
+
+const char *cublasLtGetStatusName(cublasStatus_t s) { return cublasGetStatusString(s); }
+const char *cublasLtGetStatusString(cublasStatus_t s) { return cublasGetStatusString(s); }
+size_t cublasLtGetCudartVersion(void) { return 13010; }
+cublasStatus_t cublasLtGetProperty(int type, int *v) { (void)type; if (v) *v = 0; return CUBLAS_STATUS_NOT_SUPPORTED; }
+
+// One configuration object, shared (as the measurement shows) by construction and execution.
+static struct { int mode; int flags; unsigned char disabled; } g_env;
+
+void *cublasLtGetEnvironmentMode(void) { return &g_env; }
+cublasStatus_t cublasLtSetEnvironmentMode(const void *m) {
+    if (!m) return CUBLAS_STATUS_INVALID_VALUE;
+    memcpy(&g_env, m, sizeof g_env);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+// Context lifecycle and cache clearing: nothing to do, and doing nothing is the correct behaviour
+// for a library with no persistent device state of its own.
+cublasStatus_t cublasLtShutdownCtx(void) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtCtxInit(void) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtClearNvjetCache(void) { return CUBLAS_STATUS_SUCCESS; }
+
+// ---- descriptor kinds that were missing ----
+
+struct ocblas_lt_emu { uint32_t magic; int kind; int dtype; };
+cublasStatus_t cublasLtEmulationDescCreate(void **d, int kind, int dtype) {
+    if (!d) return CUBLAS_STATUS_INVALID_VALUE;
+    struct ocblas_lt_emu *x = (struct ocblas_lt_emu *)calloc(1, sizeof *x);
+    if (!x) return CUBLAS_STATUS_ALLOC_FAILED;
+    x->magic = LT_MAGIC; x->kind = kind; x->dtype = dtype;
+    *d = x;
+    return CUBLAS_STATUS_SUCCESS;
+}
+cublasStatus_t cublasLtEmulationDescDestroy(void *d) {
+    if (!ok_desc(d, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    ((struct ocblas_lt_emu *)d)->magic = 0; free(d); return CUBLAS_STATUS_SUCCESS;
+}
+cublasStatus_t cublasLtEmulationDescSetAttribute(void *d, int attr, const void *buf, size_t n) { (void)d; (void)attr; (void)buf; (void)n; return CUBLAS_STATUS_NOT_SUPPORTED; }
+cublasStatus_t cublasLtEmulationDescGetAttribute(void *d, int attr, void *buf, size_t n, size_t *w) { (void)d; (void)attr; (void)buf; (void)n; if (w) *w = 0; return CUBLAS_STATUS_NOT_SUPPORTED; }
+cublasStatus_t cublasLtEmulationDescInit_internal(void *d, int kind, int dtype) {
+    if (!ok_desc(d, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    struct ocblas_lt_emu *x = (struct ocblas_lt_emu *)d; x->kind = kind; x->dtype = dtype;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasLtGroupedMatrixLayoutCreate(cublasLtMatrixLayout_t *l, int dtype, int rows, int cols, int ld) {
+    if (!l) return CUBLAS_STATUS_INVALID_VALUE;
+    cublasLtMatrixLayout_t x = (cublasLtMatrixLayout_t)calloc(1, sizeof *x);
+    if (!x) return CUBLAS_STATUS_ALLOC_FAILED;
+    x->magic = LT_MAGIC; x->type = (cudaDataType)dtype;
+    x->rows = (uint64_t)rows; x->cols = (uint64_t)cols; x->ld = (int64_t)ld;
+    *l = x;
+    return CUBLAS_STATUS_SUCCESS;
+}
+cublasStatus_t cublasLtGroupedMatrixLayoutInit_internal(cublasLtMatrixLayout_t l, int dtype, int rows, int cols, int ld) {
+    if (!ok_desc(l, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    l->type = (cudaDataType)dtype; l->rows = (uint64_t)rows; l->cols = (uint64_t)cols; l->ld = (int64_t)ld;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+// Init_internal siblings, exported by the vendor and therefore by us.
+int cublasLtMatmulDescInit_internal(void *d, int scale, int compute, int epilogue) {
+    if (!ok_desc(d, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    struct ocblas_lt_desc *x = (struct ocblas_lt_desc *)d;
+    x->scale = (cudaDataType)scale; x->compute = (cublasComputeType_t)compute; x->epilogue = epilogue;
+    return CUBLAS_STATUS_SUCCESS;
+}
+int cublasLtMatrixLayoutInit_internal(cublasLtMatrixLayout_t l, int dtype, int rows, int cols, int ld) {
+    return cublasLtGroupedMatrixLayoutInit_internal(l, dtype, rows, cols, ld);
+}
+int cublasLtMatmulPreferenceInit_internal(void *p, size_t ws) {
+    if (!ok_desc(p, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    ((struct ocblas_lt_pref *)p)->max_workspace = ws;
+    return CUBLAS_STATUS_SUCCESS;
+}
+int cublasLtMatrixTransformDescInit_internal(void *d, int scale) { (void)d; (void)scale; return CUBLAS_STATUS_SUCCESS; }
+
+cublasStatus_t cublasLtMatmulPreferenceGetAttribute(cublasLtMatmulPreference_t p, int attr, void *buf, size_t n, size_t *w) {
+    (void)attr; (void)buf; (void)n;
+    if (!ok_desc(p, LT_MAGIC)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (w) *w = 0;
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+// ---- typed families ----
+
+#define LT_TYPED_ACC(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_ACC(cublasLtACCMatmul)
+cublasStatus_t cublasLtACCMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtACCMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtACCMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtACCMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtACCMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_BII(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_BII(cublasLtBIIMatmul)
+cublasStatus_t cublasLtBIIMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtBIIMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtBIIMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtBIIMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtBIIMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_BSB(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_BSB(cublasLtBSBMatmul)
+cublasStatus_t cublasLtBSBMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtBSBMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtBSBMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtBSBMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtBSBMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_BSS(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_BSS(cublasLtBSSMatmul)
+cublasStatus_t cublasLtBSSMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtBSSMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtBSSMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtBSSMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtBSSMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_CCC(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_CCC(cublasLtCCCMatmul)
+cublasStatus_t cublasLtCCCMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtCCCMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtCCCMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtCCCMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtCCCMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_DDD(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_DDD(cublasLtDDDMatmul)
+cublasStatus_t cublasLtDDDMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtDDDMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtDDDMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtDDDMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtDDDMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_HHH(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_HHH(cublasLtHHHMatmul)
+cublasStatus_t cublasLtHHHMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtHHHMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtHHHMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtHHHMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtHHHMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_HSH(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_HSH(cublasLtHSHMatmul)
+cublasStatus_t cublasLtHSHMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtHSHMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtHSHMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtHSHMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtHSHMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_HSS(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_HSS(cublasLtHSSMatmul)
+cublasStatus_t cublasLtHSSMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtHSSMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtHSSMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtHSSMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtHSSMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_KCC(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_KCC(cublasLtKCCMatmul)
+cublasStatus_t cublasLtKCCMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtKCCMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtKCCMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtKCCMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtKCCMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_KCK(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_KCK(cublasLtKCKMatmul)
+cublasStatus_t cublasLtKCKMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtKCKMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtKCKMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtKCKMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtKCKMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_SSS(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_SSS(cublasLtSSSMatmul)
+cublasStatus_t cublasLtSSSMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtSSSMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtSSSMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtSSSMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtSSSMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_TSS(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_TSS(cublasLtTSSMatmul)
+cublasStatus_t cublasLtTSSMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtTSSMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtTSSMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtTSSMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtTSSMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_TST(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_TST(cublasLtTSTMatmul)
+cublasStatus_t cublasLtTSTMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtTSTMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtTSTMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtTSTMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtTSTMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_VCC(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_VCC(cublasLtVCCMatmul)
+cublasStatus_t cublasLtVCCMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtVCCMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtVCCMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtVCCMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtVCCMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_VCV(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_VCV(cublasLtVCVMatmul)
+cublasStatus_t cublasLtVCVMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtVCVMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtVCVMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtVCVMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtVCVMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+#define LT_TYPED_ZZZ(NAME) \
+cublasStatus_t NAME(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al, \
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd, \
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd, \
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) { \
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+LT_TYPED_ZZZ(cublasLtZZZMatmul)
+cublasStatus_t cublasLtZZZMatmulAlgoCapGetAttribute(const void *a, int at, void *b, size_t n, size_t *w) { return lt_algo_cap_get_attribute(a, at, b, n, w); }
+cublasStatus_t cublasLtZZZMatmulAlgoCheck(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *C, cublasLtMatrixLayout_t Cd, const void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *res) { return lt_algo_check(h, d, A, Ad, B, Bd, C, Cd, D, Dd, algo, res); }
+cublasStatus_t cublasLtZZZMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t d,
+    cublasLtMatrixLayout_t Ad, cublasLtMatrixLayout_t Bd, cublasLtMatrixLayout_t Cd,
+    cublasLtMatrixLayout_t Dd, cublasLtMatmulPreference_t p, int req, void *res, int *ret) {
+    return cublasLtMatmulAlgoGetHeuristic(h, d, Ad, Bd, Cd, Dd, p, req, res, ret); }
+cublasStatus_t cublasLtZZZMatmulAlgoGetIds(cublasLtHandle_t h, void *ids, int req, int *w) { return lt_algo_get_ids(h, ids, req, w); }
+cublasStatus_t cublasLtZZZMatmulAlgoInit(cublasLtHandle_t h, void *a, int id, int ct, int sc, int at, int bt, int cdt, int dt, int ep) { return lt_algo_init(h, a, id, ct, sc, at, bt, cdt, dt, ep); }
+
+// ---- LegacyGemm typed entries: aliases of the generic path ----
+cublasStatus_t cublasLtLegacyGemmACC(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmBII(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmBSS(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmCCC(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmDDD(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmHHH(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmHSH(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmHSS(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmSSS(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmTSS(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmTST(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+cublasStatus_t cublasLtLegacyGemmZZZ(cublasLtHandle_t h, cublasLtMatmulDesc_t d, const void *al,
+    const void *A, cublasLtMatrixLayout_t Ad, const void *B, cublasLtMatrixLayout_t Bd,
+    const void *be, const void *C, cublasLtMatrixLayout_t Cd, void *D, cublasLtMatrixLayout_t Dd,
+    const void *algo, void *ws, size_t wsn, cudaStream_t st) {
+    return cublasLtMatmul(h, d, al, A, Ad, B, Bd, be, C, Cd, D, Dd, algo, ws, wsn, st); }
+
+// ---- cublas's dtype-keyed dispatch-table getters ----
+//
+// MEASURED (spec/re/libcublaslt-full.txt, cublasLt_for_cublas_SSS at 0xf63e80): each of these takes
+// NO argument, checks a guard byte, and on first use initialises a static structure whose address it
+// returns. So they are lazy table getters, not matmul entry points.
+//
+// We return NULL. A table of zeroed function pointers would be CALLED by the vendor's cublas and jump
+// into address 0; returning NULL is the only answer that cannot crash a caller. Our own cublas
+// implementation calls the Lt path directly and never asks for these.
+void *cublasLt_for_cublas_BII(void) { return NULL; }
+void *cublasLt_for_cublas_BSS(void) { return NULL; }
+void *cublasLt_for_cublas_DDD(void) { return NULL; }
+void *cublasLt_for_cublas_HHH(void) { return NULL; }
+void *cublasLt_for_cublas_HSH(void) { return NULL; }
+void *cublasLt_for_cublas_HSS(void) { return NULL; }
+void *cublasLt_for_cublas_SSS(void) { return NULL; }
+void *cublasLt_for_cublas_TSS(void) { return NULL; }
+void *cublasLt_for_cublas_TST(void) { return NULL; }
