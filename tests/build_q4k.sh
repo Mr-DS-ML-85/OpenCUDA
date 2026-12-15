@@ -7,9 +7,15 @@
 #   usage: tests/build_q4k.sh [arch]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-ARCH=${1:-${OC_ARCH:-sm_35}}
+# sm_35 is gone in CUDA 13.1; the default follows the local card.
+ARCH=${1:-${OC_ARCH:-sm_89}}
 RT=${OC_RT_DIR:-$ROOT/target/release}
-CXXBIN=${OC_CXXBIN:-g++-10}
+# Host compiler for nvcc's property probe. CUDA 13.1 rejects several host compilers and drops sm_35
+# entirely, so both are overridable and the default is whatever g++ actually exists.
+for c in ${OC_CXXBIN:-} g++ g++-15 g++-13; do
+    [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && { CXXBIN=$(command -v "$c"); break; }
+done
+CXXBIN=${CXXBIN:-g++}
 BUILD=${OC_BUILD:-/tmp/oc-q4k-build}
 mkdir -p "$BUILD"
 
