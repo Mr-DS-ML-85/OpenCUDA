@@ -48,49 +48,71 @@ impl ComputeType {
     }
 }
 
-/// The measured `0x40`-stride guard table (§4).
+/// The init-guard table (§4).
 ///
-/// Modelled explicitly so that "each API owns its own init bytes" is a type-level fact rather than a
-/// convention someone has to remember.
+/// **Offsets are stored, never computed.** The first version of this type multiplied an API index by a
+/// `0x40` stride, because the first two exports measured happened to be exactly `0x40` apart. A third
+/// (`cublasLtMatmul`) sat `0x1f8` from its neighbour and refuted it. A model that can only hold measured
+/// values cannot re-introduce that error.
 #[derive(Debug, Default)]
 pub struct GuardTable {
-    /// One entry per API, two guards each, `0x10` apart inside an entry and `0x40` between entries.
-    guards: Vec<ApiGuards>,
+    /// api index -> base offset, exactly as read from the binary.
+    offsets: std::collections::BTreeMap<usize, usize>,
+    /// api index -> initialised.
+    ready: std::collections::BTreeMap<usize, bool>,
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ApiGuards {
-    /// Guard at `base`, i.e. the one checked first.
-    pub primary: bool,
-    /// Guard `0x10` below `primary`.
-    pub secondary: bool,
-}
-
-/// Offsets relative to the guard region base, matching the measurement.
-pub const GUARD_STRIDE: usize = 0x40;
+/// The within-pair gap. This one **is** uniform: measured `0x10` on 3 of 3 exports.
 pub const GUARD_PAIR_GAP: usize = 0x10;
 
 impl GuardTable {
-    pub fn new(apis: usize) -> Self {
-        Self { guards: vec![ApiGuards::default(); apis] }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn ensure(&mut self, api: usize) -> &mut ApiGuards {
-        if api >= self.guards.len() {
-            self.guards.resize(api + 1, ApiGuards::default());
+    /// The three guard bases measured from `libcublasLt.so.13.2.1.1`.
+    ///
+    /// Offsets are relative to the guard region base `0x17a0a000` so they stay small and comparable.
+    pub const MEASURED: [(usize, usize); 3] = [
+        (0, 0xa50), // cublasLtMatmul           @0x17a0aa50
+        (1, 0xc48), // MatmulDescSetAttribute   @0x17a0ac48
+        (2, 0xc88), // MatmulDescCreate         @0x17a0ac88
+    ];
+
+    pub fn with_measured_offsets() -> Self {
+        let mut t = Self::default();
+        for (api, off) in Self::MEASURED {
+            t.offsets.insert(api, off);
         }
-        &mut self.guards[api]
+        t
     }
 
-    /// Address of a guard, so the modelled layout can be compared with the measured one.
-    pub fn offset_of(api: usize, secondary: bool) -> usize {
-        api * GUARD_STRIDE + if secondary { GUARD_PAIR_GAP } else { 0 }
+    pub fn set_offset(&mut self, api: usize, off: usize) {
+        self.offsets.insert(api, off);
     }
 
-    pub fn ready(&self, api: usize) -> bool {
-        self.guards.get(api).map(|g| g.primary && g.secondary).unwrap_or(false)
+    pub fn offset(&self, api: usize) -> Option<usize> {
+        self.offsets.get(&api).copied()
+    }
+
+    /// Offset of the secondary guard, `0x10` below the primary.
+    pub fn secondary_offset(&self, api: usize) -> Option<usize> {
+        self.offset(api).map(|o| o + GUARD_PAIR_GAP)
+    }
+
+    pub fn mark_ready(&mut self, api: usize) {
+        self.ready.insert(api, true);
+    }
+
+    pub fn is_ready(&self, api: usize) -> bool {
+        self.ready.get(&api).copied().unwrap_or(false)
     }
 }
+
+/// API indices used by this module.
+pub const API_MATMUL: usize = 0;
+pub const API_DESC_SET_ATTR: usize = 1;
+pub const API_DESC_CREATE: usize = 2;
 
 /// A `cublasLtMatmulDesc_t`.
 ///
@@ -122,7 +144,7 @@ pub struct LtContext {
 
 impl LtContext {
     pub fn new() -> Self {
-        Self { next: 0x1000, ..Default::default() }
+        Self { next: 0x1000, guards: GuardTable::with_measured_offsets(), ..Default::default() }
     }
 
     /// `cublasLtMatmulDescCreate(out, computeType, scaleType, epilogue)`.
@@ -134,7 +156,7 @@ impl LtContext {
     ) -> Result<u64, i32> {
         // Measured order: guards first, then the range check. Doing it the other way would report the
         // wrong failure for a call that arrives before initialisation.
-        if !self.guards.ready(0) {
+        if !self.guards.is_ready(API_DESC_CREATE) {
             return Err(CUBLAS_STATUS_INVALID_VALUE);
         }
         let Some(ct) = ComputeType::new(compute_type) else {
@@ -188,10 +210,8 @@ mod tests {
 
     fn ready_ctx() -> LtContext {
         let mut c = LtContext::new();
-        for api in 0..4 {
-            let g = c.guards.ensure(api);
-            g.primary = true;
-            g.secondary = true;
+        for api in [API_MATMUL, API_DESC_SET_ATTR, API_DESC_CREATE] {
+            c.guards.mark_ready(api);
         }
         c
     }
@@ -223,23 +243,36 @@ mod tests {
     }
 
     #[test]
-    fn guard_offsets_reproduce_the_measured_grid() {
-        // Measured: Create at 0x…ac88/0x…ac78, SetAttribute at 0x…ac48/0x…ac38.
-        assert_eq!(GuardTable::offset_of(0, false), 0x00);
-        assert_eq!(GuardTable::offset_of(0, true), 0x10);
-        assert_eq!(GuardTable::offset_of(1, true), 0x50);
-        // The step from Create's secondary to SetAttribute's primary is 0x40: 0x10 + 0x30.
-        assert_eq!(GuardTable::offset_of(1, false) - GuardTable::offset_of(0, false), 0x40);
+    fn guard_offsets_are_measured_not_computed() {
+        let t = GuardTable::with_measured_offsets();
+        assert_eq!(t.offset(API_MATMUL), Some(0xa50));
+        assert_eq!(t.offset(API_DESC_SET_ATTR), Some(0xc48));
+        assert_eq!(t.offset(API_DESC_CREATE), Some(0xc88));
+        // The pair gap is uniform, measured 3/3.
+        assert_eq!(t.secondary_offset(API_MATMUL), Some(0xa60));
+        assert_eq!(t.secondary_offset(API_DESC_CREATE), Some(0xc98));
+    }
+
+    #[test]
+    fn the_api_stride_is_not_uniform_and_the_old_model_would_have_been_wrong() {
+        // The first two exports measured are 0x40 apart, which tempted a stride of 0x40. The third is
+        // 0x1f8 from its neighbour, so a computed stride would point at the wrong bytes for it. This
+        // test exists so the wrong model cannot come back quietly.
+        let t = GuardTable::with_measured_offsets();
+        let d1 = t.offset(API_DESC_SET_ATTR).unwrap() - t.offset(API_MATMUL).unwrap();
+        let d2 = t.offset(API_DESC_CREATE).unwrap() - t.offset(API_DESC_SET_ATTR).unwrap();
+        assert_eq!(d1, 0x1f8);
+        assert_eq!(d2, 0x40);
+        assert_ne!(d1, d2);
+        assert_ne!(d1 % 0x40, 0, "0x1f8 is not a multiple of the tempting 0x40 stride");
     }
 
     #[test]
     fn guards_are_per_api_not_global() {
         let mut c = LtContext::new();
-        let g = c.guards.ensure(0);
-        g.primary = true;
-        g.secondary = true;
-        assert!(c.guards.ready(0));
-        assert!(!c.guards.ready(1), "api 1 must not inherit api 0's init state");
+        c.guards.mark_ready(API_DESC_CREATE);
+        assert!(c.guards.is_ready(API_DESC_CREATE));
+        assert!(!c.guards.is_ready(API_MATMUL), "api 1 must not inherit api 0's init state");
     }
 
     #[test]
@@ -274,5 +307,224 @@ mod tests {
         let mut c = ready_ctx();
         assert_eq!(c.matmul_desc_set_attribute(0xdead, 1, &[0]), CUBLAS_STATUS_INVALID_VALUE);
         assert_eq!(c.matmul_desc_destroy(0xdead), CUBLAS_STATUS_INVALID_VALUE);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// cublasLtMatmul — the entry modern llama.cpp actually calls (spec §7)
+// ---------------------------------------------------------------------------------------------
+
+/// `CUBLAS_STATUS_NOT_SUPPORTED` — returned when the request is well formed but we cannot execute it.
+pub const CUBLAS_STATUS_NOT_SUPPORTED: i32 = 15;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Order {
+    ColMajor,
+    RowMajor,
+}
+
+/// A `cublasLtMatrixLayout_t` as far as the measured ABI exposes it: the shape and the stride.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MatrixLayout {
+    pub rows: u64,
+    pub cols: u64,
+    pub ld: u64,
+    pub order: Order,
+}
+
+impl MatrixLayout {
+    pub fn col_major(rows: u64, cols: u64) -> Self {
+        Self { rows, cols, ld: rows, order: Order::ColMajor }
+    }
+    pub fn row_major(rows: u64, cols: u64) -> Self {
+        Self { rows, cols, ld: cols, order: Order::RowMajor }
+    }
+}
+
+/// The handle, with the **operational byte at `+0xb8`** the matmul checks (§7).
+///
+/// A handle can exist and still be unusable — that distinction is measured, not assumed, which is why
+/// it is a field here instead of collapsing "created" and "usable" into one boolean.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LtHandle {
+    pub operational: bool,
+}
+
+/// The four dimensions a matmul call implies, derived only from the layouts and the transpose flags.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MatmulShape {
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
+}
+
+/// Derive `(m, n, k)` from the A/B/D layouts.
+///
+/// The transpose flags are **not** read from the descriptor here: nothing measured decodes
+/// `cublasLtMatmulDesc` attributes, so they are passed in explicitly rather than guessed from an
+/// attribute id whose meaning we did not establish.
+pub fn shape(a: MatrixLayout, b: MatrixLayout, d: MatrixLayout, a_t: bool, b_t: bool) -> Option<MatmulShape> {
+    let m = if a_t { a.cols } else { a.rows };
+    let k = if a_t { a.rows } else { a.cols };
+    let kb = if b_t { b.cols } else { b.rows };
+    let n = if b_t { b.rows } else { b.cols };
+    if k != kb || k == 0 || m == 0 || n == 0 {
+        return None; // inner dimensions must agree
+    }
+    if d.rows != m || d.cols != n {
+        return None; // the output layout must match the product
+    }
+    Some(MatmulShape { m, n, k })
+}
+
+/// What `cublasLtMatmul` validated, in the measured order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MatmulOutcome {
+    Ready(MatmulShape),
+    Invalid,
+    /// Valid call, but this driver has no path to execute it.
+    NotSupported,
+}
+
+impl LtContext {
+    /// `cublasLtMatmul` without descriptors or a kernel behind it: runs the **measured validation
+    /// order** and stops.
+    ///
+    /// The order is the point. Guards are checked before the arguments (§7), a NULL handle and a
+    /// non-operational handle are both invalid, and the layouts are checked before anything is
+    /// dereferenced. A caller debugging its own misuse gets the same first failure the vendor gives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul(
+        &self,
+        handle: Option<LtHandle>,
+        compute_desc: Option<u64>,
+        alpha_present: bool,
+        a: Option<MatrixLayout>,
+        b: Option<MatrixLayout>,
+        d: Option<MatrixLayout>,
+        a_t: bool,
+        b_t: bool,
+    ) -> MatmulOutcome {
+        if !self.guards.is_ready(API_MATMUL) {
+            return MatmulOutcome::Invalid;
+        }
+        let Some(h) = handle else {
+            return MatmulOutcome::Invalid;
+        };
+        if !h.operational {
+            return MatmulOutcome::Invalid;
+        }
+        let Some(cd) = compute_desc else {
+            return MatmulOutcome::Invalid;
+        };
+        if self.desc(cd).is_none() {
+            return MatmulOutcome::Invalid;
+        }
+        if !alpha_present {
+            return MatmulOutcome::Invalid;
+        }
+        let (Some(la), Some(lb), Some(ld)) = (a, b, d) else {
+            return MatmulOutcome::Invalid;
+        };
+        match shape(la, lb, ld, a_t, b_t) {
+            Some(sh) => MatmulOutcome::Ready(sh),
+            None => MatmulOutcome::Invalid,
+        }
+    }
+}
+
+#[cfg(test)]
+mod matmul_tests {
+    use super::*;
+
+    fn ctx() -> (LtContext, u64) {
+        let mut c = LtContext::new();
+        c.guards.mark_ready(API_MATMUL);
+        c.guards.mark_ready(API_DESC_CREATE);
+        let h = c.matmul_desc_create(0x44, 0, 0).unwrap();
+        (c, h)
+    }
+
+    const OK: LtHandle = LtHandle { operational: true };
+
+    #[test]
+    fn shape_from_col_major_layouts() {
+        let a = MatrixLayout::col_major(64, 32); // m x k
+        let b = MatrixLayout::col_major(32, 16); // k x n
+        let d = MatrixLayout::col_major(64, 16); // m x n
+        let sh = shape(a, b, d, false, false).unwrap();
+        assert_eq!(sh, MatmulShape { m: 64, n: 16, k: 32 });
+    }
+
+    #[test]
+    fn inner_dimension_mismatch_is_rejected() {
+        let a = MatrixLayout::col_major(64, 32);
+        let b = MatrixLayout::col_major(33, 16); // k = 33 != 32
+        let d = MatrixLayout::col_major(64, 16);
+        assert!(shape(a, b, d, false, false).is_none());
+    }
+
+    #[test]
+    fn output_layout_must_match_the_product() {
+        let a = MatrixLayout::col_major(64, 32);
+        let b = MatrixLayout::col_major(32, 16);
+        let d = MatrixLayout::col_major(64, 15); // n mismatch
+        assert!(shape(a, b, d, false, false).is_none());
+    }
+
+    #[test]
+    fn transpose_swaps_the_derived_dimensions() {
+        let a = MatrixLayout::col_major(32, 64); // stored k x m, used transposed
+        let b = MatrixLayout::col_major(32, 16);
+        let d = MatrixLayout::col_major(64, 16);
+        let sh = shape(a, b, d, true, false).unwrap();
+        assert_eq!(sh, MatmulShape { m: 64, n: 16, k: 32 });
+    }
+
+    #[test]
+    fn a_non_operational_handle_is_rejected_even_when_it_exists() {
+        // Measured: byte at handle+0xb8. Existing is not the same as usable.
+        let (c, h) = ctx();
+        let a = MatrixLayout::col_major(8, 8);
+        let out = c.matmul(Some(LtHandle { operational: false }), Some(h), true, Some(a), Some(a), Some(a), false, false);
+        assert_eq!(out, MatmulOutcome::Invalid);
+    }
+
+    #[test]
+    fn guards_are_checked_before_arguments() {
+        // A perfectly valid call on an uninitialised runtime must fail, and fail as Invalid.
+        let (_, h) = ctx();
+        let mut c2 = LtContext::new(); // guards measured but not ready
+        let a = MatrixLayout::col_major(8, 8);
+        let out = c2.matmul(Some(OK), Some(h), true, Some(a), Some(a), Some(a), false, false);
+        assert_eq!(out, MatmulOutcome::Invalid);
+    }
+
+    #[test]
+    fn unknown_descriptor_handle_is_rejected() {
+        let (c, _) = ctx();
+        let a = MatrixLayout::col_major(8, 8);
+        let out = c.matmul(Some(OK), Some(0xdead), true, Some(a), Some(a), Some(a), false, false);
+        assert_eq!(out, MatmulOutcome::Invalid);
+    }
+
+    #[test]
+    fn missing_alpha_is_rejected() {
+        let (c, h) = ctx();
+        let a = MatrixLayout::col_major(8, 8);
+        let out = c.matmul(Some(OK), Some(h), false, Some(a), Some(a), Some(a), false, false);
+        assert_eq!(out, MatmulOutcome::Invalid);
+    }
+
+    #[test]
+    fn a_valid_call_reaches_ready_with_the_derived_shape() {
+        let (c, h) = ctx();
+        let a = MatrixLayout::col_major(64, 32);
+        let b = MatrixLayout::col_major(32, 16);
+        let d = MatrixLayout::col_major(64, 16);
+        match c.matmul(Some(OK), Some(h), true, Some(a), Some(b), Some(d), false, false) {
+            MatmulOutcome::Ready(sh) => assert_eq!(sh, MatmulShape { m: 64, n: 16, k: 32 }),
+            other => panic!("expected Ready, got {other:?}"),
+        }
     }
 }

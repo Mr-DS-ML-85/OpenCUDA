@@ -252,8 +252,8 @@ Written from `spec/re/libcuda*.md` only. **48 tests.** Every one of the 17 bindi
 | `ocudart-core` | 58 | `libcudart` |
 | `ocuda-core` | 48 | `libcuda`, all 17 entry points |
 | `occublas-core` | 23 | `libcublas` |
-| `occublas-core` (+ `lt.rs`) | 32 | `libcublasLt` descriptor core |
-| **total** | **139 Rust + 59 C** | four binaries, four crates, `deny(unsafe_code)` |
+| `occublas-core` (+ `lt.rs`) | 42 | `libcublasLt` descriptors + matmul entry |
+| **total** | **149 Rust + 59 C** | four binaries, four crates, `deny(unsafe_code)` |
 
 The 59 C assertions are the two `dlopen` contract tests: **27** for `libocuda`, **32** for
 `libocudart` native. They are separate from the Rust count because they test the *ABI*, not the rules.
@@ -300,8 +300,10 @@ validation order would drift apart; there is one.
 |---|---|
 | family split | descriptor **103**, other 28, utility 18, matmul 18, lifecycle 15, selection 5 |
 | `*Init_internal` functions | **6** — so 103 descriptor exports are not 103 implementations |
-| init-guard layout | per-API guards, **uniform `0x40` stride**, pair `0x10` apart |
+| init-guard layout | per-API guard pairs, gap **`0x10` (3/3)**; API stride is `0x1f8` then `0x40`, so **not uniform** |
 | `computeType` gate | validated to **64..79**, dispatched by a 16-entry jump table at `0x693cc58` |
+| `cublasLtMatmul` ABI | **16 args: 6 registers + 10 stack**; guards first, then null checks, then descriptors |
+| handle operational byte | **`+0xb8`** — a handle can exist and still be refused (§7) |
 | `MatmulDescCreate` size | 1136 bytes — a real body, not a forwarder |
 | `MatmulDescSetAttribute` | `(desc, attr, buf, size)` — 64 / 32 / 64 / 64 |
 
@@ -312,11 +314,17 @@ validation order would drift apart; there is one.
 | `libcudart` | per-handle state object, `.bss` flags at scattered offsets |
 | `libcublas` | two global guard bytes, then a global pointer |
 | `libcuda` | per-API bytes at compiler-chosen offsets, gaps 3,1,4,8,2,4,15,1,196,… |
-| `libcublasLt` | per-API guards on a **uniform `0x40` grid** |
+| `libcublasLt` | per-API guard **pairs** (gap `0x10`), offsets compiler-chosen — **not** a uniform grid (§4 correction) |
 
-`occublas-core/src/lt.rs` implements the measured parts: the guard grid, the unsigned `computeType`
-window (with a test proving `0x3f` is rejected rather than wrapping into the table), the range-check
-before-reject order, and opaque attribute storage. `cublasLtMatmul`'s body is **not** implemented.
+`occublas-core/src/lt.rs` implements the measured parts: the measured-offset guard table, the unsigned
+`computeType` window (with a test proving `0x3f` is rejected rather than wrapping into the table), the
+range-check-before-reject order, opaque attribute storage, and the `cublasLtMatmul` **validation order**
+with `(m, n, k)` derived from the layouts. Actual matmul execution is **not** wired: `MatmulOutcome`
+has a `NotSupported` variant for a request that is well formed but unexecutable.
+
+A correction is recorded in `spec/re/libcublaslt.md` §4: the "uniform `0x40` guard stride" I first wrote
+came from **two** data points. A third (`cublasLtMatmul`, `0x1f8` from its neighbour) refuted it, and the
+model now stores measured offsets only, with a test that fails if a computed stride is reintroduced.
 
 ## What is next, with cost
 
