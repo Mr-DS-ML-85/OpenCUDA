@@ -285,7 +285,8 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 | `libocudart` native | ✅ 46 `cuda*` exports, 0 NVIDIA linkage | contract test, 32 assertions |
 | `cudaGetDeviceProperties` | ✅ layout proven identical | `sizeof` 1008/1008, 41 offsets equal |
 | `cudaMemGetInfo` | ✅ real accounting | 1 MiB alloc moved free by exactly 1048576 B |
-| kernel submission | ⛔ **refused by design** | `oc_submit_stub.c` → `CUDA_ERROR_NOT_SUPPORTED` |
+| kernel submission | ✅ **executes** via the announced shim | `tests/libocuda_run.sh`: 0 of 256 wrong, `0.000e+00` |
+| no-executor path | ⛔ **refuses, never fakes** | returns `801`; a fake success gave 256/256 wrong results |
 
 `libocuda/ocuda_abi.c` is a **symbol table, not an implementation**: every name forwards into
 `ocuda-core` (Rust), where the rules and their spec citations live. Two copies of the 999 default or the

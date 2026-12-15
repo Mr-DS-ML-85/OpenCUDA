@@ -53,7 +53,35 @@ bash tests/pipeline_test.sh
 
 **Acceptance:** `bash tests/lt_surface_test.sh` → `missing 0`. ✅
 
-## Step 4 — Execute with no NVIDIA user-space  ⛔ BLOCKED ON HARDWARE
+## Step 4a — `libocuda` EXECUTES (via the announced shim)  ✅ DONE
+
+`libocuda` used to answer every submission with `CUDA_ERROR_NOT_SUPPORTED`. That was honest but useless:
+nothing could run. It now has a real execution backend, chosen once at `cuInit` and **printed**:
+
+```bash
+bash tests/libocuda_run.sh
+# [1/5] cuInit   backend: shim (open-furylibcuda -> vendor kernel driver)
+# [3/5] cuModuleLoadData (PTX 709 bytes)
+# [4/5] cuLaunchKernel
+# [5/5] 0 of 256 wrong, worst error 0.000e+00
+# PASS
+```
+
+So the driver API works: allocate, upload, load our PTX, launch, read back, verified against a CPU
+reference.
+
+Three defects were found by making it execute, and all three were the same class — **reporting success
+without doing the work**:
+
+| defect | symptom | fix |
+|---|---|---|
+| no backend, yet `cuModuleLoadData` returned 0 | a module handle that cannot run | no executor ⇒ `801`, never a fake handle |
+| no backend, yet `cuLaunchKernel` returned 0 | launch "succeeded", results 256/256 wrong | no executor ⇒ `801` |
+| `ocModuleLoad` bound as returning a pointer | **segfault** | bound in its real out-param form |
+
+The contract test now pins the refusal (`801` when no executor) instead of the old fake success.
+
+## Step 4b — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
 
 The code side is ready: `libocuda` + `libocudart` build with **0 NVIDIA linkage** and pass contract
 tests. What is missing is a kernel driver that accepts our submissions:

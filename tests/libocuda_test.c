@@ -98,12 +98,14 @@ int main(void) {
 
     printf("\n-- module path --\n");
     void *mod = NULL;
-    ck("cuModuleLoadData(empty)", mload(&mod, NULL), 200);
+    ck("cuModuleLoadData(NULL image)", mload(&mod, NULL), 200);
     const char img[] = "oc-image";
-    ck("cuModuleLoadData", mload(&mod, img), 0);
+    /* No executor configured in this build => 801, and NOT 0. A module handle that cannot run would
+     * make the first launch look successful while producing nothing. */
+    ck("cuModuleLoadData (no executor -> 801)", mload(&mod, img), 801);
     void *fn = NULL;
-    ck("cuModuleGetFunction", gfn(&fn, mod, "kernel"), 0);
-    ck("cuModuleGetFunction(bad mod)", gfn(&fn, (void*)0xdead, "k"), 400);
+    ck("cuModuleGetFunction (no executor -> 801)", gfn(&fn, mod, "kernel"), 801);
+    if (fn != NULL) { printf("  FAIL no function handle produced\n"); fails++; } else printf("  ok   no function handle produced\n");
 
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
