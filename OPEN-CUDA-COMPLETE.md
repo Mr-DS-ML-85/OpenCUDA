@@ -106,7 +106,27 @@ as *"nvdriver (0xda escape negotiated; execution not wired)"* and `ocuda_exec_re
 submission still refuses instead of pretending. That is the honest state until the channel-side wiring
 lands in nvdriver.
 
-## Step 4c — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
+## Step 4c — Kernel-side submission sequencer  ✅ DONE (order-tested, not hardware-tested)
+
+The nvdriver patch now contains a submission sequencer with injected side effects:
+
+```rust
+pub fn submit(io: &mut dyn OcSubmit, req: &Request, kick: &Kick, offset: u64) -> Result<u32, OcError>
+```
+
+Rules, each with a test: validate **before** any write; doorbell **only after** the words land; a failed
+write is **not** followed by a ring; a probe never reaches a pushbuffer. The recording mock asserts the
+order is `["write", "ring"]` and that a rejected request leaves the recorder **empty**.
+
+```
+cargo test --lib opencuda      17 passed; 0 failed; 3050 filtered out
+git apply --check              applies cleanly (462 insertions, 3 files)
+```
+
+What remains is the wiring, not the logic: a concrete `OcSubmit` that writes to a real channel's
+pushbuffer mapping and rings the real doorbell. That needs a GPU running `nvidia_rs.ko`.
+
+## Step 4d — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
 
 The code side is ready: `libocuda` + `libocudart` build with **0 NVIDIA linkage** and pass contract
 tests. What is missing is a kernel driver that accepts our submissions:

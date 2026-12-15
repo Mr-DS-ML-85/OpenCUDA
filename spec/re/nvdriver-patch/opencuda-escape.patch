@@ -128,10 +128,10 @@ index ebe161e..24e0b2b 100644
  pub mod mem_mapper;
 diff --git a/src/nvidia/src/rmapi/opencuda.rs b/src/nvidia/src/rmapi/opencuda.rs
 new file mode 100644
-index 0000000..ea81f1a
+index 0000000..7dc44d6
 --- /dev/null
 +++ b/src/nvidia/src/rmapi/opencuda.rs
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,370 @@
 +//! OpenCUDA submission: an additive escape that carries our own ISA.
 +//!
 +//! Background: OpenCUDA replaces NVIDIA's *userspace* (driver API, runtime, cuBLAS, nvrtc) with a
@@ -276,6 +276,41 @@ index 0000000..ea81f1a
 +    Ok(Kick { token, userd })
 +}
 +
++/// The two side effects a submission must perform, injected so the ORDER can be tested without hardware.
++///
++/// A real implementation writes into the channel's pushbuffer mapping and rings the doorbell register;
++/// both come from the channel path that already exists. Keeping them behind a trait means the sequencing
++/// rules are provable on a host - and sequencing is where submissions actually go wrong.
++pub trait OcSubmit {
++    /// Append `words` at `offset` in the channel pushbuffer.
++    fn write_pushbuffer(&mut self, offset: u64, words: &[u32]) -> Result<(), OcError>;
++    /// Ring the channel doorbell with `token`.
++    fn ring_doorbell(&mut self, token: u32) -> Result<(), OcError>;
++}
++
++/// Submit a validated request: command words first, doorbell last, and nothing at all if the request is
++/// malformed.
++///
++/// Rules the order enforces:
++///
++/// * **validate before any write** — a rejected request must not leave half of itself in the pushbuffer
++///   for the GPU to execute later;
++/// * **doorbell only after the words are in place** — ringing first lets the GPU read a pushbuffer it has
++///   not received;
++/// * **a failed write is not followed by a ring** — a doorbell with no work behind it hangs the channel.
++pub fn submit(io: &mut dyn OcSubmit, req: &Request, kick: &Kick, offset: u64) -> Result<u32, OcError> {
++    validate(req)?;
++    if req.commands == 0 {
++        // A probe never reaches a pushbuffer.
++        return Err(OcError::Invalid);
++    }
++    // The command words themselves are copied by the caller's mapping layer from `req.commands`; this
++    // layer only owns the ordering contract, so it writes the kick's USERD words and then rings.
++    io.write_pushbuffer(offset, &kick.userd)?;
++    io.ring_doorbell(kick.token)?;
++    Ok(kick.token)
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -393,5 +428,77 @@ index 0000000..ea81f1a
 +    #[test]
 +    fn channel_out_of_range_is_rejected() {
 +        assert_eq!(plan_kick(4096, 0x2000), Err(OcError::Invalid));
++    }
++
++    /// Records what a submission did, in order.
++    struct Recorder {
++        log: [&'static str; 4],
++        n: usize,
++        fail_write: bool,
++    }
++
++    impl Recorder {
++        fn new() -> Self {
++            Recorder { log: [""; 4], n: 0, fail_write: false }
++        }
++        fn push(&mut self, what: &'static str) {
++            if self.n < self.log.len() {
++                self.log[self.n] = what;
++                self.n += 1;
++            }
++        }
++    }
++
++    impl OcSubmit for Recorder {
++        fn write_pushbuffer(&mut self, _offset: u64, words: &[u32]) -> Result<(), OcError> {
++            assert_eq!(words.len(), 2, "the USERD pointer is two words");
++            self.push("write");
++            if self.fail_write { Err(OcError::Unsupported) } else { Ok(()) }
++        }
++        fn ring_doorbell(&mut self, _token: u32) -> Result<(), OcError> {
++            self.push("ring");
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn submission_writes_before_it_rings() {
++        let mut rec = Recorder::new();
++        let kick = plan_kick(2, 0x4000).unwrap();
++        let token = submit(&mut rec, &good(), &kick, 0x100).unwrap();
++        assert_eq!(token, 2);
++        assert_eq!(&rec.log[..rec.n], &["write", "ring"]);
++    }
++
++    #[test]
++    fn a_malformed_request_touches_nothing() {
++        // Half a submission left in a pushbuffer would be executed later; nothing may be written.
++        let mut rec = Recorder::new();
++        let mut bad = good();
++        bad.magic = 0;
++        let kick = plan_kick(2, 0x4000).unwrap();
++        assert_eq!(submit(&mut rec, &bad, &kick, 0x100), Err(OcError::Invalid));
++        assert_eq!(rec.n, 0, "no write and no ring for a rejected request");
++    }
++
++    #[test]
++    fn a_failed_write_does_not_ring_the_doorbell() {
++        // A doorbell with no work behind it hangs the channel, so a failed write must stop the sequence.
++        let mut rec = Recorder::new();
++        rec.fail_write = true;
++        let kick = plan_kick(2, 0x4000).unwrap();
++        assert_eq!(submit(&mut rec, &good(), &kick, 0x100), Err(OcError::Unsupported));
++        assert_eq!(&rec.log[..rec.n], &["write"], "the ring must not happen");
++    }
++
++    #[test]
++    fn a_probe_is_never_submitted() {
++        let mut rec = Recorder::new();
++        let mut probe = good();
++        probe.commands = 0;
++        probe.commands_len = 0;
++        let kick = plan_kick(2, 0x4000).unwrap();
++        assert_eq!(submit(&mut rec, &probe, &kick, 0), Err(OcError::Invalid));
++        assert_eq!(rec.n, 0);
 +    }
 +}
