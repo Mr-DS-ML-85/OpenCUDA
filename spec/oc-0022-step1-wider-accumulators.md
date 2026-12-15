@@ -502,3 +502,45 @@ The XOR swizzle. With a 64-float stride, threads whose columns differ by 4 colli
 (`8 * 64 mod 32 == 0`), a 2-way shared-memory conflict on the B reads. cuBLAS removes it by permuting the
 shared address with XOR of the k index — the `LOP3.LUT` count (46) in its SASS is the evidence. That is the
 next measurable step and the last one identified by RE.
+
+## 17. The bank conflict, and a retraction
+
+The measured conflict is not a guess. A warp is 32 threads spread over 8 `tx` values (4 warps of the
+128-thread block), and each thread issues a 16-byte shared load. 8 threads × 16 B = **128 B = exactly one
+bank cycle**, so the eight addresses must cover eight distinct 16-byte groups.
+
+| B mapping | groups per warp load | conflict |
+|---|---|---|
+| columns `8tx .. 8tx+7` (before) | `2tx` → {0,2,4,6} | **2-way** |
+| columns `4tx .. 4tx+3` and `4tx+32 .. 4tx+35` | `tx` → {0..7} | **none** |
+
+The second mapping is the change. It keeps 8 columns (and 64 accumulators) per thread; it only moves the
+second vector 32 columns away instead of 4. The epilogue uses the *same* mapping, which is the part that
+would fail silently if the two disagreed.
+
+### The retraction
+
+The first measurement of this change said **3550 GFLOP/s against 6934** and I started writing "a 2×
+regression, probably register spills". Then re-measuring the *unchanged* baseline gave **3117**. The GPU was
+at 100 % utilisation by an unrelated process throughout (`sublayernet` python, ~2 GB), so every absolute
+number in that window was fiction — including the baseline I was comparing against.
+
+Measured instead by **paired sampling**, which cancels slow load drift because both kernels see the same
+conditions seconds apart:
+
+| pair | A: old mapping | B: conflict-free |
+|---|---|---|
+| 1 | 3307.2 | 3745.9 |
+| 2 | 3286.2 | 3739.0 |
+| 3 | 3286.4 | 3693.8 |
+
+B wins 3/3 by ~13 %. The absolute values are ~half the clean-GPU figure (6934) because the card was
+contended — and that is stated rather than hidden.
+
+### The rules this session produced, in the order they were learned
+
+1. **Never report a timing from one run** (§15: a "6 % regression" that was +18 %).
+2. **Never compare against a baseline measured at a different time.** Check `nvidia-smi` first; if the card is
+   busy, pair the runs or say nothing (§17).
+3. Correct the record publicly. The 6934 in §16 is a clean-GPU number and stands; the 3550/3117 pair does not
+   exist as evidence and is retracted in writing rather than quietly overwritten.

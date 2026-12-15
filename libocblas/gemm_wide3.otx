@@ -155,7 +155,7 @@
   mul.u32 ty, 8 -> lt
   add.u32 lt, tx -> lt
   mul.u32 ty, 8 -> ty8
-  mul.u32 tx, 8 -> tx8
+  mul.u32 tx, 4 -> tx8
   ctaid.y -> g
   mul.u32 g, 128 -> g
   add.u32 g, 0 -> idx
@@ -403,7 +403,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -549,7 +549,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -695,7 +695,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -841,7 +841,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -987,7 +987,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1133,7 +1133,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1279,7 +1279,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1425,7 +1425,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1663,7 +1663,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1809,7 +1809,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -1955,7 +1955,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2101,7 +2101,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2247,7 +2247,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2393,7 +2393,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2539,7 +2539,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2685,7 +2685,7 @@
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b0, b1, b2, b3
-  add.u32 n1, four -> n1
+  add.u32 n1, thr -> n1
   mul.wide n1, 4 -> off
   add.ptr sb, off -> pb
   ld.shared.v4 pb -> b4, b5, b6, b7
@@ -2994,7 +2994,7 @@
   add.ptr C, off -> pb
   st.global.v4 pb, a4, a5, a6, a7
   add.u32 c0, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
+  add.u32 tmp, 32 -> tmp
   mul.u32 tmp, ldc -> tmp
   add.u32 tmp, idx -> tmp
   add.u32 tmp, ty8 -> tmp
@@ -3038,7 +3038,7 @@
   add.ptr C, off -> pb
   st.global.v4 pb, a4, a5, a6, a7
   add.u32 c0, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
+  add.u32 tmp, 33 -> tmp
   mul.u32 tmp, ldc -> tmp
   add.u32 tmp, idx -> tmp
   add.u32 tmp, ty8 -> tmp
@@ -3082,7 +3082,7 @@
   add.ptr C, off -> pb
   st.global.v4 pb, a4, a5, a6, a7
   add.u32 c0, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
+  add.u32 tmp, 34 -> tmp
   mul.u32 tmp, ldc -> tmp
   add.u32 tmp, idx -> tmp
   add.u32 tmp, ty8 -> tmp
@@ -3126,7 +3126,7 @@
   add.ptr C, off -> pb
   st.global.v4 pb, a4, a5, a6, a7
   add.u32 c0, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
+  add.u32 tmp, 35 -> tmp
   mul.u32 tmp, ldc -> tmp
   add.u32 tmp, idx -> tmp
   add.u32 tmp, ty8 -> tmp

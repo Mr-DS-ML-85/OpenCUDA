@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""oc_gemm_wide3 - 128x64 tile, k-block 8, TWO-STAGE double buffering.
+"""oc_gemm_wide3 - 128x64 tile, k-block 8, two-stage double buffering, conflict-free B mapping.
+
+THE B MAPPING (spec/oc-0022 section 17). A warp issues 8 threads x 16 B = 128 B = exactly one bank cycle,
+so its eight addresses must cover eight DISTINCT 16 B groups. Owning columns 8tx..8tx+7 gives groups 2tx -
+four distinct, a 2-way conflict. Owning 4tx..4tx+3 and 4tx+32..4tx+35 gives groups tx - all eight.
+Paired A/B on identical conditions, three runs each: 3746/3739/3694 vs 3307/3286/3286 GFLOP/s, +13%.
 
 This is the last structural parameter copied from the vendor measurement in
 `spec/re/libcublas-gemm-kernels.md`:
@@ -116,11 +121,11 @@ def compute():
         e("add.u32 n1, four -> n1")
         e("mul.wide n1, 4 -> off"); e("add.ptr sa, off -> pa")
         e("ld.shared.v4 pa -> a4, a5, a6, a7")
-        e("add.u32 bbas, %d -> n1" % (k * PB))            # + k*64 within the B stage
-        e("add.u32 n1, tx8 -> n1")
+        e("add.u32 bbas, %d -> n1" % (k * PB))
+        e("add.u32 n1, tx8 -> n1")                        # columns 4tx .. 4tx+3
         e("mul.wide n1, 4 -> off"); e("add.ptr sb, off -> pb")
         e("ld.shared.v4 pb -> b0, b1, b2, b3")
-        e("add.u32 n1, four -> n1")
+        e("add.u32 n1, thr -> n1")                        # + 32: columns 4tx+32 .. 4tx+35
         e("mul.wide n1, 4 -> off"); e("add.ptr sb, off -> pb")
         e("ld.shared.v4 pb -> b4, b5, b6, b7")
         for r in range(AC):
@@ -134,7 +139,7 @@ def body():
     e("zero.f32 -> zero")
     e("tid.x -> tx"); e("tid.y -> ty")
     e("mul.u32 ty, 8 -> lt"); e("add.u32 lt, tx -> lt")
-    e("mul.u32 ty, 8 -> ty8"); e("mul.u32 tx, 8 -> tx8")
+    e("mul.u32 ty, 8 -> ty8"); e("mul.u32 tx, 4 -> tx8")   # tx8 = tx*4: conflict-free B map
     e("ctaid.y -> g"); e("mul.u32 g, 128 -> g"); e("add.u32 g, 0 -> idx")
     e("ctaid.x -> g"); e("mul.u32 g, 64 -> g"); e("add.u32 g, 0 -> c0")
     for i in range(AC):
@@ -162,7 +167,8 @@ def body():
     compute()
     # ---- epilogue: 8 contiguous rows per column, two 128-bit accesses each ----
     for c in range(AC):
-        e("add.u32 c0, tx8 -> tmp"); e("add.u32 tmp, %d -> tmp" % c)
+        # column mapping must match the accumulate exactly: 4tx+c, then 4tx+32+(c-4)
+        e("add.u32 c0, tx8 -> tmp"); e("add.u32 tmp, %d -> tmp" % (c if c < 4 else 32 + c - 4))
         e("mul.u32 tmp, ldc -> tmp"); e("add.u32 tmp, idx -> tmp"); e("add.u32 tmp, ty8 -> tmp")
         e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pb")
         e("ld.global.v4 pb -> a0, a1, a2, a3")
