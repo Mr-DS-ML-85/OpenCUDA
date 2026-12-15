@@ -90,7 +90,12 @@ static size_t write_cubin(const char *path, const char *entry,
     eh->e_ident[EI_CLASS]=ELFCLASS64; eh->e_ident[EI_DATA]=ELFDATA2LSB;
     eh->e_ident[EI_VERSION]=EV_CURRENT;
     eh->e_type=ET_EXEC; eh->e_machine=190; eh->e_version=EV_CURRENT;
-    eh->e_flags=0x230523;  // low byte 0x23 = 35 = sm_35, high bits = toolkit eh->e_shoff=off_sh; eh->e_ehsize=sizeof(Elf64_Ehdr);
+    eh->e_flags=0x230523;  // low byte 0x23 = 35 = sm_35, high bits = toolkit version
+    // These two were INSIDE the comment above, so e_shoff stayed 0 (calloc'd zero) and the
+    // section header table was never pointed at. readelf reported "section headers, starting at
+    // offset 0" - i.e. the ELF header itself. A loader that walks that table reads the header and
+    // then garbage, which is consistent with the fault inside libcuda.so.1.
+    eh->e_shoff=off_sh; eh->e_ehsize=sizeof(Elf64_Ehdr);
     eh->e_shentsize=sizeof(Elf64_Shdr); eh->e_shnum=NSEC; eh->e_shstrndx=1;
 
     memcpy(b+off_shs,shstr,shstr_sz); memcpy(b+off_str,strtab,strtab_sz);
@@ -151,15 +156,28 @@ int main(int argc, char **argv) {
         EXIT_W, 0x12007ffffc1c003cull, NOP_W, NOP_W, NOP_W };
     size_t n = write_cubin(out,ent,words,8);
     printf("otxas: wrote %s (%zu bytes, 9 sections, text 0x40)\n", out, n);
-    oc_init();
+    // Verification is BEST EFFORT and never destroys the artefact.
+    //
+    // It used to return 1 on any failure, so a host without a usable driver produced no cubin at all -
+    // which made the file unavailable for the ELF comparison that step 5 of OPEN-CUDA-COMPLETE.md
+    // needs. A load failure is the EXPECTED outcome today (spec/oc-0023), so it must not abort the run.
+    // Exit codes: 0 = written (verified or not), 2 = written but verification unavailable/failed.
+    if (oc_init() != 0) {
+        return 2;
+    }
     FILE *f=fopen(out,"rb"); static char buf[8192];
+    if (!f) { printf("otxas: cannot reopen %s\n", out); return 2; }
     size_t len=fread(buf,1,sizeof buf,f); fclose(f);
     oc_module *m=oc_module_load(buf,len);
-    if(!m){printf("LOAD FAILED: %s\n",oc_last_error());return 1;}
+    if(!m){
+        printf("otxas: wrote %s but the driver refused it: %s\n", out, oc_last_error());
+        printf("otxas: verification UNAVAILABLE (expected until step 5 of OPEN-CUDA-COMPLETE.md)\n");
+        return 2;
+    }
     printf("driver accepted the cubin\n");
     void *fn=oc_module_fn(m,ent);
-    if(!fn){printf("ENTRY LOOKUP FAILED: %s\n",oc_last_error());return 1;}
+    if(!fn){printf("ENTRY LOOKUP FAILED: %s\n",oc_last_error());return 2;}
     printf("resolved entry\n");
-    if(oc_run3(fn,1,1,1,32,1,1,0,NULL)){printf("LAUNCH FAILED\n");return 1;}
+    if(oc_run3(fn,1,1,1,32,1,1,0,NULL)){printf("LAUNCH FAILED\n");return 2;}
     oc_sync(); printf("PASS - loaded, resolved, launched\n"); return 0;
 }

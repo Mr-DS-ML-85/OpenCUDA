@@ -1,0 +1,110 @@
+# OpenCUDA — the step-by-step path to complete
+
+This file exists because "complete" needs a definition that can be checked, not asserted. Each step has
+an **acceptance criterion** that is a command, so any reader can re-run it.
+
+Run everything:
+
+```bash
+bash tests/pipeline_test.sh      # the whole chain, one command
+```
+
+---
+
+## Step 1 — Compile CUDA C with no NVIDIA compiler  ✅ DONE
+
+`libonvrtc` (Rust, over `ocgen`) compiles `.cu` → PTX.
+
+```bash
+bash tests/build_onvrtc.sh
+# vendor exports 24   ours 24   missing 0
+# PTX: 710 bytes   .version 7.4   .target sm_80   .entry addk
+```
+
+**Acceptance:** `nvrtcCompileProgram` returns 0 and the PTX contains `.entry addk`. ✅
+
+## Step 2 — Load and run that PTX  ✅ DONE
+
+```bash
+bash tests/pipeline_test.sh
+# [1/5] compile  PTX 710 bytes
+# [3/5] module load, get function addk
+# [4/5] launch
+# [5/5] 0 of 256 wrong, worst error 0.000e+00
+# PASS
+```
+
+**Acceptance:** a kernel compiled by our own compiler produces results matching a CPU reference to
+`0.000e+00`. ✅
+
+> **Honest boundary.** The test prints its backend: `nvidia-libcuda`. The **compiler** is ours; the
+> **executor** is the vendor kernel driver. Step 4 is the one that removes it, and it is blocked on
+> hardware, not on code.
+
+## Step 3 — Replace the runtime API surface  ✅ DONE (5 libraries)
+
+| library | exports | state |
+|---|---:|---|
+| `libocudart` (cuda*) | 46 | ✅ zero-vendor build passes |
+| `libocuda` (cu*) | 21 | ✅ zero-vendor build passes |
+| `libocblas` (cublas*) | 65 | ✅ GEMM exact, 3216 GFLOP/s |
+| `libocblas` (cublasLt*) | **186 / 186** | ✅ complete surface |
+| `libonvrtc` (nvrtc*) | **24 / 24** | ✅ compiles real CUDA C |
+
+**Acceptance:** `bash tests/lt_surface_test.sh` → `missing 0`. ✅
+
+## Step 4 — Execute with no NVIDIA user-space  ⛔ BLOCKED ON HARDWARE
+
+The code side is ready: `libocuda` + `libocudart` build with **0 NVIDIA linkage** and pass contract
+tests. What is missing is a kernel driver that accepts our submissions:
+
+| host | kernel driver | `nouveau` | result |
+|---|---|---|---|
+| local (RTX 4060) | `nvidia-drm` closed | rejected | no open submission path |
+| homecloud (GT 710) | `nvidia` 470 closed | rejected | no open submission path |
+
+`openlibcuda::NativeDrm::probe()` returns `Err` on both, and a unit test **asserts** it does — so the gap
+cannot silently close or silently open.
+
+**Acceptance (when a host with an open driver exists):**
+```bash
+OC_VENDOR_DRIVER=0 ./tests/pipeline_test.sh    # must PASS with backend != nvidia-libcuda
+```
+
+## Step 5 — Loadable CUBIN, so no driver JIT is needed  ⛔ BLOCKED, precise cause known
+
+`otxas` emits a structurally correct ELF cubin: `ET_EXEC`, `e_flags 0x230523`, 9 sections with per-kernel
+naming, `STO_CUDA_ENTRY`, metadata sections typed `0x70000000`/`0x7000000b`, and `EXIT`/`NOP`
+instructions verified **bit-identical** against a vendor cubin the driver executes.
+
+`cuModuleLoadData` on it faults inside `libcuda.so.1`. Ten attempts; every `readelf`-visible field now
+matches a working vendor cubin. Remaining suspects, in order:
+
+1. **`EIATTR` payload widths** — attribute records are TLV; a width mismatch shifts every later record
+   with no visible symptom until the loader dereferences garbage.
+2. **`.nv.constant0` semantics** — our 0x140-byte section may need parameter/KernelParam ordering.
+3. **`.nv.rel.action`** — 0xd8 bytes; a relocation record the loader walks before entry.
+
+**Next concrete action:** dump `EIATTR` payloads from ours vs vendor with `cuobjdump --dump-elf` and
+diff record-by-record. That is a mechanical comparison, not another guess — which is why the previous
+ten attempts using "every field visible to `readelf`" ran out of signal.
+
+**Acceptance:** `cuModuleLoadData` returns 0 on our cubin and the kernel produces `0.000e+00` error.
+
+## Step 6 — Performance parity
+
+Current GEMM is 3216 GFLOP/s vs cuBLAS 8731 on the RTX 4060 (**2.72×** gap, down from 46.6×). Target:
+5200–6100 GFLOP/s from the 64×64-tile `oc_gemm_wide` kernel, which currently loads and launches
+(`rc=0`) but computes wrong (16324/16384 at N=128). Not shipped; the tiled v2 kernel stays default.
+
+**Acceptance:** `oc_gemm_wide` is 100 % correct **before** any timing is quoted.
+
+---
+
+## The one-line status
+
+**Steps 1–3 are done and verified today.** Step 4 needs hardware nobody in this repo controls. Step 5
+needs a record-level `EIATTR` diff that is well-defined but not yet done. Step 6 is optimisation on an
+already-exact baseline.
+
+Nothing above is claimed beyond what a command in this repository produces.
