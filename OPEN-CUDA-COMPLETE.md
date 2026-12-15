@@ -123,8 +123,12 @@ cargo test --lib opencuda      17 passed; 0 failed; 3050 filtered out
 git apply --check              applies cleanly (462 insertions, 3 files)
 ```
 
-What remains is the wiring, not the logic: a concrete `OcSubmit` that writes to a real channel's
-pushbuffer mapping and rings the real doorbell. That needs a GPU running `nvidia_rs.ko`.
+The concrete submitter now exists: `UserdSubmit` writes the USERD pointer words at `base + 0` / `base + 4`
+and the doorbell at `base + fifo::USERD_GP_PUT` (**`0x8c`**), with a recording mock asserting the exact
+addresses and values, and an unaligned base rounded down rather than trusted.
+
+What remains is the **adapter**: something that supplies a real `MemWrite` over the channel's USERD page.
+That is the driver's existing mapping code, and verifying it needs a GPU running `nvidia_rs.ko`.
 
 ## Step 4d — Execute with no NVIDIA kernel code  ⛔ BLOCKED ON HARDWARE
 

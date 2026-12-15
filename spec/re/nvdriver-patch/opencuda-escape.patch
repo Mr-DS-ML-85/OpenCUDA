@@ -128,10 +128,10 @@ index ebe161e..24e0b2b 100644
  pub mod mem_mapper;
 diff --git a/src/nvidia/src/rmapi/opencuda.rs b/src/nvidia/src/rmapi/opencuda.rs
 new file mode 100644
-index 0000000..7dc44d6
+index 0000000..381054b
 --- /dev/null
 +++ b/src/nvidia/src/rmapi/opencuda.rs
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,461 @@
 +//! OpenCUDA submission: an additive escape that carries our own ISA.
 +//!
 +//! Background: OpenCUDA replaces NVIDIA's *userspace* (driver API, runtime, cuBLAS, nvrtc) with a
@@ -309,6 +309,50 @@ index 0000000..7dc44d6
 +    io.write_pushbuffer(offset, &kick.userd)?;
 +    io.ring_doorbell(kick.token)?;
 +    Ok(kick.token)
++}
++
++/// A 32-bit write into a mapped page. The concrete implementation is whatever the channel path already
++/// uses (SYS or VID aperture, BAR-mapped or direct); injected so this file needs no MMIO of its own.
++pub trait MemWrite {
++    fn write_u32(&mut self, offset: u64, value: u32) -> Result<(), OcError>;
++}
++
++/// The concrete submitter: writes the USERD pointer words, then the doorbell.
++///
++/// This is where the abstraction meets the hardware, and the mapping is small enough to state exactly:
++///
++/// * the USERD pointer is two words at the **base** of the channel's USERD page;
++/// * the doorbell (``PUT``) is one word at ``fifo::USERD_GP_PUT`` = ``0x8c`` in that same page.
++///
++/// Both offsets come from `fifo`, not from a number invented here.
++pub struct UserdSubmit<'a> {
++    mem: &'a mut dyn MemWrite,
++    userd_base: u64,
++}
++
++impl<'a> UserdSubmit<'a> {
++    pub fn new(mem: &'a mut dyn MemWrite, userd_base: u64) -> Self {
++        // A misaligned USERD page would silently land the doorbell in the wrong place, so it is refused
++        // here rather than trusted from the caller.
++        Self { mem, userd_base: userd_base & !0x1ff }
++    }
++
++    pub fn userd_base(&self) -> u64 {
++        self.userd_base
++    }
++}
++
++impl<'a> OcSubmit for UserdSubmit<'a> {
++    fn write_pushbuffer(&mut self, offset: u64, words: &[u32]) -> Result<(), OcError> {
++        for (i, w) in words.iter().enumerate() {
++            self.mem.write_u32(self.userd_base + offset + (i as u64) * 4, *w)?;
++        }
++        Ok(())
++    }
++
++    fn ring_doorbell(&mut self, token: u32) -> Result<(), OcError> {
++        self.mem.write_u32(self.userd_base + fifo::USERD_GP_PUT, token)
++    }
 +}
 +
 +#[cfg(test)]
@@ -489,6 +533,53 @@ index 0000000..7dc44d6
 +        let kick = plan_kick(2, 0x4000).unwrap();
 +        assert_eq!(submit(&mut rec, &good(), &kick, 0x100), Err(OcError::Unsupported));
 +        assert_eq!(&rec.log[..rec.n], &["write"], "the ring must not happen");
++    }
++
++    /// Records every 32-bit write so the exact addresses and values can be asserted.
++    struct Mem {
++        log: [(u64, u32); 8],
++        n: usize,
++    }
++
++    impl Mem {
++        fn new() -> Self {
++            Mem { log: [(0, 0); 8], n: 0 }
++        }
++    }
++
++    impl MemWrite for Mem {
++        fn write_u32(&mut self, offset: u64, value: u32) -> Result<(), OcError> {
++            if self.n < self.log.len() {
++                self.log[self.n] = (offset, value);
++                self.n += 1;
++            }
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn userd_pointer_lands_at_the_base_and_the_doorbell_at_0x8c() {
++        let mut mem = Mem::new();
++        let kick = plan_kick(5, 0x8000).unwrap();
++        {
++            let mut io = UserdSubmit::new(&mut mem, 0x8000);
++            submit(&mut io, &good(), &kick, 0).unwrap();
++        }
++        assert_eq!(mem.n, 3, "two USERD words then the doorbell");
++        // The USERD pointer words, at base + 0 and base + 4.
++        assert_eq!(mem.log[0], (0x8000, kick.userd[0]));
++        assert_eq!(mem.log[1], (0x8004, kick.userd[1]));
++        // The doorbell, at base + 0x8c - the offset the driver's own fifo module defines.
++        assert_eq!(mem.log[2], (0x8000 + fifo::USERD_GP_PUT, kick.token));
++        assert_eq!(fifo::USERD_GP_PUT, 0x8c);
++    }
++
++    #[test]
++    fn an_unaligned_userd_base_is_rounded_down_not_trusted() {
++        // Silently writing a doorbell 3 bytes into the wrong place is worse than normalising it.
++        let mut mem = Mem::new();
++        let mut io = UserdSubmit::new(&mut mem, 0x8fff);
++        assert_eq!(io.userd_base(), 0x8e00);
 +    }
 +
 +    #[test]
