@@ -288,6 +288,7 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 | `0xda` escape client | ✅ **protocol proven** against a mock kernel (19 assertions) |
 | kernel submission | ✅ **executes** via the announced shim | `tests/libocuda_run.sh`: 0 of 256 wrong, `0.000e+00` |
 | real GEMM through our driver API | ✅ **verified** | `tests/libocuda_gemm.sh`: 0 of 4096 wrong, `0.0000e+00` |
+| `oc_gemm_wide` (64x64 tile) | ✅ **exact** | 0 wrong at 64/128/256/512; **3430 GFLOP/s vs 2880 (v2)**, same harness |
 | no-executor path | ⛔ **refuses, never fakes** | returns `801`; a fake success gave 256/256 wrong results |
 
 `libocuda/ocuda_abi.c` is a **symbol table, not an implementation**: every name forwards into

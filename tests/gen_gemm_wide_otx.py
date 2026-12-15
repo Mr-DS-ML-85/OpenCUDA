@@ -17,6 +17,7 @@ def regs():
          ".reg cidx u32", ".reg roff u32", ".reg idx u32", ".reg tmp u32",
          ".reg one u32", ".reg four u32", ".reg s64 u32", ".reg r16 u32",
          ".reg ty8 u32", ".reg tx8 u32", ".reg thr u32", ".reg kk2 u32",
+         ".reg it u32", ".reg kn u32", ".reg c0 u32",
          ".reg sa u64", ".reg sb u64", ".reg pa u64", ".reg pb u64", ".reg off u64",
          ".reg a0 f32"]
     o += [f".reg a{i} f32" for i in range(1, AC)]
@@ -33,14 +34,26 @@ def body():
     e("mul.u32 ty, 8 -> lt"); e("add.u32 lt, tx -> lt")
     e("mul.u32 ty, 8 -> ty8"); e("mul.u32 tx, 8 -> tx8")
     # row0/col0 folded into ns/idx inside the fills; keep as ty8/tx8 + ctaid
-    e("ctaid.y -> g"); e("mul.u32 g, 64 -> g"); e("add.u32 g, ty8 -> idx")  # row0
+    # THE FIX (spec/oc-0022 section 9): the A-fill row base is the tile's absolute row0 =
+    # ctaid.y*64. It must NOT include ty8: the group index g already selects the row quad
+    # (roff = (g&15)*4), so mixing in ty8 double-counted the thread and left rows 32..63
+    # never written, while other rows were written by four different threads.
+    e("ctaid.y -> g"); e("mul.u32 g, 64 -> g"); e("add.u32 g, 0 -> idx")  # row0
+    # c0 = the tile's absolute column base. Without it every x-block read B from tile 0, so the
+    # first tile was right and every other one was a copy of it. (spec/oc-0022 section 9)
+    e("ctaid.x -> g"); e("mul.u32 g, 64 -> g"); e("add.u32 g, 0 -> c0")      # col base
     e("ctaid.x -> g"); e("mul.u32 g, 64 -> g"); e("add.u32 g, tx8 -> tmp")  # col0
     for i in range(AC):
         for j in range(AC):
             e(f"zero.f32 -> acc{i}{j}")
     e("shared.addr As -> sa"); e("shared.addr Bs -> sb")
-    e("set.imm 0 -> cidx")            # k0
-    e("label kloop"); e("cmp.ge cidx, k -> p"); e("branch.if p, kdone")
+    # A COUNTED loop (iteration vs k-block count) rather than "offset vs k". The previous form ran
+    # the body exactly once and then stopped, which read as an exact answer for the first k-block
+    # and nothing after it - the most expensive kind of wrong (spec/oc-0022 section 9).
+    e("shr.u32 k, 5 -> kn")           # k-blocks; k is a multiple of 32 under the shape gate
+    e("set.imm 0 -> cidx")            # k0 offset
+    e("set.imm 0 -> it")              # iteration
+    e("label kloop"); e("cmp.ge it, kn -> p"); e("branch.if p, kdone")
     # ---- fill As[k][row]: 512 v4-groups, 8 per thread ----
     e("set.imm 0 -> gi")
     e("label fa")
@@ -57,6 +70,10 @@ def body():
     e("mul.wide g, 4 -> off"); e("add.ptr A, off -> pa")
     e("ld.global.v4 pa -> a0, a1, a2, a3")
     e("label ska")
+    # THE FIX: As is [k][row] with the row ABSOLUTE within the tile (0..63), and the
+    # accumulate reads As[kk][ty8 + r]. The store therefore needs idx (= ctaid.y*64 + ty8),
+    # not just roff - without it every thread in a row band wrote the same rows and the
+    # last writer won. (spec/oc-0022 section 9)
     e("mul.u32 tmp, %d -> g" % PAD_A); e("add.u32 g, roff -> g")
     e("mul.wide g, 4 -> off"); e("add.ptr sa, off -> pa")
     for i in range(4):
@@ -76,7 +93,7 @@ def body():
         e(f"zero.f32 -> a{i}")
     e("add.u32 cidx, roff -> kk2")
     e("cmp.ge kk2, k -> p2"); e("branch.if p2, skb")
-    e("mul.u32 tmp, ldb -> g"); e("add.u32 g, kk2 -> g")
+    e("add.u32 tmp, c0 -> g"); e("mul.u32 g, ldb -> g"); e("add.u32 g, kk2 -> g")
     e("mul.wide g, 4 -> off"); e("add.ptr B, off -> pb")
     e("ld.global.v4 pb -> a0, a1, a2, a3")
     e("label skb")
@@ -93,9 +110,13 @@ def body():
     e("set.imm 0 -> g")                                     # g = kk
     e("label acc")
     e("cmp.ge g, thr -> p"); e("branch.if p, accd")
-    e("mul.u32 g, %d -> idx" % PAD_A)
+    # Scratch must NOT be idx: idx is the A-fill row base (ctaid.y*64) and the accumulate runs
+    # BEFORE the next iteration's fill. Using it here meant every iteration after the first saw
+    # idx = 31*65, failed the row bounds check, and filled the tile with zeros - so the loop ran
+    # kn times and still contributed only the first k-block. (spec/oc-0022 section 9)
+    e("mul.u32 g, %d -> kk2" % PAD_A)
     for r in range(AC):
-        e("add.u32 idx, ty8 -> tmp")
+        e("add.u32 kk2, ty8 -> tmp")
         if r:
             e(f"add.u32 tmp, {r} -> tmp")
         e("mul.wide tmp, 4 -> off"); e("add.ptr sa, off -> pa")
@@ -113,7 +134,7 @@ def body():
     e("add.u32 g, one -> g"); e("branch acc")
     e("label accd")
     e("bar.sync")
-    e("add.u32 cidx, thr -> cidx")
+    e("add.u32 it, one -> it"); e("add.u32 cidx, thr -> cidx")
     e("branch kloop")
     e("label kdone")
     # ---- store ----

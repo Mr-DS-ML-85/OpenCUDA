@@ -145,3 +145,67 @@ Debug order for the next session, by elimination, using the same method that wor
    so every shared access must stay scalar.
 2. Only then check the accumulate reads.
 3. The store recomputes `ctaid` per cell and is the most likely place a first draft is wrong.
+
+## 9. It is exact now — four bugs, found in this order
+
+Status: **`oc_gemm_wide` is exact.** 0 of 4096 / 16384 / 65536 / 262144 wrong at 64 / 128 / 256 / 512,
+worst error `0.0000e+00` in every case, and **3430 GFLOP/s vs 2880 for the 32x32 kernel** at 1024³ on the
+same harness (1.15–1.23x).
+
+The method that worked is the one section 8 prescribed, plus one thing section 8 did not: when a tile dump
+says "wrong", ask **where the wrong value came from** rather than only that it is wrong. Mapping each
+observed value back to the cell it belongs to turned "1724 cells wrong" into "row 32 holds row 40's data",
+which names the bug exactly.
+
+### Bug 1 — the A-tile fill stored to the wrong row (and left 44 % of the tile empty)
+
+`As` is `[k][row]` with the row **absolute within the tile** (0..63), and the accumulate reads
+`As[kk][ty8 + r]`. The store used `roff` alone, where `roff = (g & 15) * 4` is derived from the flat group
+index, so every thread in a row band wrote the same rows and the last writer won.
+
+Measured signature: `As[0][32]` held `A[0][40]`, and 897 of 1724 wrong cells had **never been written at
+all** (they were zero).
+
+### Bug 2 — the A-fill row base double-counted the thread
+
+`idx` was `ctaid.y * 64 + ty8`. The group index already selects the row quad, so adding `ty8` shifted every
+load by the thread's own row. With the store bug fixed this showed up as rows 32..63 still empty.
+
+The fill's row base must be `ctaid.y * 64` **alone** — exactly what the B fill already did correctly, which
+is why the A and B fills disagreed while looking symmetric.
+
+### Bug 3 — the accumulate clobbered `idx`, which the next iteration's fill depended on
+
+The accumulate is `mul.u32 g, PAD_A -> idx`, overwriting the A-fill row base. It runs **before** the next
+iteration's fill, so from the second k-block onward `idx` was `31 * 65 = 2015`, the row bounds check
+`idx + roff >= m` was true for every group, and the tile filled with **zeros**.
+
+This is the crux of the "loop runs but contributes nothing" symptom, and it is why the counter probe
+mattered: `kn=2, it=2, cidx=64` proved the loop ran twice. The loop was never the problem.
+
+### Bug 4 — the B fill ignored the tile's column base
+
+`col` was tile-relative and the load used `col * ldb`, with no `ctaid.x * 64`. Every x-block therefore read
+B from tile 0: the first tile was right and the rest were copies of it. That is why one tile (64x64) was
+exact and 128 was exactly half wrong.
+
+### Two measurement bugs, and the rule they produced
+
+1. The tile harness compared against `B[k * N + c]`. In column-major, element `(k, col)` is at
+   `col * ldb + k`. The transposed reference made a **correct** B fill look 1812-of-2048 wrong, and sent
+   the investigation after a bug that did not exist. A reference is part of the apparatus and needs the
+   same care as the kernel.
+2. The first benchmark timed each launch individually and reported **1 970 000 GFLOP/s** — it was
+   measuring submission, not execution. This shim's narrow copies return before the kernel retires, so
+   only a copy issued *after a whole batch* is guaranteed to wait. Benchmark = N launches + 1 read-back,
+   divided by N.
+
+### The tests that now exist
+
+```bash
+bash tests/gemm_wide_tile.sh     # dumps the shared tiles: "fills are correct" / "FILL STAGE IS WRONG"
+bash tests/gemm_wide_test.sh     # one size, exact answer
+bash tests/bench_wide.c          # both kernels, batch timing, same harness
+```
+`gemm_wide_tile.sh` is the first thing to run when the product is wrong, because it splits the kernel into
+"the tiles" and "everything after the tiles" in one command. Both bugs 1 and 4 were found by it.
