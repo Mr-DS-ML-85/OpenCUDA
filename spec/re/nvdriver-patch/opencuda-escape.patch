@@ -1,0 +1,94 @@
+--- /tmp/rmapi_base.c	2026-12-15 12:50:05.482115246 +0600
++++ kernel-open/nvidia/rmapi_node.c	2026-12-15 12:50:05.497036726 +0600
+@@ -584,6 +584,24 @@
+ #define NV_RS_ESC_QUERY_DEVICE_INTR 0xd5
+ #define NV_RS_ESC_SET_NUMA_STATUS 0xd8
+ #define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
++/* OpenCUDA: an additive escape for our own ISA. 0xda is the first value after the
++ * highest escape this driver already uses, so no existing ioctl number moves. */
++#define NV_RS_ESC_OPENCUDA 0xda
++#define NV_RS_OPENCUDA_MAGIC 0x4143554fu   /* "OUCA" little-endian */
++#define NV_RS_OPENCUDA_VERSION 1u
++#define NV_RS_OPENCUDA_MAX_CMDS (1u << 20)
++
++/* Parameter block. Deliberately a plain struct with fixed widths: this is a user/kernel
++ * boundary and must not depend on Rust layout. */
++struct nv_rs_opencuda_submit {
++    u32 magic;
++    u32 version;
++    u64 commands;       /* user pointer to command words derived from .otx */
++    u32 commands_len;   /* bytes */
++    u32 flags;          /* bit0: commands are .otx ISA words (else opaque) */
++    u32 status;         /* out: 0 or an errno-style code */
++    u32 reserved;
++};
+ #define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
+ struct nv_rs_file_map_record {
+     u64 owner;
+@@ -9105,6 +9123,42 @@
+     return 0;
+ }
+ 
++/*
++ * OpenCUDA submission entry.
++ *
++ * The container is validated here, in kernel context, before any word can reach a pushbuffer: a bad
++ * length or magic must be refused at the boundary rather than discovered by the GPU. Execution is NOT
++ * wired yet, and this returns -EOPNOTSUPP for a well-formed request instead of 0 - reporting success
++ * for work that never ran would let userspace read stale memory.
++ *
++ * The legacy NVIDIA path is untouched: this function is reached only for NV_RS_ESC_OPENCUDA, and the
++ * intercept below happens before nv_rs_plan(), so no RM escape can observe it.
++ */
++static int nv_rs_rmapi_opencuda(struct nv_rs_rmapi_file *context, u8 *top, size_t size)
++{
++    struct nv_rs_opencuda_submit *req = (struct nv_rs_opencuda_submit *)top;
++
++    (void)context;
++    if (size < sizeof(*req))
++        return -EINVAL;
++    if (req->magic != NV_RS_OPENCUDA_MAGIC) {
++        req->status = EINVAL;
++        return -EINVAL;
++    }
++    if (req->version != NV_RS_OPENCUDA_VERSION) {
++        /* A version we do not know is not a version we can interpret. */
++        req->status = ENOSYS;
++        return -EOPNOTSUPP;
++    }
++    if (req->commands == 0 || req->commands_len == 0 ||
++        req->commands_len > NV_RS_OPENCUDA_MAX_CMDS) {
++        req->status = EINVAL;
++        return -EINVAL;
++    }
++    req->status = ENOSYS;
++    return -EOPNOTSUPP;
++}
++
+ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
+ {
+     struct nv_rs_rmapi_file *context = file->private_data;
+@@ -9137,6 +9191,23 @@
+     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
+     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
+ 
++    /*
++     * OpenCUDA intercept. Kept ABOVE nv_rs_plan() on purpose: the RM planner validates escape sizes
++     * for the RM escape set, and feeding it an escape it does not know would be an error path of a
++     * different subsystem. Handling ours first keeps both paths independent.
++     */
++    if (command == NV_RS_ESC_OPENCUDA) {
++        struct nv_rs_opencuda_submit ocuda;
++        int oc_rc;
++
++        if (copy_from_user(&ocuda, (void __user *)argument, sizeof(ocuda)))
++            return -EFAULT;
++        oc_rc = nv_rs_rmapi_opencuda(context, (u8 *)&ocuda, sizeof(ocuda));
++        if (copy_to_user((void __user *)argument, &ocuda, sizeof(ocuda)))
++            return -EFAULT;
++        return oc_rc;
++    }
++
+     result = nv_rs_plan(command, argument, NULL, &request);
+     if (result == 1) {
+         if (copy_from_user(&xfer, (void __user *)argument, sizeof(xfer)))
