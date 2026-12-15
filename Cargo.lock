@@ -35,5 +35,12 @@ name = "ocudart-core"
 version = "0.1.0"
 
 [[package]]
+name = "onvrtc"
+version = "0.1.0"
+dependencies = [
+ "ocgen",
+]
+
+[[package]]
 name = "open-furylibcuda"
 version = "0.1.0"

@@ -286,6 +286,7 @@ opencuda/
 ├── ocuda-core/              Rust: entry protocol, abi, state, device, memory, module, context, capi
 ├── ocudart-core/            Rust: memcpy, capture, gate, handle, event, launch, lifecycle, capi
 ├── occublas-core/           Rust: context, stream, sgemm, dispatch, lt (cublasLt descriptors)
+├── onvrtc/                  Rust cdylib: clean-room libnvrtc, 24 exports, compiles via ocgen
 ├── ocring/       356 lines   user-space submission ring, 32-byte commands
 ├── ocbench/      403 lines   behavioural specs: launch costs, persistent dispatch
 ├── ocdrm/        196 lines   direct DRM UAPI probe (read-only)
@@ -311,6 +312,7 @@ opencuda/
 | M12 `cudaGetDeviceProperties` | ✅ **done** — layout identical to NVIDIA's (1008 B, 41 offsets) |
 | M13 real memory accounting | ✅ **done** — `cudaMemGetInfo` free is a subtraction, verified to the byte |
 | M14 `libcublasLt` | ✅ **RE complete + implemented** — **186/186 exports** (17 typed codes x 6, 12 LegacyGemm, 9 `_for_cublas_` table getters, 63 generic); `cublasLtMatmul` validates in the measured order with real GEMM behind it |
+| M15 `libonvrtc` — runtime `.cu` compilation | ✅ **done** — 24/24 exports, compiles real C++-free CUDA C to PTX with **our own compiler**; `.version 7.4 / .target sm_80 / .entry addk` verified |
 
 ### M0 + M3 in action
 

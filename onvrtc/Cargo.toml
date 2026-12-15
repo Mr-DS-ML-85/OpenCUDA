@@ -1,0 +1,11 @@
+[package]
+name = "onvrtc"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room libnvrtc: compiles .cu with OpenCUDA's own compiler, no NVIDIA"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ocgen = { path = "../ocgen" }

@@ -402,3 +402,44 @@ lt_device_scalar_test       PASS, worst error 0.000e+00
 `tests/lt_surface_test.sh` is a regression guard: it compares our exports against
 `spec/re/libcublaslt-full.txt`, so it works with no CUDA installation and fails loudly if a symbol is
 ever dropped. A missing symbol is a load-time break, not a call-time error.
+
+## `libnvrtc` — RE complete, implemented as a facade over our own compiler (binary #5)
+
+`114 175 856 B`, sha256 `f0ca45d23836e802…`, **26 exports (24 `nvrtc*`)** — and every one of them sits
+inside ~90 KB (`0xbf8c00`–`0xc0d8a0`). The other 114 MB is fatbin payload. Notes in
+`spec/re/libnvrtc.md`.
+
+| finding | measurement |
+|---|---|
+| init state | **one** process-wide byte `0x6f46b20` — a 4th distinct design across 4 libraries |
+| NULL argument | **3** (`NVRTC_ERROR_INVALID_INPUT`), measured on both handle and out-pointer |
+| `nvrtcVersion` | hard-coded `13` / `1` |
+| program object | `std::string` members **`0x20` apart**: PTX `+0x90`/`+0x98`, CUBIN `+0xb0`/`+0xb8`, log `+0x110`/`+0x118` |
+| reported size | **length + 1** — the measured `add $0x1` leaves room for the NUL |
+| largest export | `nvrtcAddNameExpression`, 53 872 B (name-expression parsing) |
+
+### Implementation: `onvrtc` (Rust cdylib)
+
+nvrtc's job is "turn CUDA C into PTX at runtime", and this project already has a compiler that does it.
+So `libonvrtc` is a **facade over `ocgen`** (`cu::compile` → `otx::to_ptx`), not a second implementation:
+
+```
+vendor exports 24   ours 24 (+ nvrtc_backend_name)   missing 0
+NVIDIA linkage 0
+tests/build_onvrtc.sh   PASS (15 assertions)
+```
+
+Real output from the test — a genuine kernel, compiled with no NVIDIA tooling:
+
+```
+nvrtcCompileProgram -> 0
+PTX: 710 bytes
+  .version 7.4
+  .target sm_80
+  .entry addk   <- the kernel name
+```
+
+**Refused, not faked:** `nvrtcGetCUBIN*` / `LTOIR*` / `OptiXIR*` return `NOT_SUPPORTED`, because our
+cubin writer is documented as not loadable (`spec/oc-0023`). Handing back bytes the driver cannot use
+would be worse than an error. PCH heap sizing and the flow callback are accepted and ignored — they are
+cache/progress hints, and our compile is a single step with no progress to report.

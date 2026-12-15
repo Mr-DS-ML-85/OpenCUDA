@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "onvrtc",
     "occublas-core",
     "ocuda-core",
     "ocudart-core",
