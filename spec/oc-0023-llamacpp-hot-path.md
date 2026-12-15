@@ -69,3 +69,36 @@ Two host facts broke this script before it would run at all, and both are now de
 2. Port that kernel to `.otx` so the decode path ships in `libocblas` without `nvcc`, as every other kernel
    in the container already does.
 3. Target: 200+ GB/s, i.e. ~0.05 ms for a 4096² matvec instead of 2.4 ms.
+
+## Correction: the numbers in this document were measured on a contended card
+
+Everything above was taken while `nvidia-smi` reported **100 % utilisation** from an unrelated process
+(`sublayernet` python, ~2 GB). That is the third time this session that a measurement was contaminated by
+that job, and this time it invalidates the central claim:
+
+* **`3.89 GB/s` is not established.** Under contention this card also reported 3117 GFLOP/s for an SGEMM
+  kernel that measures 7976 when idle — a factor of 2.5 — so a contended 3.89 GB/s says nothing about the
+  uncontended figure.
+* **The "reduction dominates" diagnosis is therefore also unproven.** It was a plausible reading of
+  14 µs per block, taken from a timing that may have been waiting on another process.
+* The **warp-per-row rewrite is still correct** — `q4k_gemv_test` passes, worst relative error 1.400e-06,
+  the decode body is unchanged, and it removes 8 barriers and 8× the blocks. What is *unmeasured* is whether
+  it is faster. Under contention it made no difference (3.97 / 3.37 / 3.92 vs 3.86 GB/s), and that
+  comparison cannot distinguish "no effect" from "both throttled".
+
+It ships as the default because it is verified correct and structurally better, with `OC_Q4K_OLD=1` to
+restore the block-per-row kernel in the same process. **Do not cite a Q4_K performance number from this
+document until it is re-measured idle.**
+
+## `tests/measure_guard.sh` exists because of this
+
+```
+tests/measure_guard.sh /tmp/ocblas_bench 1024 50
+== conditions: 2% utilisation, 4 compute apps ==
+   ...the benchmark output...
+== after: 3% utilisation ==
+clean measurement
+```
+
+It prints utilisation and the competing processes before and after the run, and exits 2 with a warning if the
+card was busy. A number without its conditions is not a measurement.
