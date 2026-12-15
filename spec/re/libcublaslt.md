@@ -210,3 +210,48 @@ MatmulDescInit_internal(desc /*rdi*/, scaleType /*rsi*/, computeType /*edx*/, ep
 `computeType` is in **`edx`** here, while `cublasLtMatmulDescCreate` receives it in **`esi`**. Same
 values, different register — worth recording because a naive "the internal takes the same arguments"
 assumption would read the wrong one.
+
+## §9 — the guard layout, settled: uniform **per family**, not globally
+
+Third revision of the same question, each from a wider measurement. Pooling all 94 guard-reading exports
+gave gaps of `0x20`×40, `0x40`×17, `0x60`×17, `0x28`×16 — which looks like "no pattern". Splitting by
+family shows the pattern was there all along:
+
+| family | exports | inter-API stride |
+|---|---:|---|
+| generic | 43 | **`0x20` × 39** |
+| typed `Algo*` | 34 | **`0x40` × 17**, `0x88` × 16 |
+| typed `Matmul` | 17 | **`0xc8` × 16** |
+
+And the typed `Matmul` **code** layout is uniform too: `0x1a00` × 15, `0x19e0` × 1.
+
+So the init-guard region is **family-grouped with a per-family uniform stride**. Pooling families made it
+look random; pooling three points made it look linear. Both were artefacts of the sample, in opposite
+directions:
+
+| measurement | claim made | why it was wrong |
+|---|---|---|
+| 2 exports | "uniform `0x40`" | two points describe a line |
+| 3 exports | "not uniform, compiler-chosen" | three points from *different* families |
+| **94 exports, grouped** | **uniform per family + `0x10` pair gap** | fits all 94 |
+
+The stable facts, 94 of 94: two guard bytes per API, pair gap `0x10`. The stride depends on the family.
+
+## §10 — the 17 type codes carry no dtype gate in code
+
+All 17 `cublasLt<TYPE>Matmul` bodies are **exactly 688 bytes**, and no small immediate appears in any of
+them. They are not byte-identical (17 distinct hashes, ±55 differing bytes), but the differences are
+**rip-relative displacement bytes only** — each loads its own guard pair and global slot:
+
+```
+cublasLtHHHMatmul 0xf48f90   guards 0x17a0ae48
+cublasLtSSSMatmul 0xf4c390   guards 0x17a0afd8
+cublasLtZZZMatmul 0xf52b90   guards 0x17a0b2f8
+...                            exactly 0xc8 apart
+```
+
+**Consequence:** the letter→datatype mapping is **not encoded as a comparison anywhere in the typed
+bodies**. The suffix selects which per-code guard/global pair is used and which code path follows; it
+does not gate on `layout->type`. That is why the clean-room typed entries are thin aliases that leave the
+dtype decision to the layouts and the dispatcher — the measurement says the vendor does the same, and
+that a separate letter→type table would have been an invention.

@@ -361,11 +361,18 @@ A byte-scan of the first 64 bytes of all 186 exports:
 |---|---|
 | exports reading two guard bytes | **94** |
 | within-pair gap | **`-0x10` on 94 of 94** |
-| API-to-API gap distribution | `0x20` x40, `0x40` x17, `0x60` x17, `0x28` x16 |
+| inter-API stride, **per family** | generic `0x20`x39 · typed `Algo*` `0x40`x17 · typed `Matmul` `0xc8`x16 |
+| typed `Matmul` code stride | `0x1a00` x15, `0x19e0` x1 |
 
-So the pair gap is uniform and the **inter-API stride is not** — gaps of `0x20`, `0x28`, `0x40`, `0x60`
-all appear. That is the final answer to the question two earlier notes got wrong twice (§4 correction),
-and it now rests on 94 measurements rather than 2 or 3.
+So the pair gap is uniform, and the inter-API stride is **uniform per family** (`0x20` generic, `0x40`
+typed `Algo*`, `0xc8` typed `Matmul`) while differing between families. Pooling families made it look
+random; two points made it look globally uniform. Both were sampling artefacts, and the third, grouped
+measurement fits all 94 (spec §9).
+
+**The 17 type codes carry no dtype gate in code** (spec §10): all 17 bodies are 688 bytes with no small
+immediate, differing only in rip-relative displacements that point at their own guard pair. The
+letter→type mapping is not a comparison anywhere, which is why our typed entries are thin aliases that
+leave the dtype to the layouts. A separate letter→type table would have been an invention.
 
 ### `_for_cublas_<TYPE>` — what they actually are
 
