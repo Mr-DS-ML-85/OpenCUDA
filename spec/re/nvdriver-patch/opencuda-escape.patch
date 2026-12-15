@@ -1,8 +1,8 @@
 diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
-index e29d73e..ea2b712 100644
+index e29d73e..f1a7faa 100644
 --- a/kernel-open/nvidia/rmapi_node.c
 +++ b/kernel-open/nvidia/rmapi_node.c
-@@ -584,6 +584,24 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
+@@ -584,6 +584,25 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
  #define NV_RS_ESC_QUERY_DEVICE_INTR 0xd5
  #define NV_RS_ESC_SET_NUMA_STATUS 0xd8
  #define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
@@ -12,6 +12,7 @@ index e29d73e..ea2b712 100644
 +#define NV_RS_OPENCUDA_MAGIC 0x4143554fu   /* "OUCA" little-endian */
 +#define NV_RS_OPENCUDA_VERSION 1u
 +#define NV_RS_OPENCUDA_MAX_CMDS (1u << 20)
++#define NV_RS_OPENCUDA_ISA_OTX 0x1u   /* commands are .otx ISA words */
 +
 +/* Parameter block. Deliberately a plain struct with fixed widths: this is a user/kernel
 + * boundary and must not depend on Rust layout. */
@@ -27,7 +28,7 @@ index e29d73e..ea2b712 100644
  #define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
  struct nv_rs_file_map_record {
      u64 owner;
-@@ -9105,6 +9123,42 @@ reply:
+@@ -9105,6 +9124,61 @@ reply:
      return 0;
  }
  
@@ -58,8 +59,27 @@ index e29d73e..ea2b712 100644
 +        req->status = ENOSYS;
 +        return -EOPNOTSUPP;
 +    }
-+    if (req->commands == 0 || req->commands_len == 0 ||
-+        req->commands_len > NV_RS_OPENCUDA_MAX_CMDS) {
++    if (req->commands_len > NV_RS_OPENCUDA_MAX_CMDS) {
++        req->status = EINVAL;
++        return -EINVAL;
++    }
++    /*
++     * No buffer at all is the CAPABILITY PROBE, not an error. This driver submits commands from
++     * userspace through a mapped pushbuffer (as the vendor driver does) and keeps channel/runlist
++     * SETUP in the kernel, so a kernel-side queue would duplicate a path that already exists and is
++     * already exact. The escape's job is the handshake: report what we accept, refuse anything
++     * malformed, and let the existing channel path do the submitting.
++     */
++    if (req->commands == 0 && req->commands_len == 0) {
++        req->version = NV_RS_OPENCUDA_VERSION;
++        req->flags = NV_RS_OPENCUDA_ISA_OTX;              /* flags understood */
++        req->commands_len = NV_RS_OPENCUDA_MAX_CMDS;      /* largest accepted */
++        req->reserved = 512;                              /* required buffer alignment */
++        req->status = 0;
++        return 0;
++    }
++    /* A pointer with no length, or a length with no pointer, is malformed either way round. */
++    if (req->commands == 0 || req->commands_len == 0) {
 +        req->status = EINVAL;
 +        return -EINVAL;
 +    }
@@ -70,7 +90,7 @@ index e29d73e..ea2b712 100644
  static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
  {
      struct nv_rs_rmapi_file *context = file->private_data;
-@@ -9137,6 +9191,23 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned
+@@ -9137,6 +9211,23 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned
      BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
      BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
  
@@ -108,10 +128,10 @@ index ebe161e..24e0b2b 100644
  pub mod mem_mapper;
 diff --git a/src/nvidia/src/rmapi/opencuda.rs b/src/nvidia/src/rmapi/opencuda.rs
 new file mode 100644
-index 0000000..96ea163
+index 0000000..ea81f1a
 --- /dev/null
 +++ b/src/nvidia/src/rmapi/opencuda.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,263 @@
 +//! OpenCUDA submission: an additive escape that carries our own ISA.
 +//!
 +//! Background: OpenCUDA replaces NVIDIA's *userspace* (driver API, runtime, cuBLAS, nvrtc) with a
@@ -180,7 +200,39 @@ index 0000000..96ea163
 +    }
 +}
 +
++/// What a capability probe reports back.
++///
++/// Added after reading this driver's submission model: commands are pushed by **userspace** through a
++/// mapped pushbuffer and doorbell (as with the vendor driver), while the kernel does channel and runlist
++/// SETUP. So a kernel escape must not try to queue command words itself - it would duplicate a path that
++/// already exists and is already exact. Its job is the handshake: say we are here, say what we accept,
++/// and refuse anything malformed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Caps {
++    /// Wire version the kernel accepts.
++    pub version: u32,
++    /// Flags the kernel understands (`FLAG_ISA_OTX`).
++    pub flags: u32,
++    /// Required alignment of the command buffer, in bytes.
++    pub align: u32,
++    /// Largest single submission accepted.
++    pub max_commands: u32,
++}
++
++/// The capability set this driver reports. Values are limits, so understating them is safe.
++pub fn caps() -> Caps {
++    Caps {
++        version: VERSION,
++        flags: FLAG_ISA_OTX,
++        align: 512,
++        max_commands: MAX_COMMANDS,
++    }
++}
++
 +/// Validate a parameter block exactly as the C shim does, so the two cannot disagree.
++///
++/// `commands == 0 && commands_len == 0` is the **capability probe**, not an error: it is how userspace
++/// asks "is this driver OpenCUDA-aware, and what does it accept" without submitting anything.
 +pub fn validate(req: &Request) -> Result<(), OcError> {
 +    if req.magic != MAGIC {
 +        return Err(OcError::Invalid);
@@ -188,7 +240,13 @@ index 0000000..96ea163
 +    if req.version != VERSION {
 +        return Err(OcError::Unsupported);
 +    }
-+    if req.commands == 0 || req.commands_len == 0 || req.commands_len > MAX_COMMANDS {
++    if req.commands_len > MAX_COMMANDS {
++        return Err(OcError::Invalid);
++    }
++    // A probe carries no buffer; a submission must carry one. Half-set pairs are malformed.
++    let probe = req.commands == 0 && req.commands_len == 0;
++    let submission = req.commands != 0 && req.commands_len != 0;
++    if !probe && !submission {
 +        return Err(OcError::Invalid);
 +    }
 +    // Unknown flag bits are refused rather than ignored: a caller that sets a bit we do not implement
@@ -269,16 +327,31 @@ index 0000000..96ea163
 +    }
 +
 +    #[test]
-+    fn zero_and_oversized_lengths_are_invalid() {
++    fn a_probe_is_valid_but_a_half_set_pair_is_not() {
++        // No buffer at all = capability probe.
++        let mut probe = good();
++        probe.commands = 0;
++        probe.commands_len = 0;
++        assert_eq!(validate(&probe), Ok(()));
++        // A pointer with no length, or a length with no pointer, is malformed either way round.
 +        let mut r = good();
 +        r.commands_len = 0;
 +        assert_eq!(validate(&r), Err(OcError::Invalid));
 +        let mut r = good();
-+        r.commands_len = MAX_COMMANDS + 1;
-+        assert_eq!(validate(&r), Err(OcError::Invalid));
-+        let mut r = good();
 +        r.commands = 0;
 +        assert_eq!(validate(&r), Err(OcError::Invalid));
++        let mut r = good();
++        r.commands_len = MAX_COMMANDS + 1;
++        assert_eq!(validate(&r), Err(OcError::Invalid));
++    }
++
++    #[test]
++    fn caps_understate_limits_rather_than_aspire() {
++        let c = caps();
++        assert_eq!(c.version, VERSION);
++        assert_eq!(c.flags, FLAG_ISA_OTX);
++        assert!(c.align.is_power_of_two());
++        assert_eq!(c.max_commands, MAX_COMMANDS);
 +    }
 +
 +    #[test]

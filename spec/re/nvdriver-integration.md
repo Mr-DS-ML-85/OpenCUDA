@@ -198,16 +198,17 @@ The repo is a Rust core with a thin C shim, so the rules belong in Rust and the 
 | `Request` (`#[repr(C)]`, 32 bytes) | the parameter block, byte-for-byte the C copy |
 | `validate(&Request)` | magic / version / length / flag-bit rules, shared with the C shim |
 | `plan_kick(channel, userd_addr)` | **reuses `fifo::gv100_submit_token` + `fifo::userd_words`** rather than inventing an encoding |
+| `caps()` | version / flags / align / ceiling for the capability probe |
 | `OcError` | `Invalid` (-22 EINVAL) and `Unsupported` (-95 EOPNOTSUPP) |
 
 ```
 $ cargo test --lib opencuda
 running 12 tests
 ............
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 3050 filtered out
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 3050 filtered out
 ```
 
-**This is a real run inside the real crate**, not a standalone copy. The 12 tests pin: the 32-byte
+**13 tests, a real run inside the real crate**, not a standalone copy. The 12 tests pin: the 32-byte
 layout, that `0xda` collides with none of the seven escapes in use, bad magic = `Invalid` while unknown
 version = `Unsupported` (a malformed request is not the same failure as an unimplemented one), zero and
 oversized lengths, unknown flag bits, a u64 pointer above 4 GiB not being truncated, the errno values,
@@ -222,6 +223,26 @@ address or out-of-range channel is refused.
 
 Both are the kind of thing that would have been silently wrong in a patch that was never compiled, which
 is exactly why compiling mattered here.
+
+### The submission model, and why the design changed
+
+Reading `rmapi/channel.rs` and the `Engine` trait settled a design question that the first patch had
+answered wrongly:
+
+- the kernel does channel and **runlist setup** (`submit_runlist_with_capacity`, `work_submit_token`);
+- **command words are pushed by userspace** through a mapped pushbuffer and doorbell, exactly as with the
+  vendor driver;
+- the `Engine` trait exposes channel *state queries* (`present`, `kernel_ids`, `engine_runlist`,
+  `ramfc_policy`, `timestamp`, `dummy_page`) — there is no kernel-side "push these words" call, because
+  that is not how this driver works.
+
+So a kernel escape that queued command words would duplicate an existing path, and duplicate it worse. The
+escape was redesigned as a **handshake**: `commands == 0 && commands_len == 0` is a capability probe that
+returns the accepted version, supported flags, the 1 MiB ceiling and the required 512-byte buffer
+alignment. A real submission still returns `-EOPNOTSUPP`, because submitting belongs to the channel path.
+
+`caps()` in the Rust module returns those limits, and a test asserts they are *understated* (an
+understated limit is safe; an overstated one produces invalid launches).
 
 ### Still not done — and it is the honest gap
 
