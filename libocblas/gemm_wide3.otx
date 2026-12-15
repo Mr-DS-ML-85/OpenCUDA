@@ -1,0 +1,3172 @@
+.otx 1
+.arch sm_35
+.entry oc_gemm_wide3
+.param A u64
+.param B u64
+.param C u64
+.param m u32
+.param n u32
+.param k u32
+.param lda u32
+.param ldb u32
+.param ldc u32
+.param alpha f32
+.param beta f32
+.shared As 8192
+.shared Bs 4096
+.reg tx u32
+.reg ty u32
+.reg lt u32
+.reg g u32
+.reg roff u32
+.reg kq u32
+.reg idx u32
+.reg c0 u32
+.reg col u32
+.reg kkb u32
+.reg kb u32
+.reg nkb u32
+.reg cur u32
+.reg nxt u32
+.reg boff u64
+.reg tmp u32
+.reg n1 u32
+.reg n2 u32
+.reg abas u32
+.reg bbas u32
+.reg one u32
+.reg four u32
+.reg s128 u32
+.reg thr u32
+.reg eighth u32
+.reg ty8 u32
+.reg tx8 u32
+.reg a0 f32
+.reg a1 f32
+.reg a2 f32
+.reg a3 f32
+.reg a4 f32
+.reg a5 f32
+.reg a6 f32
+.reg a7 f32
+.reg b0 f32
+.reg b1 f32
+.reg b2 f32
+.reg b3 f32
+.reg b4 f32
+.reg b5 f32
+.reg b6 f32
+.reg b7 f32
+.reg p0 f32
+.reg p1 f32
+.reg p2 f32
+.reg p3 f32
+.reg p4 f32
+.reg p5 f32
+.reg p6 f32
+.reg p7 f32
+.reg q0 f32
+.reg q1 f32
+.reg q2 f32
+.reg q3 f32
+.reg vt f32
+.reg zero f32
+.reg acc00 f32
+.reg acc01 f32
+.reg acc02 f32
+.reg acc03 f32
+.reg acc04 f32
+.reg acc05 f32
+.reg acc06 f32
+.reg acc07 f32
+.reg acc10 f32
+.reg acc11 f32
+.reg acc12 f32
+.reg acc13 f32
+.reg acc14 f32
+.reg acc15 f32
+.reg acc16 f32
+.reg acc17 f32
+.reg acc20 f32
+.reg acc21 f32
+.reg acc22 f32
+.reg acc23 f32
+.reg acc24 f32
+.reg acc25 f32
+.reg acc26 f32
+.reg acc27 f32
+.reg acc30 f32
+.reg acc31 f32
+.reg acc32 f32
+.reg acc33 f32
+.reg acc34 f32
+.reg acc35 f32
+.reg acc36 f32
+.reg acc37 f32
+.reg acc40 f32
+.reg acc41 f32
+.reg acc42 f32
+.reg acc43 f32
+.reg acc44 f32
+.reg acc45 f32
+.reg acc46 f32
+.reg acc47 f32
+.reg acc50 f32
+.reg acc51 f32
+.reg acc52 f32
+.reg acc53 f32
+.reg acc54 f32
+.reg acc55 f32
+.reg acc56 f32
+.reg acc57 f32
+.reg acc60 f32
+.reg acc61 f32
+.reg acc62 f32
+.reg acc63 f32
+.reg acc64 f32
+.reg acc65 f32
+.reg acc66 f32
+.reg acc67 f32
+.reg acc70 f32
+.reg acc71 f32
+.reg acc72 f32
+.reg acc73 f32
+.reg acc74 f32
+.reg acc75 f32
+.reg acc76 f32
+.reg acc77 f32
+.reg sa u64
+.reg sb u64
+.reg pa u64
+.reg pb u64
+.reg pc u64
+.reg off u64
+.pred p
+.pred p2
+---
+  set.imm 1 -> one
+  set.imm 4 -> four
+  set.imm 8 -> eighth
+  set.imm 128 -> s128
+  set.imm 32 -> thr
+  zero.f32 -> zero
+  tid.x -> tx
+  tid.y -> ty
+  mul.u32 ty, 8 -> lt
+  add.u32 lt, tx -> lt
+  mul.u32 ty, 8 -> ty8
+  mul.u32 tx, 8 -> tx8
+  ctaid.y -> g
+  mul.u32 g, 128 -> g
+  add.u32 g, 0 -> idx
+  ctaid.x -> g
+  mul.u32 g, 64 -> g
+  add.u32 g, 0 -> c0
+  zero.f32 -> acc00
+  zero.f32 -> acc01
+  zero.f32 -> acc02
+  zero.f32 -> acc03
+  zero.f32 -> acc04
+  zero.f32 -> acc05
+  zero.f32 -> acc06
+  zero.f32 -> acc07
+  zero.f32 -> acc10
+  zero.f32 -> acc11
+  zero.f32 -> acc12
+  zero.f32 -> acc13
+  zero.f32 -> acc14
+  zero.f32 -> acc15
+  zero.f32 -> acc16
+  zero.f32 -> acc17
+  zero.f32 -> acc20
+  zero.f32 -> acc21
+  zero.f32 -> acc22
+  zero.f32 -> acc23
+  zero.f32 -> acc24
+  zero.f32 -> acc25
+  zero.f32 -> acc26
+  zero.f32 -> acc27
+  zero.f32 -> acc30
+  zero.f32 -> acc31
+  zero.f32 -> acc32
+  zero.f32 -> acc33
+  zero.f32 -> acc34
+  zero.f32 -> acc35
+  zero.f32 -> acc36
+  zero.f32 -> acc37
+  zero.f32 -> acc40
+  zero.f32 -> acc41
+  zero.f32 -> acc42
+  zero.f32 -> acc43
+  zero.f32 -> acc44
+  zero.f32 -> acc45
+  zero.f32 -> acc46
+  zero.f32 -> acc47
+  zero.f32 -> acc50
+  zero.f32 -> acc51
+  zero.f32 -> acc52
+  zero.f32 -> acc53
+  zero.f32 -> acc54
+  zero.f32 -> acc55
+  zero.f32 -> acc56
+  zero.f32 -> acc57
+  zero.f32 -> acc60
+  zero.f32 -> acc61
+  zero.f32 -> acc62
+  zero.f32 -> acc63
+  zero.f32 -> acc64
+  zero.f32 -> acc65
+  zero.f32 -> acc66
+  zero.f32 -> acc67
+  zero.f32 -> acc70
+  zero.f32 -> acc71
+  zero.f32 -> acc72
+  zero.f32 -> acc73
+  zero.f32 -> acc74
+  zero.f32 -> acc75
+  zero.f32 -> acc76
+  zero.f32 -> acc77
+  shared.addr As -> sa
+  shared.addr Bs -> sb
+  add.u32 k, 7 -> nkb
+  shr.u32 nkb, 3 -> nkb
+  set.imm 0 -> kb
+  mul.u32 kb, eighth -> kkb
+  add.u32 lt, 0 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  add.u32 kkb, kq -> n1
+  mul.u32 n1, lda -> n2
+  add.u32 n2, idx -> n2
+  add.u32 n2, roff -> n2
+  mul.wide n2, 4 -> off
+  add.ptr A, off -> pa
+  ld.global.v4 pa -> p0, p1, p2, p3
+  add.u32 lt, 0 -> g
+  add.u32 g, s128 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  add.u32 kkb, kq -> n1
+  mul.u32 n1, lda -> n2
+  add.u32 n2, idx -> n2
+  add.u32 n2, roff -> n2
+  mul.wide n2, 4 -> off
+  add.ptr A, off -> pa
+  ld.global.v4 pa -> p4, p5, p6, p7
+  and.u32 lt, 63 -> col
+  shr.u32 lt, 6 -> kq
+  mul.u32 kq, 4 -> kq
+  add.u32 kkb, kq -> n1
+  add.u32 col, c0 -> n2
+  mul.u32 n2, ldb -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr B, off -> pb
+  ld.global.v4 pb -> q0, q1, q2, q3
+  set.imm 0 -> cur
+  set.imm 0 -> nxt
+  mul.u32 nxt, 1024 -> abas
+  mul.u32 nxt, 512 -> bbas
+  add.u32 lt, 0 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  mul.u32 kq, 128 -> n1
+  add.u32 n1, roff -> n1
+  add.u32 n1, abas -> n1
+  add.u32 n1, 0 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p0
+  add.u32 n1, 1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p1
+  add.u32 n1, 2 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p2
+  add.u32 n1, 3 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p3
+  add.u32 lt, 0 -> g
+  add.u32 g, s128 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  mul.u32 kq, 128 -> n1
+  add.u32 n1, roff -> n1
+  add.u32 n1, abas -> n1
+  add.u32 n1, 0 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p4
+  add.u32 n1, 1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p5
+  add.u32 n1, 2 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p6
+  add.u32 n1, 3 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p7
+  and.u32 lt, 63 -> col
+  shr.u32 lt, 6 -> kq
+  mul.u32 kq, 4 -> kq
+  add.u32 bbas, 0 -> n1
+  add.u32 kq, 0 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q0
+  add.u32 kq, 1 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q1
+  add.u32 kq, 2 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q2
+  add.u32 kq, 3 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q3
+  bar.sync
+  set.imm 1 -> kb
+  label ploop
+  cmp.ge kb, nkb -> p
+  branch.if p, ptail
+  mul.u32 kb, eighth -> kkb
+  add.u32 lt, 0 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  add.u32 kkb, kq -> n1
+  mul.u32 n1, lda -> n2
+  add.u32 n2, idx -> n2
+  add.u32 n2, roff -> n2
+  mul.wide n2, 4 -> off
+  add.ptr A, off -> pa
+  ld.global.v4 pa -> p0, p1, p2, p3
+  add.u32 lt, 0 -> g
+  add.u32 g, s128 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  add.u32 kkb, kq -> n1
+  mul.u32 n1, lda -> n2
+  add.u32 n2, idx -> n2
+  add.u32 n2, roff -> n2
+  mul.wide n2, 4 -> off
+  add.ptr A, off -> pa
+  ld.global.v4 pa -> p4, p5, p6, p7
+  and.u32 lt, 63 -> col
+  shr.u32 lt, 6 -> kq
+  mul.u32 kq, 4 -> kq
+  add.u32 kkb, kq -> n1
+  add.u32 col, c0 -> n2
+  mul.u32 n2, ldb -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr B, off -> pb
+  ld.global.v4 pb -> q0, q1, q2, q3
+  mul.u32 cur, 1024 -> abas
+  mul.u32 cur, 512 -> bbas
+  add.u32 abas, 0 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 0 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 128 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 64 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 256 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 128 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 384 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 192 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 512 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 256 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 640 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 320 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 768 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 384 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 896 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 448 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  set.imm 1 -> nxt
+  sub.u32 nxt, cur -> nxt
+  mul.u32 nxt, 1024 -> abas
+  mul.u32 nxt, 512 -> bbas
+  add.u32 lt, 0 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  mul.u32 kq, 128 -> n1
+  add.u32 n1, roff -> n1
+  add.u32 n1, abas -> n1
+  add.u32 n1, 0 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p0
+  add.u32 n1, 1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p1
+  add.u32 n1, 2 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p2
+  add.u32 n1, 3 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p3
+  add.u32 lt, 0 -> g
+  add.u32 g, s128 -> g
+  and.u32 g, 31 -> roff
+  mul.u32 roff, 4 -> roff
+  shr.u32 g, 5 -> kq
+  mul.u32 kq, 128 -> n1
+  add.u32 n1, roff -> n1
+  add.u32 n1, abas -> n1
+  add.u32 n1, 0 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p4
+  add.u32 n1, 1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p5
+  add.u32 n1, 2 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p6
+  add.u32 n1, 3 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sa, off -> pa
+  st.shared pa, p7
+  and.u32 lt, 63 -> col
+  shr.u32 lt, 6 -> kq
+  mul.u32 kq, 4 -> kq
+  add.u32 bbas, 0 -> n1
+  add.u32 kq, 0 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q0
+  add.u32 kq, 1 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q1
+  add.u32 kq, 2 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q2
+  add.u32 kq, 3 -> n2
+  mul.u32 n2, 64 -> n2
+  add.u32 n2, col -> n2
+  add.u32 n2, n1 -> n2
+  mul.wide n2, 4 -> off
+  add.ptr sb, off -> pb
+  st.shared pb, q3
+  bar.sync
+  set.imm 1 -> nxt
+  sub.u32 nxt, cur -> nxt
+  add.u32 nxt, 0 -> cur
+  add.u32 kb, one -> kb
+  branch ploop
+  label ptail
+  mul.u32 cur, 1024 -> abas
+  mul.u32 cur, 512 -> bbas
+  add.u32 abas, 0 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 0 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 128 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 64 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 256 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 128 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 384 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 192 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 512 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 256 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 640 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 320 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 768 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 384 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 abas, 896 -> n1
+  add.u32 n1, ty8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a0, a1, a2, a3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sa, off -> pa
+  ld.shared.v4 pa -> a4, a5, a6, a7
+  add.u32 bbas, 448 -> n1
+  add.u32 n1, tx8 -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b0, b1, b2, b3
+  add.u32 n1, four -> n1
+  mul.wide n1, 4 -> off
+  add.ptr sb, off -> pb
+  ld.shared.v4 pb -> b4, b5, b6, b7
+  mul.f32 a0, b0 -> vt
+  add.f32 acc00, vt -> acc00
+  mul.f32 a0, b1 -> vt
+  add.f32 acc01, vt -> acc01
+  mul.f32 a0, b2 -> vt
+  add.f32 acc02, vt -> acc02
+  mul.f32 a0, b3 -> vt
+  add.f32 acc03, vt -> acc03
+  mul.f32 a0, b4 -> vt
+  add.f32 acc04, vt -> acc04
+  mul.f32 a0, b5 -> vt
+  add.f32 acc05, vt -> acc05
+  mul.f32 a0, b6 -> vt
+  add.f32 acc06, vt -> acc06
+  mul.f32 a0, b7 -> vt
+  add.f32 acc07, vt -> acc07
+  mul.f32 a1, b0 -> vt
+  add.f32 acc10, vt -> acc10
+  mul.f32 a1, b1 -> vt
+  add.f32 acc11, vt -> acc11
+  mul.f32 a1, b2 -> vt
+  add.f32 acc12, vt -> acc12
+  mul.f32 a1, b3 -> vt
+  add.f32 acc13, vt -> acc13
+  mul.f32 a1, b4 -> vt
+  add.f32 acc14, vt -> acc14
+  mul.f32 a1, b5 -> vt
+  add.f32 acc15, vt -> acc15
+  mul.f32 a1, b6 -> vt
+  add.f32 acc16, vt -> acc16
+  mul.f32 a1, b7 -> vt
+  add.f32 acc17, vt -> acc17
+  mul.f32 a2, b0 -> vt
+  add.f32 acc20, vt -> acc20
+  mul.f32 a2, b1 -> vt
+  add.f32 acc21, vt -> acc21
+  mul.f32 a2, b2 -> vt
+  add.f32 acc22, vt -> acc22
+  mul.f32 a2, b3 -> vt
+  add.f32 acc23, vt -> acc23
+  mul.f32 a2, b4 -> vt
+  add.f32 acc24, vt -> acc24
+  mul.f32 a2, b5 -> vt
+  add.f32 acc25, vt -> acc25
+  mul.f32 a2, b6 -> vt
+  add.f32 acc26, vt -> acc26
+  mul.f32 a2, b7 -> vt
+  add.f32 acc27, vt -> acc27
+  mul.f32 a3, b0 -> vt
+  add.f32 acc30, vt -> acc30
+  mul.f32 a3, b1 -> vt
+  add.f32 acc31, vt -> acc31
+  mul.f32 a3, b2 -> vt
+  add.f32 acc32, vt -> acc32
+  mul.f32 a3, b3 -> vt
+  add.f32 acc33, vt -> acc33
+  mul.f32 a3, b4 -> vt
+  add.f32 acc34, vt -> acc34
+  mul.f32 a3, b5 -> vt
+  add.f32 acc35, vt -> acc35
+  mul.f32 a3, b6 -> vt
+  add.f32 acc36, vt -> acc36
+  mul.f32 a3, b7 -> vt
+  add.f32 acc37, vt -> acc37
+  mul.f32 a4, b0 -> vt
+  add.f32 acc40, vt -> acc40
+  mul.f32 a4, b1 -> vt
+  add.f32 acc41, vt -> acc41
+  mul.f32 a4, b2 -> vt
+  add.f32 acc42, vt -> acc42
+  mul.f32 a4, b3 -> vt
+  add.f32 acc43, vt -> acc43
+  mul.f32 a4, b4 -> vt
+  add.f32 acc44, vt -> acc44
+  mul.f32 a4, b5 -> vt
+  add.f32 acc45, vt -> acc45
+  mul.f32 a4, b6 -> vt
+  add.f32 acc46, vt -> acc46
+  mul.f32 a4, b7 -> vt
+  add.f32 acc47, vt -> acc47
+  mul.f32 a5, b0 -> vt
+  add.f32 acc50, vt -> acc50
+  mul.f32 a5, b1 -> vt
+  add.f32 acc51, vt -> acc51
+  mul.f32 a5, b2 -> vt
+  add.f32 acc52, vt -> acc52
+  mul.f32 a5, b3 -> vt
+  add.f32 acc53, vt -> acc53
+  mul.f32 a5, b4 -> vt
+  add.f32 acc54, vt -> acc54
+  mul.f32 a5, b5 -> vt
+  add.f32 acc55, vt -> acc55
+  mul.f32 a5, b6 -> vt
+  add.f32 acc56, vt -> acc56
+  mul.f32 a5, b7 -> vt
+  add.f32 acc57, vt -> acc57
+  mul.f32 a6, b0 -> vt
+  add.f32 acc60, vt -> acc60
+  mul.f32 a6, b1 -> vt
+  add.f32 acc61, vt -> acc61
+  mul.f32 a6, b2 -> vt
+  add.f32 acc62, vt -> acc62
+  mul.f32 a6, b3 -> vt
+  add.f32 acc63, vt -> acc63
+  mul.f32 a6, b4 -> vt
+  add.f32 acc64, vt -> acc64
+  mul.f32 a6, b5 -> vt
+  add.f32 acc65, vt -> acc65
+  mul.f32 a6, b6 -> vt
+  add.f32 acc66, vt -> acc66
+  mul.f32 a6, b7 -> vt
+  add.f32 acc67, vt -> acc67
+  mul.f32 a7, b0 -> vt
+  add.f32 acc70, vt -> acc70
+  mul.f32 a7, b1 -> vt
+  add.f32 acc71, vt -> acc71
+  mul.f32 a7, b2 -> vt
+  add.f32 acc72, vt -> acc72
+  mul.f32 a7, b3 -> vt
+  add.f32 acc73, vt -> acc73
+  mul.f32 a7, b4 -> vt
+  add.f32 acc74, vt -> acc74
+  mul.f32 a7, b5 -> vt
+  add.f32 acc75, vt -> acc75
+  mul.f32 a7, b6 -> vt
+  add.f32 acc76, vt -> acc76
+  mul.f32 a7, b7 -> vt
+  add.f32 acc77, vt -> acc77
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 0 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc00, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc10, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc20, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc30, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc40, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc50, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc60, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc70, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 1 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc01, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc11, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc21, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc31, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc41, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc51, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc61, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc71, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 2 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc02, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc12, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc22, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc32, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc42, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc52, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc62, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc72, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 3 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc03, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc13, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc23, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc33, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc43, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc53, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc63, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc73, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 4 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc04, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc14, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc24, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc34, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc44, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc54, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc64, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc74, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 5 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc05, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc15, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc25, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc35, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc45, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc55, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc65, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc75, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 6 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc06, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc16, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc26, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc36, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc46, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc56, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc66, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc76, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
+  add.u32 tmp, 7 -> tmp
+  mul.u32 tmp, ldc -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc07, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc17, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc27, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc37, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc47, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc57, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc67, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
+  mul.f32 acc77, alpha -> vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  ret

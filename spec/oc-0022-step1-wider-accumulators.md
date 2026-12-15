@@ -446,3 +446,59 @@ k-block of 32 with **one** stage. That is 24 KB of single-buffered shared where 
 double-buffered. Implementing the k-block-8 / two-stage pipeline is the remaining gap and it is fully
 specified by the numbers in `spec/re/libcublas-gemm-kernels.md` §2 — plus the XOR swizzle that a
 single-buffered 64-float stride still lacks (`8 * 64 mod 32 == 0`, a 2-way conflict).
+
+## 16. The pipeline: k-block 8, two stages — the vendor's last structural parameter
+
+`oc_gemm_wide3` is `oc_gemm_wide2` with the one thing §15 said was missing. Everything about it comes from
+`spec/re/libcublas-gemm-kernels.md` §2–3:
+
+| vendor measurement | what it forces |
+|---|---|
+| `SHARED 12 544` = 2 × (A 128×8×4 = 4096 + B 8×64×4 = 2048 = 6144) + 256 | k-block **8**, **two** stages |
+| `FFMA 520` = 512 + 8 | 8 k-steps unrolled inside a stage → 512 FFMA per stage |
+| `LDGSTS 0` | no `cp.async`: global loads stage through **registers**, then `STS` |
+
+So the loop is the register-staged classic:
+
+```
+prologue   LDG block 0 -> p/q registers -> STS -> buffer 0 -> bar.sync
+loop       LDG block kb -> p/q          (in flight during the FFMA below)
+           8 x (4 x LDS.128 + 64 FFMA)  on buffer cur
+           STS p/q -> buffer cur^1
+           bar.sync ; cur ^= 1 ; kb++
+tail       8 x (4 x LDS.128 + 64 FFMA)  on the last buffer
+```
+
+The prefetched tile lives in 12 registers, which is why this needs **12 KB** of shared where our
+single-buffered k-block-32 kernel needed 24 KB.
+
+### The bug that cost one iteration, and its lesson
+
+The first draft offset both stage bases by `STAGE_A`. `As` and `Bs` are **different arrays with different
+stage sizes** (4 KB vs 2 KB), so every odd B stage landed past the end of `Bs`. Symptom: 100 % wrong at every
+size, not a partial error.
+
+It was found by reading the generated addresses, not by bisecting the pipeline — worth recording because the
+same class of mistake (one scale factor reused for two arrays) is invisible in a kernel that "runs".
+
+### Result
+
+| kernel | 1024³ median (5 runs × 50 iters) | gap to cuBLAS |
+|---|---|---|
+| tiled v2 (32×32) | 3163 | 2.76× |
+| wide (64×64) | 5375 | 1.62× |
+| wide2 (128×64, k-block 32, 1 stage) | 6223 | 1.40× |
+| **wide3 (128×64, k-block 8, 2 stages)** | **6934** | **1.26×** |
+| vendor cuBLAS | 8730.9 | — |
+
+**+11 % over wide2**, and the single-run peak measured 7052. Exactness: 0 wrong at 128x64x32, 256x128x128,
+1024³ (1 048 576 elements), and every shape in the dispatch test including the odd-`ldc` case.
+
+Dispatch: `wide3 → wide2 → wide (64×64) → wide_edge → v2 → register-blocked`, each step a refusal.
+
+### What is left
+
+The XOR swizzle. With a 64-float stride, threads whose columns differ by 4 collide in the same bank group
+(`8 * 64 mod 32 == 0`), a 2-way shared-memory conflict on the B reads. cuBLAS removes it by permuting the
+shared address with XOR of the k index — the `LOP3.LUT` count (46) in its SASS is the evidence. That is the
+next measurable step and the last one identified by RE.
