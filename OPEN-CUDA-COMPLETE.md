@@ -53,7 +53,27 @@ bash tests/pipeline_test.sh
 
 **Acceptance:** `bash tests/lt_surface_test.sh` → `missing 0`. ✅
 
-## Step 4a — `libocuda` EXECUTES (via the announced shim)  ✅ DONE
+## Step 4a — `libocuda` EXECUTES and does real work  ✅ DONE
+
+Beyond a toy kernel, a **real GEMM** now runs through our driver API — our kernel, offload and all:
+
+```bash
+bash tests/libocuda_gemm.sh
+# [3/4] cuModuleLoadData, cuModuleGetFunction(oc_gemm_v2)
+#       cuLaunchKernel(grid n/32, m/32, block 8x8)
+# [4/4] 0 of 4096 wrong, worst error 0.0000e+00
+# PASS
+```
+
+`oc_gemm_v2` is the tiled 32x32 kernel (3216 GFLOP/s on the RTX 4060). The launch geometry is the
+kernel's own (`n/32`, `m/32`, block 8x8), and the shape gate is a correctness requirement, not a tuning
+choice — the kernel has no store bounds checks, so m/n/k must be multiples of the tile.
+
+This is the loop users care about: **our compiler's kernel, our driver API, verified numbers.**
+
+---
+
+## Step 4a2 — the underlying execution path  ✅ DONE
 
 `libocuda` used to answer every submission with `CUDA_ERROR_NOT_SUPPORTED`. That was honest but useless:
 nothing could run. It now has a real execution backend, chosen once at `cuInit` and **printed**:

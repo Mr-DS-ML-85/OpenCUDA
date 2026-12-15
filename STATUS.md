@@ -287,6 +287,7 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 | `cudaMemGetInfo` | ✅ real accounting | 1 MiB alloc moved free by exactly 1048576 B |
 | `0xda` escape client | ✅ **protocol proven** against a mock kernel (19 assertions) |
 | kernel submission | ✅ **executes** via the announced shim | `tests/libocuda_run.sh`: 0 of 256 wrong, `0.000e+00` |
+| real GEMM through our driver API | ✅ **verified** | `tests/libocuda_gemm.sh`: 0 of 4096 wrong, `0.0000e+00` |
 | no-executor path | ⛔ **refuses, never fakes** | returns `801`; a fake success gave 256/256 wrong results |
 
 `libocuda/ocuda_abi.c` is a **symbol table, not an implementation**: every name forwards into
