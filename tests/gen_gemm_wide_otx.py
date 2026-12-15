@@ -21,7 +21,7 @@ def regs():
          ".reg one u32", ".reg four u32", ".reg s64 u32", ".reg r16 u32",
          ".reg ty8 u32", ".reg tx8 u32", ".reg thr u32", ".reg kk2 u32",
          ".reg it u32", ".reg kn u32", ".reg c0 u32",
-         ".reg sa u64", ".reg sb u64", ".reg pa u64", ".reg pb u64", ".reg off u64",
+         ".reg sa u64", ".reg sb u64", ".reg pc u64", ".reg pa u64", ".reg pb u64", ".reg off u64",
          ".reg a0 f32"]
     o += [f".reg a{i} f32" for i in range(1, AC)]
     o += [f".reg b{i} f32" for i in range(AC)]
@@ -143,20 +143,30 @@ def body():
     e("add.u32 it, one -> it"); e("add.u32 cidx, thr -> cidx")
     e("branch kloop")
     e("label kdone")
-    # ---- store ----
-    for r in range(AC):
-        for c in range(AC):
-            e("add.u32 tmp, %d -> tmp" % 0) if False else None
-            e("ctaid.x -> tmp"); e("mul.u32 tmp, 64 -> tmp")
-            e("add.u32 tmp, tx8 -> tmp"); e("add.u32 tmp, %d -> tmp" % c)
-            e("mul.u32 tmp, ldc -> tmp")
-            e("ctaid.y -> g"); e("mul.u32 g, 64 -> g")
-            e("add.u32 g, ty8 -> g"); e("add.u32 g, %d -> g" % r)
-            e("add.u32 tmp, g -> tmp")
-            e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pb")
+    # ---- store: vectorised epilogue ----
+    # 8 rows per thread are CONTIGUOUS in column-major C, so each column is two 128-bit loads and two
+    # 128-bit stores instead of 8 scalar pairs, and the address arithmetic is hoisted out of the r loop
+    # (64 recomputations of ctaid became 8). Requires ldc % 4 == 0, which the dispatch gate enforces.
+    for c in range(AC):
+        e("add.u32 c0, tx8 -> tmp"); e("add.u32 tmp, %d -> tmp" % c)   # absolute column
+        e("mul.u32 tmp, ldc -> tmp")
+        e("add.u32 tmp, idx -> tmp"); e("add.u32 tmp, ty8 -> tmp")     # + absolute row
+        e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pb")
+        e("ld.global.v4 pb -> a0, a1, a2, a3")
+        e("add.u32 tmp, four -> tmp")
+        e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pc")
+        e("ld.global.v4 pc -> a4, a5, a6, a7")
+        for r in range(AC):
             e(f"mul.f32 acc{r}{c}, alpha -> vt")
-            e("load.f32 pb -> vold"); e("mul.f32 vold, beta -> vold")
-            e("add.f32 vt, vold -> vt"); e("store.f32 pb, vt")
+            e(f"mul.f32 a{r}, beta -> a{r}")
+            e(f"add.f32 vt, a{r} -> a{r}")
+        e("add.u32 tmp, 0 -> tmp") if False else None
+        e("sub.u32 tmp, four -> tmp")
+        e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pb")
+        e("st.global.v4 pb, a0, a1, a2, a3")
+        e("add.u32 tmp, four -> tmp")
+        e("mul.wide tmp, 4 -> off"); e("add.ptr C, off -> pb")
+        e("st.global.v4 pb, a4, a5, a6, a7")
     e("ret")
     return "\n".join(P)
 

@@ -82,7 +82,11 @@ int ocblas_dispatch(const void *A, int ta, const void *B, int tb, void *C,
     // ldb multiples of 4. Shapes outside the gate fall through to the
     // register-blocked kernel below (clean refusal of v2, exact result).
     if (a_f32 && b_f32 && g_wide && ta == 0 && tb == 0 &&
-        m % 64 == 0 && n % 64 == 0 && k % 32 == 0 && lda % 4 == 0 && ldb % 4 == 0) {
+        m % 64 == 0 && n % 64 == 0 && k % 32 == 0 && lda % 4 == 0 && ldb % 4 == 0 &&
+        // ldc % 4: the epilogue stores 8 contiguous rows with two 128-bit writes (spec/oc-0022 §14),
+        // which is only legal when a C row starts 16-byte aligned. Without this the fast kernel would
+        // silently mis-store on an odd ldc, so the shape simply is not selected.
+        ldc % 4 == 0) {
         void *wargs[11];
         wargs[0] = (void *)&A;    wargs[1] = (void *)&B;    wargs[2] = (void *)&C;
         wargs[3] = (void *)&m;    wargs[4] = (void *)&n;    wargs[5] = (void *)&k;

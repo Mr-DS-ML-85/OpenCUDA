@@ -352,3 +352,46 @@ near its structural limit at this tile size).
 2. A **128×64** tile with 128 threads — the vendor's choice, and the 12 544 B two-stage budget is known.
 3. A swizzle. Stride 64 removes the alignment block on `LDS.128` but leaves a 2-way bank conflict
    (`8 * 64 mod 32 == 0`); cuBLAS's XOR swizzle is what removes it, and it is the next measurable step.
+
+## 14. The epilogue: 64 scalar stores become 16 vector ops
+
+After §13 the inner loop issues **4 `LDS.128` per 64 FFMA** — 16 FFMAs per shared load, better than the
+vendor's ~9 — so shared traffic is no longer the bottleneck. The next measured cost was the store path: 64
+scalar loads plus 64 scalar stores, each cell recomputing `ctaid.x`, `ctaid.y` and the full address.
+
+The 8 rows a thread owns are **contiguous** in column-major C, so each of the 8 columns is:
+
+```
+2 x ld.global.v4   (8 rows)
+alpha*acc + beta*C
+2 x st.global.v4
+```
+
+Address arithmetic is hoisted out of the row loop: 8 recomputations of `ctaid` instead of 64.
+
+| | before | after |
+|---|---|---|
+| 1024³ through `cublasSgemm` | 4936 / 4818 | **5134 / 5163 / 5200** GFLOP/s |
+| gap to cuBLAS (8730.9) | 1.77x | **1.70x** |
+
+### The gate this change forced
+
+A 128-bit store to `C[col*ldc + row]` is only legal when `col*ldc + row0 + ty8` is a multiple of 4. `row0`
+and `ty8` always are; `col*ldc` is only for `ldc % 4 == 0`. So the fast path now requires **`ldc % 4 == 0`**
+and an odd `ldc` falls through to the edge kernel, which keeps scalar stores.
+
+Without that condition the kernel would have written 16-byte vectors into a 4-byte-aligned row — a wrong
+answer rather than a fault, which is the failure mode this project exists to avoid. `tests/ocblas_shape_gate_test.c`
+now carries an explicit `ldc = M + 1` case: `128x128x128 ldc=129 ... 0/16384 wrong`.
+
+### Where the remaining 1.70x is
+
+Not shared loads, not the epilogue. By elimination and by the vendor's own resource table, it is:
+
+1. **tile size** — cuBLAS uses 128x64 or 128x128 (12 544 / 16 640 B, two-stage), we use 64x64;
+2. **k unrolled 8 deep** with register reuse across k (the 512-FFMA evidence);
+3. **double buffering**, which the 2-stage shared budget states outright;
+4. the **2-way bank conflict** that stride 64 leaves in the B tile (`8 * 64 mod 32 == 0`), which cuBLAS's
+   XOR swizzle removes.
+
+Items 1–3 all come from the same vendor measurement and can be done together; item 4 needs the swizzle.

@@ -36,6 +36,7 @@
 .reg c0 u32
 .reg sa u64
 .reg sb u64
+.reg pc u64
 .reg pa u64
 .reg pb u64
 .reg off u64
@@ -473,1092 +474,356 @@
   add.u32 cidx, thr -> cidx
   branch kloop
   label kdone
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 0 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
   mul.f32 acc00, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc01, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc02, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc03, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc04, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc05, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc06, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 0 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc07, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
   mul.f32 acc10, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc11, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc12, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc13, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc14, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc15, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc16, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 1 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc17, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
   mul.f32 acc20, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc21, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc22, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc23, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc24, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc25, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc26, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 2 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc27, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
   mul.f32 acc30, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc31, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc32, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc33, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc34, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc35, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc36, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 3 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc37, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
   mul.f32 acc40, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc41, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc42, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc43, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc44, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc45, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc46, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 4 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc47, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
   mul.f32 acc50, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc51, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc52, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc53, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc54, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc55, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc56, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 5 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc57, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
   mul.f32 acc60, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 1 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc61, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 2 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc62, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 3 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc63, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 4 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc64, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 5 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc65, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 6 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc66, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 7 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 6 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
-  mul.f32 acc67, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
-  add.u32 tmp, 0 -> tmp
-  mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
-  mul.wide tmp, 4 -> off
-  add.ptr C, off -> pb
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc70, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 1 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc01, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc11, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc21, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc31, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc41, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc51, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc61, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc71, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 2 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc02, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc12, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc22, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc32, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc42, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc52, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc62, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc72, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 3 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc03, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc13, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc23, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc33, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc43, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc53, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc63, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc73, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 4 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc04, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc14, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc24, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc34, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc44, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc54, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc64, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc74, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 5 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc05, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc15, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc25, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc35, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc45, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc55, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc65, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc75, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 6 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc06, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc16, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc26, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc36, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc46, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc56, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc66, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc76, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
-  ctaid.x -> tmp
-  mul.u32 tmp, 64 -> tmp
-  add.u32 tmp, tx8 -> tmp
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
+  add.u32 c0, tx8 -> tmp
   add.u32 tmp, 7 -> tmp
   mul.u32 tmp, ldc -> tmp
-  ctaid.y -> g
-  mul.u32 g, 64 -> g
-  add.u32 g, ty8 -> g
-  add.u32 g, 7 -> g
-  add.u32 tmp, g -> tmp
+  add.u32 tmp, idx -> tmp
+  add.u32 tmp, ty8 -> tmp
   mul.wide tmp, 4 -> off
   add.ptr C, off -> pb
+  ld.global.v4 pb -> a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pc
+  ld.global.v4 pc -> a4, a5, a6, a7
+  mul.f32 acc07, alpha -> vt
+  mul.f32 a0, beta -> a0
+  add.f32 vt, a0 -> a0
+  mul.f32 acc17, alpha -> vt
+  mul.f32 a1, beta -> a1
+  add.f32 vt, a1 -> a1
+  mul.f32 acc27, alpha -> vt
+  mul.f32 a2, beta -> a2
+  add.f32 vt, a2 -> a2
+  mul.f32 acc37, alpha -> vt
+  mul.f32 a3, beta -> a3
+  add.f32 vt, a3 -> a3
+  mul.f32 acc47, alpha -> vt
+  mul.f32 a4, beta -> a4
+  add.f32 vt, a4 -> a4
+  mul.f32 acc57, alpha -> vt
+  mul.f32 a5, beta -> a5
+  add.f32 vt, a5 -> a5
+  mul.f32 acc67, alpha -> vt
+  mul.f32 a6, beta -> a6
+  add.f32 vt, a6 -> a6
   mul.f32 acc77, alpha -> vt
-  load.f32 pb -> vold
-  mul.f32 vold, beta -> vold
-  add.f32 vt, vold -> vt
-  store.f32 pb, vt
+  mul.f32 a7, beta -> a7
+  add.f32 vt, a7 -> a7
+  sub.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a0, a1, a2, a3
+  add.u32 tmp, four -> tmp
+  mul.wide tmp, 4 -> off
+  add.ptr C, off -> pb
+  st.global.v4 pb, a4, a5, a6, a7
   ret
