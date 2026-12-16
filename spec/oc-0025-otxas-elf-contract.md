@@ -241,3 +241,40 @@ Two defects found in our own tooling while trying, both fixed:
   module instead of doing its own work. The CLI is now under `if __name__ == "__main__"`.
 * the patch tool's `EXIT` constant was 17 bytes from a miscounted hex string; the assertion caught it before it
   could produce a misleading result.
+
+## A1a unlocking: the `.nv.info` record grammar, measured
+
+The harness needs our own kernel metadata, so the metadata format had to be read. It is a TLV whose header
+meaning depends on its **first byte**:
+
+```
+header:  [0] fmt   [1] attr   [2..3] word
+fmt 0x01 -> no payload at all                      (record is 4 bytes)
+fmt 0x03 -> `word` IS the value                    (record is 4 bytes)   <-- not a length
+fmt 0x04 -> `word` is a size, payload follows      (record is 4 + size bytes)
+```
+
+This was found the hard way. The obvious reading — "`word` is always a size" — dies four records into an
+80-byte section, because `fmt 0x03` puts a *value* where a length would be (`EIATTR_REGCOUNT` = `0x01f8` read as
+a 504-byte payload). With the grammar above:
+
+**27 of 27 kernel `.nv.info` sections parse exactly to their end.** That is the population check, not a sample:
+a wrong grammar virtually never lands byte-exactly on the end of every section.
+
+A real attribute decoded from a warp-specialised xmma kernel:
+
+| attr | fmt | value | reading |
+|---|---|---|---|
+| `0x04` MAX_THREADS | `0x04` | `{128, 0, 0}` | **max block = 128 threads** |
+| `0x0a` KPARAM_INFO | `0x04` | `{5, 0x01f80160}` | parameter layout |
+| `0x19` | `0x03` | `0x01f8` | 504 |
+| `0x1b` REGCOUNT | `0x03` | `255` | register allocation |
+| `0x1c` | `0x04` | `{0xe50, 0xe70}` | 3664 / 3696 |
+| `0x04` MAX_THREADS | `0x04` | `{128}` | earlier refuses 256 with `INVALID_VALUE` — this is why |
+
+That last row closes a loop opened in the same session: block 256 and 512 were refused with
+`CUDA_ERROR_INVALID_VALUE` while 128 was accepted, and the attribute says exactly 128. A refusal that looked
+like a mystery was the metadata talking.
+
+`tests/nvinfo_decode.py` implements the grammar and `--all` prints the population check. The 715 for an
+`EXIT`-only `.text` is still unexplained, and remains unexplained rather than guessed.
