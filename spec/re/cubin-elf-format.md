@@ -163,7 +163,69 @@ because a throwaway loader's error table had the same mistake; the conclusions d
 about warp specialisation are therefore about an *illegal instruction*, not a resource limit. The name is
 corrected here and in the tool; the earlier text is left in place and marked.
 
-## The kernel `.nv.info` association: measured state, and what is ruled out
+## The kernel `.nv.info` association — CONFIRMED by degrading a working image
+
+The method that settled this: instead of building our module up until the driver honours its attributes, patch
+one field in a **vendor image that already works** and watch whether the attributes are still honoured. Every
+step is then decisive: the field either matters or it does not.
+
+`tests/sm80_association_test.sh` asserts all four rows on hardware:
+
+| what is patched in the vendor image | `MAX_THREADS_PER_BLOCK` | conclusion |
+|---|---|---|
+| nothing (baseline) | **128** | its metadata is honoured |
+| its own `MAX_THREADS` record (`attr 0x05`) 128 → 64 | **64** | the `.nv.info` payload **is** read |
+| `.nv.info` `sh_info` 63 → 62, 64, 9, 90 or 6 | **1024** (the default) | the pointer is the association key |
+| `.nv.info` `sh_info` back to **63** (its `.text` section) | **128** | 63 is right because it is the `.text` index |
+
+So: **`.nv.info.<kernel>.sh_info` must be the section index of that kernel's `.text.<kernel>` section.**
+
+Two properties of this rule are worth more than the rule:
+
+1. **A wrong value fails silently.** The module loads, the function resolves, and the attributes quietly become
+   defaults — `1024` threads, `CONST_SIZE_BYTES 0`. Nothing returns an error. An implementation with the wrong
+   pointer looks healthy and is wrong, which is why this needed a marker test rather than a smoke test.
+2. **The siblings do not share the rule.** In the same image `.nv.constant0.<k>` and `.nv.shared.<k>` carry
+   `0x59`, a **symbol** index, not a section index. Treating the three pointers as one thing (pointing them all
+   at the symbol, or all at the `.text` section) is what made this take so long.
+
+### What else is load-critical, measured the same way
+
+| field, on the vendor's `.nv.info.<kernel>` | effect of breaking it |
+|---|---|
+| section **name** (`.nv.info.<mangled>`) | module loads, but the kernel no longer resolves (`500 NOT_FOUND`) — **registration keys on this name** |
+| `.nv.text.<kernel>` section name | module load fails `200 INVALID_IMAGE` — the pair is validated |
+| `sh_link` (→ symtab) | no effect on attributes |
+| `sh_flags`, `sh_type`, `sh_align` | no effect |
+
+### The kernel's callable name
+
+`cuModuleGetFunction` wants the mangled name **without** the `.text.` prefix. That is not a cosmetic detail: the
+entry symbol in a vendor cubin is named `.text.<mangled>`, carries `STO_CUDA_ENTRY` and is sized to the whole
+section, and the driver derives the callable name by stripping the prefix. Symbol 1 of the vendor cubin is such a
+symbol, and `.text`'s `sh_info` low 24 bits point at it.
+
+### Where our own module stands now
+
+Pointing our `.nv.info` at our `.text` (index 8) is the **only** value that changes anything — every other value
+silently falls back to 1024, which is itself proof that the driver follows the pointer. And with the correct
+pointer our module answers `200 INVALID_IMAGE` at `cuModuleGetFunction` instead of ignoring the attributes. That
+is progress with a sharp edge: the association is now happening and the **validation** that follows it is what
+rejects the image. Ruled out for that validation step, each by a run:
+
+* our pointer targets, in all combinations (`constant0` → its section symbol or the `$<kernel>` bank symbol,
+  `shared` → its section symbol)
+* symbol naming: entry symbol as `$<kernel>` vs `.text.<kernel>` with `STO_CUDA_ENTRY`, `STB_LOCAL` throughout
+* symbol ordering: kernel entry at index 1, as the vendor has it
+* the module-level `0x11`/`0x12` `{section, offset}` pairs, and the constant-bank records `0x0a`/`0x19`
+
+So the next measurement is what the driver checks **after** it has followed the pointer, and the degradation
+method is the way to find it: the vendor's `.text` section is 89 344 bytes with a symbol table of 104 entries,
+ours is 1 024 bytes with 6, so the difference to test is whether that validation is a size or a count.
+
+## Earlier state, kept because it recorded the wrong guesses
+
+### The kernel `.nv.info` association: measured state, and what is ruled out
 
 Our module loads and resolves, but the driver behaves as if the kernel's `.nv.info.<entry>` section is not
 there. The evidence is a marker test, not an argument:
