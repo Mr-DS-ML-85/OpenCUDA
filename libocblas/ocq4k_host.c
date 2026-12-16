@@ -38,7 +38,12 @@ static int ensure_loaded(void) {
     // and it is preferred when present: same numeric contract, 0 of 4096 rows differing by >1e-5 from the
     // CUDA twin. If the module is absent we keep the nvcc kernel, because a missing kernel must never turn
     // into a refused call for the caller.
-    g_mod_otx = oc_module_load(OC_Q4K_OTX_PTX, sizeof(OC_Q4K_OTX_PTX) - 1);
+    // OC_Q4K_FORCE_CUDA=1 keeps the nvcc kernel. Needed for any honest A/B: once the .otx kernel is
+    // preferred, a benchmark that calls oc_q4k_matvec_dp4a twice is measuring it against itself.
+    const char *force_cuda = getenv("OC_Q4K_FORCE_CUDA");
+    g_mod_otx = (force_cuda && *force_cuda && *force_cuda != '0')
+                    ? 0
+                    : oc_module_load(OC_Q4K_OTX_PTX, sizeof(OC_Q4K_OTX_PTX) - 1);
     if (g_mod_otx) {
         void *f = oc_module_fn(g_mod_otx, "oc_q4k_matvec_otx");
         if (f) { g_dp4a = f; g_dp4a_is_otx = 1; }
@@ -110,6 +115,11 @@ int oc_q8_1_quantize(uint64_t x, uint64_t xq, int nblocks) {
     int rc = oc_run(g_quant, (unsigned)nblocks, 32u, 0, args);
     return rc ? rc : oc_sync();
 }
+// Which implementation the library is using: 1 = our .otx kernel, 0 = the nvcc one. Exposed so a comparison
+// harness can assert it is comparing two DIFFERENT kernels. Twice in this task a "0 rows differ" result was
+// our kernel against itself; a signature that agrees is not a comparison.
+int oc_q4k_dp4a_is_otx(void) { ensure_loaded(); return g_dp4a_is_otx; }
+
 int oc_q4k_matvec_dp4a(uint64_t W, uint64_t xq, uint64_t y, int rows, int nb) {
     if (ensure_loaded() || !g_dp4a) return 1;
     void *args[5]; args[0]=&W; args[1]=&xq; args[2]=&y; args[3]=&rows; args[4]=&nb;

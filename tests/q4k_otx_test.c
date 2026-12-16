@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include "ocrt.h"
 #include "ocquant.h"
+int oc_q4k_dp4a_is_otx(void);
 int oc_q4k_matvec(uint64_t W, uint64_t x, uint64_t y, int rows, int nb, int threads);
 
 int oc_q8_1_quantize(uint64_t x, uint64_t xq, int nblocks);
@@ -78,6 +79,13 @@ int main(int argc, char **argv) {
         if (rel > worst) worst = rel;
         if (rel > 1e-5) bad++;
     }
+    // Guard: the library must be on the nvcc kernel for this comparison to mean anything.
+    if (oc_q4k_dp4a_is_otx()) {
+        printf("  REFUSED: library reference is our own .otx kernel - that would be a self-comparison.\n");
+        printf("  set OC_Q4K_FORCE_CUDA=1 (tests/q4k_otx_test.sh does).\n");
+        return 2;
+    }
+    printf("  reference: nvcc dp4a kernel (confirmed), subject: .otx kernel\n");
     printf("  .otx vs CUDA dp4a: %d of %d rows differ by >1e-5, worst relative %.3e\n", bad, rows, worst);
     printf("  y_ref[0]=%.6f  y_otx[0]=%.6f   y_ref[1000]=%.6f y_otx[1000]=%.6f\n",
            a[0], b[0], a[1000], b[1000]);

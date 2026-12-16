@@ -401,3 +401,29 @@ Measured through the library, same 9.4 MB working set, card idle:
 
 The `.otx` kernel is 1.42x behind the nvcc one because it reduces through shared memory with barriers where
 CUDA uses `shfl`, which this ISA does not have. That is the price of the reduction, stated rather than hidden.
+
+### A comparison has to prove it is comparing two things
+
+Wiring the `.otx` kernel as the library's preferred path silently broke the A/B that validated it: the harness
+called `oc_q4k_matvec_dp4a` as the reference, the library now returned the `.otx` kernel, and the run printed
+*"0 of 4096 rows differ, worst relative 0.000e+00"* — our kernel compared against itself.
+
+That is the **third** instance of the same defect class in this task (a false PASS on two zeroed arrays; a
+stale binary measured against a freshly edited source; now a self-comparison), so the fix is not a careful
+check, it is a refusal:
+
+* `oc_q4k_dp4a_is_otx()` reports which implementation the library is using;
+* the harness **refuses to run** (exit 2) if the reference is the `.otx` kernel;
+* `OC_Q4K_FORCE_CUDA=1` pins the library to the nvcc kernel for A/B;
+* the passing run now prints `reference: nvcc dp4a kernel (confirmed), subject: .otx kernel`.
+
+Verified A/B, back to back, card idle (0 % utilisation):
+
+| path | ms | GB/s |
+|---|---|---|
+| `.otx` decode (our assembler) | 0.030 | 318.7 |
+| nvcc dp4a twin | 0.023 | 411.5 |
+
+`0 of 4096 rows differ by >1e-5`, worst relative **9.638e-08**. Through the library API the `.otx` path measures
+290 GB/s at the same size (0.033 ms) because it is one row per block with 128 threads instead of the twin's
+8-rows-per-block geometry — a scheduling difference, not a numerical one.
