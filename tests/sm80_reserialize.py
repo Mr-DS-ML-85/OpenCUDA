@@ -69,27 +69,32 @@ def emit(m, shift=0):
                      m['phnum'], m['e_shentsize'], m['shnum'], shstrndx)
     return bytes(out)
 
-src = sys.argv[1]; dst = sys.argv[2]
-shift = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-m = parse(src)
-img = emit(m, shift)
-orig = open(src, 'rb').read()
-open(dst, 'wb').write(img)
+def main():
+  src = sys.argv[1]; dst = sys.argv[2]
+  shift = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+  m = parse(src)
+  img = emit(m, shift)
+  orig = open(src, 'rb').read()
+  open(dst, 'wb').write(img)
 
-print("in  %7d bytes\nout %7d bytes  (%d sections, %d program headers)"
+  print("in  %7d bytes\nout %7d bytes  (%d sections, %d program headers)"
       % (len(orig), len(img), m['shnum'], m['phnum']))
-if img == orig:
+  if img == orig:
     print("PASS: byte-identical round-trip - the writer covers every section, symbol and attribute payload")
     sys.exit(0)
-# Report the first difference and how many bytes differ, so the gap is named rather than implied.
-if len(img) != len(orig):
+  # Report the first difference and how many bytes differ, so the gap is named rather than implied.
+  if len(img) != len(orig):
     print("  length differs by %+d bytes" % (len(img) - len(orig)))
-n = min(len(img), len(orig))
-diff = [i for i in range(n) if img[i] != orig[i]]
-print("  %d of %d bytes differ; first at 0x%x" % (len(diff), n, diff[0] if diff else -1))
-if diff:
+  n = min(len(img), len(orig))
+  diff = [i for i in range(n) if img[i] != orig[i]]
+  print("  %d of %d bytes differ; first at 0x%x" % (len(diff), n, diff[0] if diff else -1))
+  if diff:
     i = diff[0] & ~15
     print("  orig 0x%05x: %s" % (i, orig[i:i+16].hex()))
     print("  ours 0x%05x: %s" % (i, img[i:i+16].hex()))
-print("FAIL: round-trip is not identical")
-sys.exit(1)
+  print("FAIL: round-trip is not identical")
+  sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

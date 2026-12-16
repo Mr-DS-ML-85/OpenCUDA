@@ -77,7 +77,15 @@ Nothing above a layer can be claimed while the layer below has an unproven gate.
 
 ## Phase A — finish the native code paths (L1–L2)
 
-**A1. Name the next sm_80 opcodes by observed effect.** *(in progress — this is where we are)*
+**A1a. Build our own minimal sm_80 kernel with correct `.nv.info`.**
+Patching a vendor kernel's `.text` does not work and the reason is measured: a warp-specialised kernel with
+its barriers intact but its code replaced answers `715 LAUNCH_OUT_OF_RESOURCES` for **all 27 kernels of the
+image**, while the untouched vendor code launches and runs. The harness must be ours: a kernel with one
+instruction and metadata we wrote. Measure the EIATTR record set from the vendor kernels we already parse (the
+same way `otxas` learned the sm_35 set), then: `1 param, `EXIT` only, clean exit on the 4060.
+Gate: `tests/sm80_minkernel_test.sh` — our metadata + our `EXIT` runs and syncs 0 on the 4060.
+
+**A1. Name the next sm_80 opcodes by observed effect.** *(blocked on A1a)*
 Method: start from `EXIT = 0x7918` (bits 0–15) and the three anchors present in all 27 kernels
 (`0000794d…`, `00007947…`, `00007918…`). For each candidate opcode, build a minimal kernel with
 `tests/sm80_reserialize.py` (container is proven), run it on the **RTX 4060**, and observe the effect

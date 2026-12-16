@@ -207,3 +207,37 @@ Most frequent opcodes: `0x72` 17 400×, `0x78` 11 204×, `0x7a` 9 385×, `0x79` 
 Which opcode is which instruction. That needs the pairing of a pattern with an effect observed on hardware,
 which is the next step, and it starts from two certainties: `EXIT = 0x7918` in bits 0–15, and the three
 all-kernel anchors above. Until an opcode is named by an observed effect it does not enter the encoder.
+
+## A1 attempt: the harness needs our own kernel metadata, not a patched vendor kernel
+
+To *name* an opcode you have to run one and observe its effect, so the first job was a harness: a container the
+driver accepts, containing an instruction we chose. The plan was to patch one `.text` of the shipped cuBLAS
+cubin and leave everything else (`.nv.info`, symbols, constant bank) as the vendor shipped it, so the only
+variable is the instruction (`tests/sm80_patch_text.py`).
+
+What happened, in order:
+
+| step | result |
+|---|---|
+| container round-trip, unchanged | **byte-identical, 20/20** — the container is not the problem |
+| vendor `.text`, zeroed 1 KB parameter block, launched on the 4060 | launch 0, sync **700 ILLEGAL_ADDRESS** — so the code really did execute and faulted on a null pointer |
+| our `.text` = `EXIT` × 248, same container, same launch | launch 0, sync **715 LAUNCH_OUT_OF_RESOURCES** |
+| the same substitution tried on **all 27 kernels** of the image | **0** reached a clean exit |
+
+`715` for strictly *less* work is the informative part. These are warp-specialised kernels: they use barriers
+and producer/consumer warp roles, and a warp that simply exits can leave a barrier that the rest of the block
+is still waiting on, which the driver reports at the launch/resource level rather than as a fault. Patching the
+code while keeping metadata that describes a warp-specialised, high-shared-memory kernel produces an
+inconsistent kernel, and the driver's answer is honest.
+
+**Conclusion for the roadmap:** the harness cannot come from a patched vendor kernel. It has to be **our own
+minimal kernel**, which means writing a correct sm_80 `.nv.info` from measurement — the EIATTR records that
+describe register count, block limits, barrier use and parameter layout. That is now A1a, and it is a smaller
+job than it sounds because every record can be measured from the vendor kernels we already parse (the same way
+`otxas` learned the sm_35 record set).
+
+Two defects found in our own tooling while trying, both fixed:
+* `tests/sm80_reserialize.py` executed its command line on *import*, so any tool importing it died inside the
+  module instead of doing its own work. The CLI is now under `if __name__ == "__main__"`.
+* the patch tool's `EXIT` constant was 17 bytes from a miscounted hex string; the assertion caught it before it
+  could produce a misleading result.
