@@ -160,7 +160,12 @@ kernel `.nv.info`, a 216-byte `.nv.rel.action` and `.nv.shared`. Launch is refus
 `spec/re/libcuda-errors.txt` had been misread, and `715` is ILLEGAL_INSTRUCTION). `cuFuncGetAttribute` reports
 nothing wrong, but `CONST_SIZE_BYTES` is **0** where the vendor's kernel reports **256**, so the constant bank is
 not being associated with the kernel. That is the next measurable target, and `tests/cubin_bindiff.py` is the
-tool that found it by diffing the fields the driver reads.
+tool that found it by diffing the fields the driver reads. Since then: adding the vendor's constant-bank records
+changes **nothing**, and neither does copying the vendor's whole kernel `.nv.info` — so the payload is ruled out
+and what remains is **how the driver associates a `.nv.info.<name>` with a kernel**. Four header permutations
+have been tried and are listed with their results in `spec/re/cubin-elf-format.md`. The one structural difference
+left is that the vendor's module `.nv.info` carries a 27-entry `0x2f` table (one record per kernel, naming its
+`.nv.shared` section) while ours carries one entry — that table is the next thing to test.
 
 Patching a vendor kernel's `.text` does not work and the reason is measured: a warp-specialised kernel with
 its barriers intact but its code replaced answers `715 LAUNCH_OUT_OF_RESOURCES` for **all 27 kernels of the

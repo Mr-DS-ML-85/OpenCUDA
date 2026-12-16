@@ -156,3 +156,33 @@ default and exposes the experiment as a knob. That inconsistency is recorded as 
 because a throwaway loader's error table had the same mistake; the conclusions drawn from it in `oc-0025`
 about warp specialisation are therefore about an *illegal instruction*, not a resource limit. The name is
 corrected here and in the tool; the earlier text is left in place and marked.
+
+## The kernel `.nv.info` association: measured state, and what is ruled out
+
+Our module loads and resolves, but the driver behaves as if the kernel's `.nv.info.<entry>` section is not
+there. The evidence is a marker test, not an argument:
+
+| observation | what it rules out |
+|---|---|
+| `cuFuncGetAttribute(MAX_THREADS_PER_BLOCK)` = **1024** (the default) although the kernel `.nv.info` says `{128,1,1}` | the driver does not read our `EIATTR` 0x05 |
+| adding the vendor's constant-bank records (`0x0a {5,0x160,0x1f8}` and `0x19 = 0x1f8`) changes **nothing**: `CONST_SIZE_BYTES` stays **0** where the vendor's kernel reports **256** | the driver does not read our kernel `.nv.info` at all, for any record |
+| `NUM_REGS` **does** track `.text`'s `sh_info` high byte (24 → 46 → 255 as that byte changes) | the `.text` section header *is* read; only the attribute section is not |
+| copying the vendor's kernel `.nv.info` byte for byte into our container changes nothing either | the problem is the **link between sections**, not the record contents |
+
+So the remaining unknown is exactly one thing: **how the driver decides which `.nv.info.<name>` belongs to which
+kernel.** Copying the vendor's records does not help, so it is not the payload; it is a header field or an
+ordering property this project has not yet identified.
+
+Ruled out so far, each by a run rather than by reasoning:
+
+1. `sh_info` = kernel symbol index (our original choice) → module loads, attributes ignored.
+2. `sh_info` = `.text` section index (what the vendor's own layout shows: `.text` at 63, siblings at `0x3f`) →
+   `cuModuleGetFunction` returns `200 INVALID_IMAGE`.
+3. symbol order matching the vendor (kernel function symbol at index 1, `st_other = 0x10`) → same as 1.
+4. the payload: vendor's own `.nv.info` bytes → no effect.
+
+The next experiment is a property this document does not answer, and it is written down as such rather than
+guessed: the vendor's module `.nv.info` carries **27 records of attr `0x2f`**, one per kernel, of the form
+`{.nv.shared section index, shared bytes}`. Our module carries exactly one such record. It is the only
+structural difference left between a module whose attributes are honoured and one whose are not, so the
+candidate to test is whether that table is what the driver walks in order to *find* each kernel's sections.

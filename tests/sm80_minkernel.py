@@ -42,7 +42,8 @@ def rec_empty(attr):                   # fmt 0x01: no payload
 def rec_payload(attr, payload):        # fmt 0x04: the word is a length
     return struct.pack('<BBH', 0x04, attr, len(payload)) + payload
 
-def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, kern_info=None, regs=None, text_regs=None, textinfo=None):
+def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, kern_info=None, regs=None,
+          text_regs=None, textinfo=None, paramrec=False):
     text = b''.join(words) if words else EXIT
     text += EXIT * ((1024 - len(text) % 1024) // 16 % 64)   # pad to a multiple of 1 KiB, at most 1 KiB-16
     cbank = bytes(CBANK)
@@ -57,6 +58,12 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
     ninfo_k += rec_value(0x1b, regs if regs is not None else REGS)   # REGCOUNT
     ninfo_k += rec_empty(0x04)
     ninfo_k += rec_payload(0x05, struct.pack('<III', threads, 1, 1))  # MAX_THREADS
+    if paramrec:
+        # The vendor's constant-bank records: 0x0a carries {cbank, offset, size} and 0x19 carries the same size
+        # on its own. Our module was reporting CONST_SIZE_BYTES = 0 where the vendor reports 256, which is
+        # exactly what these records would explain.
+        ninfo_k += rec_payload(0x0a, struct.pack('<IHH', 5, 0x160, 0x1f8))
+        ninfo_k += rec_value(0x19, 0x1f8)
 
     # module .nv.info: the vendor's carries one record per kernel; ours carries the version record alone and
     # we test whether that is sufficient rather than assuming it.
@@ -145,12 +152,14 @@ def main():
     sm, threads, words = 80, 128, []
     reloc, shared, mod_info, kern_info = b'', False, None, None
     regs = text_regs = textinfo = None
+    paramrec = False
     i = 2
     while i < len(sys.argv):
         a = sys.argv[i]
         if a == '--entry': entry = sys.argv[i+1]; i += 2
         elif a == '--arch': sm = int(sys.argv[i+1]); i += 2
         elif a == '--threads': threads = int(sys.argv[i+1]); i += 2
+        elif a == '--paramrec': paramrec = True; i += 1
         elif a == '--textinfo': textinfo = int(sys.argv[i+1], 0); i += 2
         elif a == '--regs': regs = int(sys.argv[i+1]); i += 2
         elif a == '--textregs': text_regs = int(sys.argv[i+1]); i += 2
@@ -165,7 +174,7 @@ def main():
             h = sys.argv[i+1].replace('0x', '')
             words.append(bytes.fromhex(h.zfill(32))); i += 2
         else: i += 1
-    img = build(entry, sm, threads, words, reloc, shared, mod_info, kern_info, regs, text_regs, textinfo)
+    img = build(entry, sm, threads, words, reloc, shared, mod_info, kern_info, regs, text_regs, textinfo, paramrec)
     open(out_path, 'wb').write(img)
     print("wrote %s: %d bytes, entry %s, sm_%d, e_flags 0x%06x, %d instruction(s), thread limit %d"
           % (out_path, len(img), entry, sm, eflags(sm), len(words) or 1, threads))
