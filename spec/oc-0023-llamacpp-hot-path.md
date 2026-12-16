@@ -284,3 +284,34 @@ The harness now fails loudly instead of passing: it detects that both outputs ar
 *"both outputs are zero - nothing was compared"*. Before that guard it printed **PASS on two empty arrays**,
 which is the exact class of false success this project exists to catch — and it was caught by insisting the
 numbers be plausible before comparing them.
+
+## The 716 is a fault inside the launched kernel, not the copy path
+
+The previous section guessed at the copy path. It is not the copy path: the `.otx` **launch** is what fails, and
+after it the whole context is poisoned (sticky error), which is why every later `DtoH` — including from a
+freshly allocated buffer — returns `716`.
+
+Minimal reproduction (`tests/otx_fault_bisect.c`, same process, one `DtoH` after each stage):
+
+| stage | 16 KB `DtoH` |
+|---|---|
+| after all allocations | ok |
+| after `oc_q8_1_quantize` | ok |
+| after `oc_q4k_matvec_dp4a` (CUDA/nvcc twin) | ok |
+| after `oc_q4k_matvec` (exact float) | ok |
+| after `oc_module_load` of the `.otx` | ok |
+| **after `oc_run` of the `.otx` kernel** | **716, and sticky from then on** |
+
+Two further facts narrow it:
+
+* it happens with **grid = 1 row**, so it is not an index that runs off the end of a big matrix;
+* it still happens with the **shared-memory reduction removed entirely** (`tests/gen_q4k_otx_nored.py`
+  stores each thread's partial directly to `y`), so the reduction and `shared.addr` are not the cause.
+
+What remains is the decode body: the `dp4a` chain, the scale unpack, or one of the four pointer computations.
+The next bisect is mechanical and specified: strip `dp4a` (keep the loads), then strip each load in turn, until
+the launch stops faulting — with `tests/otx_fault_bisect.c` unchanged, since it already reports per-stage.
+
+Worth stating plainly: **the `.otx` Q4_K kernel is not yet usable.** It compiles, loads and launches, and its
+CUDA twin produces correct values (row0 = 1808.354736) — but this kernel faults on first launch, so it has
+never produced a validated result. Nothing in this document claims otherwise.
