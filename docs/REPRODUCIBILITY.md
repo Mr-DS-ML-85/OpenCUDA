@@ -88,6 +88,8 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/fetch_vendor_cubins.sh` | populate .cache/vendor-cubins; refuses honestly on CUDA 13 (compressed) |
 | `tests/fixtures/rel16_zero.bin` | a 16-byte empty .nv.rel.action: its presence is load-critical, its content is not |
 | `tests/sm80_onekernel_test.sh` | a module WE assemble loads, launches and syncs 0 with our instruction in it |
+| `tests/sass80_effect_probe.sh` | classify an instruction word by what it does to a faulting kernel |
+| `tests/sass80_harvest_words.py` | one real .text instruction word per opcode, with frequencies |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |
 | `tests/gen_reproducibility_doc.py` | generates docs/REPRODUCIBILITY.md from the tree |
 | `tests/cubin_load.c` | minimal dlopen driver loader: does the driver accept this image? |

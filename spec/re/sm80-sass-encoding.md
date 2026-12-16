@@ -156,3 +156,56 @@ literal, so a module with one good instruction was followed by 63 illegal ones. 
 single correct instruction cannot make an image legal. Confirm it against the vendor's own last 16 bytes before
 trusting any hand-written literal (`xxd` on an extracted cubin is enough), and keep the `assert len(EXIT) == 16`
 in the builder.
+
+## Classifying opcodes by observed behaviour (first pass, 40 opcodes)
+
+`tests/sass80_effect_probe.sh` + `tests/sass80_harvest_words.py`. Method: harvest **one real 16-byte word per
+opcode from `.text` sections only**, then write each as instruction 0 of a kernel that faults on its zeroed
+parameters.
+
+| outcome | meaning |
+|---|---|
+| `0` | control flow changed — the faulting body was never reached |
+| `700` | execution ran into the body: not a control transfer |
+| `715` | not a valid instruction in that slot |
+| `HANG` | execution never returned: a loop or a self-branch |
+
+Results on `cubin_sm80_117_1169256B.bin` (40 opcodes, frequencies included so the sample can be judged):
+
+| opcode | freq | outcome | observed word |
+|---:|---:|---|---|
+| `0x72` | 17 400 | no-op-like | `9072000000000000e000000000000000` |
+| `0x78` | 11 204 | no-op-like | `82780500ffffffff0000000000e40f00` |
+| `0x7a` | 9 385 | no-op-like | `0c7a00ff00a400007052f00300e20f00` |
+| `0x79` | 5 678 | no-op-like* | `c0790100000000000404000000041000` |
+| `0x7c` | 3 581 | no-op-like | `827c0400050000000000000800e40f00` |
+| `0xa9` | 60 | **CONTROL** | `4da90000000000000000800300f40f00` |
+| `0xb9` | 65 | **HANG** | `47b90000d00000000000800300ea0f01` |
+
+\* the `0x79` word harvested first is *not* the `0x794d` terminator — the family contains several instructions, so
+"the first word with this opcode" says nothing about the opcode as a class. That is why the table is a census of
+*words*, not of *opcodes*, and why each instruction has to be observed on its own.
+
+### Findings
+
+1. **`0xa9` changes control flow** where 38 other words do not. Its shape `4da9 0000 0000 0000 8003 00f40f00` is
+   one field away from the terminator `0x794d ... 00008003 00fe0a00`, which is consistent with a conditional
+   member of the same family rather than a separate mechanism.
+2. **`0xb9` hangs**, and its control word ends `...0f01` where the branch-like words end `...0fea`. A single bit
+   in the control word separates "finishes" from "never returns" for this shape — a hypothesis to test, not a
+   finding.
+3. **The `0x?9` family** (`0x49`, `0x69`, `0x89`, `0xa9`, `0xc9`, `0xd9`) all carry `00008003` in bits 64–95 and
+   `00ea0f00` or `00f40f00` in the control word, with a 32-bit field in bits 16–47 that is small for the words
+   that do not hang. Same layout, different condition: a *family*, and naming its members is the next job.
+
+### Refuted immediately
+
+The first harvest scanned every `SHT_PROGBITS` section, which includes `.nv.constant0`. A constant bank is data,
+so most of its words came back `715 invalid` and the table classified nothing. Harvesting must be restricted to
+`.text.` sections **by name**, and the script now does that.
+
+### Limit of this method
+
+It cannot name an arithmetic effect. "No-op-like" means only "does not transfer control"; the word may add, load,
+or shuffle registers and this probe cannot tell. That requires a write channel: a device buffer passed as a
+parameter, filled with a known pattern, read back after the launch.

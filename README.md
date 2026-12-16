@@ -19,6 +19,7 @@ the build if one appears in code position anywhere in the tree.
 | **q8_1 quantiser** | byte-identical to a host reference | — |
 | **`otxas` cubin** on a GT 710 (`sm_35`) | `cuModuleLoadData` 0 → launch 0 → sync 0 | loads and executes |
 | **`sm_80` container** | re-emitted **20 of 20** cubins byte-identically, and a re-laid-out image the driver loads | ours |
+| **our own `sm_80` module** | load 0, resolve 0, launch 0, **sync 0** — our header, sections, symbols, metadata and instruction | built from measurements only |
 
 Every number above is a command in this repository, not a claim: see [Reproducing it](#reproducing-it).
 
@@ -28,6 +29,7 @@ Every number above is a command in this repository, not a claim: see [Reproducin
 |---|---|---|
 | **GeForce GT 710** — GK208B, `sm_35`, driver 470 | `otxas` emits a **cubin** containing our own SASS | **executes** |
 | **GeForce RTX 4060** — `sm_89`, driver 620, CUDA 13.1 | `ocgen` emits **PTX**, driver JITs it | runs at the figures above |
+| **same 4060** | a hand-built **`sm_80` cubin**: our ELF header, section table, symbols, `.nv.info` and instruction | **executes** (`synchronize 0`) |
 
 The same `sm_35` cubin handed to the 4060 gives `209 NO_BINARY_FOR_GPU` — which is the correct answer, and
 `tests/otxas_arch_test.sh` asserts it. `otxas --arch sm_89` **refuses** (exit 3) rather than emit Kepler words
@@ -110,6 +112,14 @@ bash tests/q4k_exact_otx_test.sh               # exact decode, four shapes, bit-
 bash tests/q8_1_otx_test.sh                    # quantiser byte-identical over 512 blocks
 bash tests/libocuda_gemm.sh                    # GEMM through our driver API only
 
+bash tests/build_launch_params.sh              # the driver harness, dlopen only: no CUDA toolkit
+bash tests/fetch_vendor_cubins.sh              # vendor images to measure; says so honestly when it cannot
+bash tests/sm80_minkernel_test.sh              # our own sm_80 module: load, resolve, launch, sync 0
+bash tests/sm80_exit_silicon_test.sh           # which word terminates a kernel, decided by probe not by frequency
+bash tests/sm80_onekernel_test.sh              # a single-kernel module we assemble, running our instruction
+bash tests/sm80_association_test.sh            # .nv.info <-> .text association, proven by degrading a vendor image
+bash tests/sass80_effect_probe.sh              # classify instruction words by observed behaviour
+
 bash tests/otxas_arch_test.sh                  # cubin contract + sm_89 refusal + both cards
 bash tests/sm80_container_test.sh              # 20/20 round-trip, then a re-layout the driver loads
 bash tests/sm80_minkernel.py /tmp/m.cubin --shared --reloc <blob>   # our own sm_80 module
@@ -150,7 +160,7 @@ Stated plainly, with the measurement that shows where it stands:
 
 | not done | state |
 |---|---|
-| **Native `sm_80+` code from our own assembler** | Our module **loads and resolves** (`cuModuleLoadData` 0, `cuModuleGetFunction` 0) but launch answers `701 LAUNCH_OUT_OF_RESOURCES`. The driver ignores our `.nv.info` entirely — proven by marker tests, and by the fact that copying the vendor's own `.nv.info` byte-for-byte changes nothing. The association between a `.nv.info.<name>` and its kernel is the open question. |
+| **Native `sm_80+` code from our own assembler** | **Our module now runs**: load 0, resolve 0, launch 0, sync 0, with `MAX_THREADS_PER_BLOCK` read from our own record. What is missing is the *instruction set*: we can encode one terminator (`0x794d`) and nothing else, so the encoder is the active work. Two of our own bugs were the whole gap, both recorded: `.nv.constant0`'s pointer must name the `.text` section, and the word we had called `EXIT` (`0x7918`) is padding — the terminator is `0x794d`. |
 | **Native backend submission** | Needs `nvidia_rs.ko` running and a `MemWrite` implementation over the channel's USERD page. Both hosts run closed drivers, so every `cuLaunchKernel` here goes through the vendor shim selected by `OC_VENDOR_DRIVER=1`, and the runtime says so on stderr. |
 | **cuDNN, cuFFT, cuSPARSE, cuRAND, cuSOLVER, NCCL, TensorRT** | Not started. `docs/ROADMAP.md` phases C and D sequence them, with TensorRT explicitly last because it is a graph compiler that needs everything beneath it. |
 | **Doorbell** | `ocring`'s is a mock atomic store; the persistent-dispatch benchmark is a **tie**, not a win. Do not quote it as faster. |
@@ -182,7 +192,10 @@ our own census, and keep a known-good configuration while varying one thing at a
 Corrections made in the open, because the route to a bug is the most useful artefact: a "6 % regression" that
 was +18 %; a swizzle "2× regression" retracted after the card proved to be busy; a Q4_K bandwidth figure
 withdrawn; `715` misread as out-of-resources when it is `ILLEGAL_INSTRUCTION`; kernel symbols assumed `GLOBAL`
-when every vendor cubin has them `LOCAL`; and a harness that "passed" comparing a kernel to itself.
+when every vendor cubin has them `LOCAL`; a harness that "passed" comparing a kernel to itself; and the largest
+one — **the word this project called `EXIT` for months is padding**. It is the most common *last* word in a kernel,
+which is why a survey picked it, and it terminates nothing. The terminator is `0x794d`, and a *faulting* kernel used
+as a probe is what proved it: ending the kernel early is observable, being busy is not.
 
 ---
 

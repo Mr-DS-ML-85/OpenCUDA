@@ -153,32 +153,45 @@ Nothing above a layer can be claimed while the layer below has an unproven gate.
 
 ## Phase A — finish the native code paths (L1–L2)
 
-**A1a. Build our own minimal sm_80 kernel with correct `.nv.info`.** *(module now LOADS; launch still refused)*
-Status: `tests/sm80_minkernel.py` builds a complete sm_80 module from scratch and it **loads**
-(`cuModuleLoadData` 0, `cuModuleGetFunction` 0). Four things had to be present together: module `.nv.info`,
-kernel `.nv.info`, a 216-byte `.nv.rel.action` and `.nv.shared`. Launch is refused with **701 LAUNCH_OUT_OF_RESOURCES** (note: `701`, not `715` — our own error census in
-`spec/re/libcuda-errors.txt` had been misread, and `715` is ILLEGAL_INSTRUCTION). `cuFuncGetAttribute` reports
-nothing wrong, but `CONST_SIZE_BYTES` is **0** where the vendor's kernel reports **256**, so the constant bank is
-not being associated with the kernel. That is the next measurable target, and `tests/cubin_bindiff.py` is the
-tool that found it by diffing the fields the driver reads. Since then: adding the vendor's constant-bank records
-changes **nothing**, and neither does copying the vendor's whole kernel `.nv.info` — so the payload is ruled out
-and what remains is **how the driver associates a `.nv.info.<name>` with a kernel**. Four header permutations
-have been tried and are listed with their results in `spec/re/cubin-elf-format.md`. The one structural difference
-left is that the vendor's module `.nv.info` carries a 27-entry `0x2f` table (one record per kernel, naming its
-`.nv.shared` section) while ours carries one entry — that table is the next thing to test.
+**A1a. Build our own minimal sm_80 kernel with correct `.nv.info`. ✅ DONE**
+Gate: `tests/sm80_minkernel_test.sh` — **PASS**: our own ELF header, section table, symbol table, `.nv.info`
+records, instruction and layout give `module load 0`, `get function 0`, `MAX_THREADS_PER_BLOCK 128` **from our
+own record**, `launch 0`, `synchronize 0` on the RTX 4060.
 
-Patching a vendor kernel's `.text` does not work and the reason is measured: a warp-specialised kernel with
-its barriers intact but its code replaced answers `715 LAUNCH_OUT_OF_RESOURCES` for **all 27 kernels of the
-image**, while the untouched vendor code launches and runs. The harness must be ours: a kernel with one
-instruction and metadata we wrote. Measure the EIATTR record set from the vendor kernels we already parse (the
-same way `otxas` learned the sm_35 set), then: `1 param, `EXIT` only, clean exit on the 4060.
-Gate: `tests/sm80_minkernel_test.sh` — our metadata + our `EXIT` runs and syncs 0 on the 4060.
+What the gap actually was, after many wrong guesses, and only two of them were ours:
 
-**A1. Name the next sm_80 opcodes by observed effect.** *(blocked on A1a)*
-Method: start from `EXIT = 0x7918` (bits 0–15) and the three anchors present in all 27 kernels
-(`0000794d…`, `00007947…`, `00007918…`). For each candidate opcode, build a minimal kernel with
-`tests/sm80_reserialize.py` (container is proven), run it on the **RTX 4060**, and observe the effect
-(no-op / write a value / branch). Only an opcode whose effect is observed enters the encoder.
+| finding | how it was found |
+|---|---|
+| `.nv.info.<k>.sh_info` must be the kernel's `.text` **section index** | degrading a working vendor image: 62/64/9/90 → silent fallback to `MAX_THREADS 1024`, 63 → honoured |
+| `.nv.constant0.<k>` and `.nv.shared.<k>` carry the **same** pointer | 27 of 27 kernels, population check — an earlier claim that they carry a *symbol* index was refuted |
+| only the `0x05` MAX_THREADS record is load-bearing | dropping each of the vendor's nine records in turn |
+| our `0x37` record invalidated the image (`fmt 0x03` vs the vendor's `fmt 0x04`) | the difference between a `200` and a working module |
+| the word we called `EXIT` (`0x7918`) is **padding**; the terminator is **`0x794d`** | a faulting kernel as probe: write the candidate as instruction 0 and see whether the fault disappears |
+| the four layout differences (null section, `.nv.shared`, section order, module `.nv.info` size) | reproduced with `--vendorlayout`; **none of them mattered** |
+
+**A1. Name the next sm_80 opcodes by observed effect. ▶ STARTED (probe built and run)**
+`tests/sass80_effect_probe.sh` writes a candidate word as instruction 0 of a kernel that **faults** on its zeroed
+parameters, so the outcome classifies the word:
+
+| outcome | meaning |
+|---|---|
+| `0` | control flow changed — the fault never happened |
+| `700` | execution ran into the body, so the word is not a control transfer |
+| `715` | not a valid instruction in that slot |
+| `HANG` | stayed in the kernel: a loop or a self-branch |
+
+First run over 40 opcodes harvested from `.text` only (`tests/sass80_harvest_words.py`, so the words are real
+encodings, not inventions): `0xa9` is the only word that **changed control flow**, `0xb9` **hangs**, and the rest
+ran into the body. The `0x?9` family (`0x49`, `0x69`, `0x89`, `0xa9`, `0xc9`, `0xd9`) share the shape
+`[dest] [imm] 00008003 00ea0f00` and look like one control-transfer family with different condition bits —
+hypothesis, not finding, until each is observed individually.
+
+**Refuted on the first attempt:** the harvest originally scanned every `SHT_PROGBITS` section, which includes
+`.nv.constant0`. A constant bank is data, so most of its "instructions" came back `715` and the table measured
+nothing. Instruction words must be harvested from `.text.` sections by name.
+
+What this probe cannot do: name an *arithmetic* effect. That needs an observation channel — a device buffer
+passed as a parameter and read back — which is the next step.
 Gate: `tests/sass80_encode_test.sh` — a 2-instruction kernel (`MOV`-equivalent + `EXIT`) that writes a known
 value to a buffer, run on the 4060, read back correct, encoded entirely by us.
 
