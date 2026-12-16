@@ -240,3 +240,47 @@ They were not wasted — they established *where* the cost is, which is what mad
 right the moment it appeared. But the sequence is the lesson: **four boots of varying the maths, then one
 lookup of how the reference does it.** The lookup should have come first, and the probe that proved the
 kernel was instruction-bound is what justified believing the answer.
+
+## The Q4_K decode in our own ISA — and the bug that validation found in our runtime
+
+`tests/gen_q4k_otx.py` emits `oc_q4k_matvec_otx`: the Q4_K x q8_1 matvec in `.otx`, block-per-row with a
+shared-memory reduction (the ISA has no warp shuffle), 8 `dp4a` per 32-weight sub-block, min term folded
+through q8_1's precomputed sum. It compiles through `ocgen` and loads and launches through `ocrt` — **no
+`nvcc` anywhere in the path**.
+
+Getting there needed four ISA additions, each of which failed with no useful message (all now covered by
+`tests/otx_dp4a_test.sh`):
+
+| addition | how it failed |
+|---|---|
+| `dp4a a, b, acc -> dst` | did not exist |
+| `s32` register class | PTX rejects `.b32` in `dp4a` → bare "module load failed" |
+| `.version` follows the target | 7.4 with `.target sm_89` → "load failed", no detail |
+| `cvt.rn.f32.u32` / `cvt.rn.f32.s32` | ptxas: "Rounding modifier required" — the u32 form was a **latent bug** for every kernel that would have used it |
+
+Two more defects were mine, not the toolchain's: every thread summed **all** sub-blocks (`s` started at 0
+instead of `tid`), and hex immediates are not accepted by the `.otx` parser (`0x0F0F0F0F` had to be written
+as `252645135`).
+
+### What is verified, and what is not
+
+```
+row0: exact(float) = 1808.354736   dp4a = 1808.401611   ratio 1.0000
+```
+
+The `.otx` kernel produces the same magnitudes as the CUDA twin on the same inputs. Full-row comparison is
+**blocked by a bug in our own runtime**:
+
+```
+d2h failed: rc1=716 rc2=716 (cuMemcpyDtoH failed (rc=716))
+```
+
+`716` is `CUDA_ERROR_MISALIGNED_ADDRESS`, and it happens only for the **16 KB** copy — 4-byte copies from the
+same buffers succeed, and `tests/q4k_bench.c` has been copying 16 KB from device memory all along. So the
+fault is in the copy path used here, not in the kernel, and it is a real defect in our driver API: a large
+`DtoH` fails while a small one works.
+
+The harness now fails loudly instead of passing: it detects that both outputs are zero and reports
+*"both outputs are zero - nothing was compared"*. Before that guard it printed **PASS on two empty arrays**,
+which is the exact class of false success this project exists to catch — and it was caught by insisting the
+numbers be plausible before comparing them.

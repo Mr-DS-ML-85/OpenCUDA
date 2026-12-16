@@ -628,7 +628,7 @@ pub fn to_ptx(p: &Program) -> String {
                 s.push_str(&format!("\tld.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
             }
             Instr::CvtF32U32 { src, dst } => {
-                s.push_str(&format!("\tcvt.f32.u32\t{}, {};\n", r(dst), r(src)));
+                s.push_str(&format!("\tcvt.rn.f32.u32\t{}, {};\n", r(dst), r(src)));
             }
             Instr::CvtF32S32 { src, dst } => {
                 s.push_str(&format!("\tcvt.rn.f32.s32\t{}, {};\n", r(dst), r(src)));
