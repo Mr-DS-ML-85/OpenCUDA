@@ -324,7 +324,7 @@ bash libocuda/run_tests.sh     # build + 21 assertions
 
 | component | state | evidence |
 |---|---|---|
-| `libocuda` (driver API) | ✅ 21 exports, 0 NVIDIA linkage | `dlopen` contract test, 27 assertions |
+| `libocuda` (driver API) | ✅ 20 `cu*` entry points, 0 NVIDIA linkage | `dlopen` contract test, 27 assertions; census is `nm -D --defined-only libocuda.so \| grep -c ' T cu'` |
 | `libocudart` native | ✅ 46 `cuda*` exports, 0 NVIDIA linkage | contract test, 32 assertions |
 | `cudaGetDeviceProperties` | ✅ layout proven identical | `sizeof` 1008/1008, 41 offsets equal |
 | `cudaMemGetInfo` | ✅ real accounting | 1 MiB alloc moved free by exactly 1048576 B |
