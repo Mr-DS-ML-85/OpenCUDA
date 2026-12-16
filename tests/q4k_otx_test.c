@@ -66,6 +66,11 @@ int main(int argc, char **argv) {
 
     float *a = malloc(rows * 4), *b = malloc(rows * 4);
     int rc1 = oc_d2h(a, y_ref, (size_t)rows * 4), rc2 = oc_d2h(b, y_otx, (size_t)rows * 4);
+    if (rc1 || rc2) {                       // retry after settling: is a pending kernel the trigger?
+        oc_sync(); oc_sync();
+        rc1 = oc_d2h(a, y_ref, (size_t)rows * 4); rc2 = oc_d2h(b, y_otx, (size_t)rows * 4);
+        if (!rc1 && !rc2) printf("  (second attempt succeeded after an extra sync)\n");
+    }
     if (rc1 || rc2) { printf("d2h failed: rc1=%d rc2=%d (%s)\n", rc1, rc2, oc_last_error()); return 1; }
     double worst = 0; int bad = 0;
     for (int r = 0; r < rows; r++) {
