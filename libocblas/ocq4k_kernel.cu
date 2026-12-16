@@ -237,7 +237,7 @@ extern "C" __global__ void oc_q4k_matvec_probe_kernel(const oc_q4k_block *__rest
 // NUMERIC CONTRACT CHANGE, stated plainly: quantising the activations perturbs the result by ~1e-3 relative.
 // llama.cpp accepts that; our float kernel is exact to 1e-6 and stays the default. This path exists because
 // it is what the ecosystem actually runs.
-typedef struct { float d; int s; uint32_t qs[8]; } oc_q8_1;   // 32 int8 values + scale + their sum
+// oc_q8_1 comes from ocquant.h, which is the single definition (a second copy here failed the build).
 
 extern "C" __global__ void oc_q8_1_quantize_kernel(const float *__restrict__ x, oc_q8_1 *__restrict__ y,
                                                   int nblocks) {
