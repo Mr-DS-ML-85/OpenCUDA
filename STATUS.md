@@ -202,7 +202,13 @@ measured from genuine cubins extracted out of a CUDA 11.5 library with no vendor
 128-bit SASS encoder yet, and Kepler words under an Ada flag would load and then fault. Evidence:
 `spec/oc-0025-otxas-elf-contract.md`, `tests/otxas_arch_test.sh`.
 
-### sm_80+ encoder: step 1 measured, nothing more
+### sm_80+ container: **ours, verified** · encoder: step 1 measured, nothing more
+
+`tests/sm80_reserialize.py` parses a cubin and re-emits it. **20 of 20** extracted cubins round-trip
+**byte-identically** (sm_35…sm_86, 5–117 sections, up to 1 169 256 bytes). Identical bytes only prove copying,
+so the writer was re-run with +16 bytes of padding per section: a different file, different offsets — and the
+driver **loads it and resolves a kernel entry** on the RTX 4060. The container layer for sm_80+ is therefore
+done; only the instruction bytes remain.
 
 `tests/sass80_survey.sh` on a genuine sm_80 kernel cubin (27 `.text` sections):
 
@@ -219,7 +225,7 @@ Opcode field layout, register encoding and immediate forms are **not** known yet
 | blocked | reason |
 |---|---|
 | `openlibcuda` native submission | both hosts run closed kernel drivers; `nouveau` rejected |
-| native `sm_80+` cubin from `otxas` | needs an encoder for the 128-bit Ampere/Ada encoding; no CUDA SASS backend exists in our disassembler, so it is a measured campaign (step 1 done, `spec/oc-0025`) |
+| native `sm_80+` **code** from `otxas` | the container works (round-trip exact, driver loads our layout); what is missing is the encoder for the 128-bit Ampere/Ada instruction encoding. No CUDA SASS backend exists in our disassembler, so it is a measured campaign — step 1 done, `spec/oc-0025` |
 | pseudocode via revula | snap Ghidra needs JDK 25, revula launches JDK 21 |
 
 ## `occublas-core` (Rust) — binary #2 implemented from its own RE

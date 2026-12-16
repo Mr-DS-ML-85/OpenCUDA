@@ -95,7 +95,12 @@ $ bash tests/otxas_arch_test.sh
 PASS
 ```
 
-**What is not done: a native `sm_80+` cubin from `otxas`.** Ampere and Ada use 128-bit instruction words
+**The sm_80+ container is ours.** `tests/sm80_container_test.sh` round-trips **20 of 20** extracted cubins
+byte-identically, then re-emits the same structure at *different* offsets (+16 bytes per section, 1 169 256 →
+1 173 624 bytes) and the driver loads it and resolves a kernel entry on the 4060. Identical bytes alone would
+only prove we can copy a file, so the re-layout is the claim that counts.
+
+**What is not done: native `sm_80+` *code* from `otxas`.** Ampere and Ada use 128-bit instruction words
 with an encoding unrelated to Kepler's, and `otxas --arch sm_89` refuses (exit 3) rather than emit Kepler
 words under an Ada flag — an image that would load and then fault, which is a fake success and the one
 thing this project does not ship. Step 1 of that campaign is measured and reproducible

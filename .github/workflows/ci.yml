@@ -66,6 +66,11 @@ jobs:
       - name: sm_80 instruction format survey
         run: bash tests/sass80_survey.sh
 
+      # Container layer: 20/20 byte-identical round-trips, then a re-laid-out image loaded by the driver.
+      # SKIPs without a vendor library or a GPU, and says so rather than passing.
+      - name: sm_80 container round-trip + re-layout
+        run: bash tests/sm80_container_test.sh
+
   # Hardware-dependent checks (L4-L6) cannot run on hosted runners:
   # no GPU, no vendor driver, no libcuda. They are verified on real hardware and
   # recorded in STATUS.md / spec/. Do not fake them here.

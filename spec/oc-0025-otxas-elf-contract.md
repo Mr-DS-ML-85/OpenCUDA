@@ -131,3 +131,35 @@ observed on hardware.
 ```
 python3 tests/sass80_survey.py /tmp/cubins/cubin_sm80_*.bin
 ```
+
+## Step 2: the sm_80 container is ours — measured two ways
+
+Before encoding a single Ampere instruction it is worth knowing whether we can *write the container* one would
+live in. `tests/sm80_reserialize.py` parses a cubin into a description (sections with names, types, flags,
+links, infos, alignments, payloads, program headers) and lays the file out again from that description.
+
+| claim | result |
+|---|---|
+| round-trip is exact | **20 of 20** extracted cubins re-emit **byte-identically** — sm_35 through sm_86, 5 to 117 sections, up to 1 169 256 bytes |
+| identical bytes prove only that we can copy a file | so the emit was re-run with **+16 bytes of padding before every section** |
+
+The re-laid-out image is a different size (1 169 256 → 1 173 624), has different offsets, and the driver
+**loads it and resolves a real kernel entry** on the RTX 4060:
+
+```
+  ok   re-laid out: 1169256 -> 1173624 bytes, offsets differ, structure identical
+  ok   driver loaded OUR layout and resolved the entry
+```
+
+So the container layer for sm_80+ is complete and verified on the hardware that runs it. What remains is
+purely the instruction bytes: an encoder for the 128-bit encoding, starting from the `EXIT` measured above.
+
+Two facts recorded because they cost time:
+* `STO_CUDA_ENTRY` is **0x10** on sm_70+ cubins, not `0x8` (that is Kepler). Looking for 0x8 in an sm_80
+  image finds no kernel symbols at all, and "no entry found" reads like a broken image when it is not.
+* a writer must reserve the section header table before packing into it; writing 64 bytes per section into a
+  buffer that has not grown yet is a crash in the writer, not a defect in the format.
+
+```
+bash tests/sm80_container_test.sh
+```
