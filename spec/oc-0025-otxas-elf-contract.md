@@ -81,3 +81,28 @@ the one thing this project does not ship. The next real step for a native sm_89 
 python3 tests/fatbin_extract.py /path/to/libcublasLt.so.11.5.2.43 /tmp/cubins   # genuine cubins, no toolchain
 bash tests/otxas_arch_test.sh                                                    # structure + refusal + both cards
 ```
+
+## The container path works for both arches through our own runtime
+
+`tests/ocrt_cubin_test.sh` loads a genuine cubin through `ocrt` -> `cuModuleLoadData` on whatever GPU is
+present, trying the extracted images largest-first and letting the driver decide which one this card can run.
+On the RTX 4060 it loads the 1 169 256-byte sm_80 kernel image; on the GT 710 it loads ours. So the toolkit's
+container path is arch-agnostic; the open question is only who *produces* the sm_80+ image.
+
+## What is not done, stated plainly
+
+A native sm_80/sm_89 image from `otxas` is **not** done and was not attempted here. Ampere and Ada use 128-bit
+instruction words with an encoding unrelated to Kepler's, and nothing in our toolchain can decode them: the
+disassembler available to us (revula → capstone/r2/objdump) covers x86, ARM, MIPS, RISC-V and PPC, with no CUDA
+SASS backend, and the vendor's own disassembler is exactly what this project does not use.
+
+Starting that campaign needs, in order:
+
+1. instruction size and boundary determination for an extracted sm_80 kernel (128-bit words, scheduling control
+   bits in the high word) — measurable from the extracted `.text` alone;
+2. a decode table built by pairing repeated byte patterns with effects observed on hardware, not by guesswork;
+3. a round-trip test: re-encode each decoded instruction and require the bytes to match the vendor image
+   **bit-for-bit**, exactly as `oc-0023` did for Kepler's `EXIT`/`NOP`.
+
+Until then the RTX 4060 is served by the PTX path, which is not a workaround: it is 410 GB/s on the decode and
+7975 GFLOP/s on the GEMM, and it runs our generated code, not theirs.
