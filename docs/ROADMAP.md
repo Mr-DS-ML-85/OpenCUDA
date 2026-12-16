@@ -80,7 +80,14 @@ Nothing above a layer can be claimed while the layer below has an unproven gate.
 
 ## Phase A — finish the native code paths (L1–L2)
 
-**A1a. Build our own minimal sm_80 kernel with correct `.nv.info`.**
+**A1a. Build our own minimal sm_80 kernel with correct `.nv.info`.** *(module now LOADS; launch still refused)*
+Status: `tests/sm80_minkernel.py` builds a complete sm_80 module from scratch and it **loads**
+(`cuModuleLoadData` 0, `cuModuleGetFunction` 0). Four things had to be present together: module `.nv.info`,
+kernel `.nv.info`, a 216-byte `.nv.rel.action` and `.nv.shared`. Launch is still refused with **701** — and it is
+refused identically with the *vendor's own* `.text` in our container, while the vendor container launches that
+same code successfully. So the remaining difference is in the container, not the instructions. That is the
+bisect to run next, and it is cheap: our container is 7 336 bytes and every field is a variable.
+
 Patching a vendor kernel's `.text` does not work and the reason is measured: a warp-specialised kernel with
 its barriers intact but its code replaced answers `715 LAUNCH_OUT_OF_RESOURCES` for **all 27 kernels of the
 image**, while the untouched vendor code launches and runs. The harness must be ours: a kernel with one

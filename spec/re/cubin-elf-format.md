@@ -71,6 +71,16 @@ ph[1]  PT_LOAD (1)   flags R|X   empty
 ph[2]  PT_LOAD (1)   flags R|W   empty
 ```
 
+## `sh_info` on the allocated sections (measured, and not obvious)
+
+| section | `sh_info` | meaning |
+|---|---|---|
+| `.text.<kernel>` | `(register_count << 24) \| kernel_symbol_index` | vendor values: `0x1e000001`, `0x50000027`, `0x68000006`, `0xa8000053`, `0xff000057`. The high byte tracks each kernel's register usage — 30, 80, 104, 168, 255 — and the low 24 bits are its symbol index. Writing a bare symbol index gives the driver no register count. |
+| `.nv.info.<kernel>`, `.nv.constant0.<kernel>`, `.nv.shared.<kernel>` | kernel symbol index | plain |
+
+The `<< 24` field was found by tabulating all 27 kernels': a single kernel per register count is what shows the
+high byte is per-kernel data and not an arch tag.
+
 ## Symbols
 
 * section symbols: `STT_SECTION`, `st_shndx` = the section they describe;

@@ -40,6 +40,11 @@ payload runs past the end of the section.
 Confidence is stated per row on purpose: an attribute whose *value* is corroborated by an independent
 observation is not in the same class as one whose id was matched from memory.
 
+**Correction.** An earlier revision of this table listed MAX_THREADS as attr `0x04`. It is `0x05`, and `0x04` is
+an empty flag: the vendor emits `01 04 00 00` (no payload) immediately before `04 05 0c 00 80 00 00 00 …`. Reading
+`0x04` as MAX_THREADS is what produced the first version of our own metadata, and it is one of the reasons the
+module was refused with `INVALID_IMAGE`. The correction is here rather than deleted.
+
 ### The corroboration that matters
 
 `MAX_THREADS = 128` was read out of the metadata **after** the hardware had already refused 256- and 512-thread

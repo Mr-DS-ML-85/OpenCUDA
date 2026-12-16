@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Build a minimal sm_80 cubin from scratch: our metadata, our instructions.
+
+Why: naming an opcode requires running one instruction and observing its effect, which needs a kernel whose
+`.text` we control. Patching a vendor kernel cannot do it — every attempt answers 715 LAUNCH_OUT_OF_RESOURCES
+because a warp-specialised kernel with its code replaced is internally inconsistent (spec/oc-0025).
+
+So this builds the whole module: ELF header, string/symbol tables, `.nv.info` records written from the grammar
+measured in spec/re/nvinfo-eiattr.md, a constant bank, and a `.text` that is `EXIT` until we hand it something
+else.
+
+Usage:
+  sm80_minkernel.py out.cubin [--entry name] [--arch 80|86] [--threads 128] [--word <32 hex>]...
+  sm80_minkernel.py out.cubin --words '0x... 0x...'    # instruction halves, 8 hex digits each, 4 per word
+
+Every value that is not obvious carries the measurement it came from.
+"""
+import struct, sys
+
+# ---- measured constants (spec/re/cubin-elf-format.md) ----
+EI_OSABI, EI_ABIVERSION, E_VERSION = 51, 7, 0x72
+SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_NOBITS = 1, 2, 3, 8
+SHF_ALLOC = 0x2
+TEXT_FLAGS = 0x100006          # measured: SHF_ALLOC|SHF_EXECINSTR plus the CUDA 0x100000 marker
+NV_INFO_TYPE = 0x70000000      # .nv.info, measured
+NV_RELOCINFO_TYPE = 0x7000000b # .nv.rel.action, measured
+STO_CUDA_ENTRY = 0x10          # sm_70+, measured (Kepler uses 0x8)
+REGS = 24                      # registers this kernel needs; also encoded in .text sh_info
+CBANK = 0x310                  # constant bank size, measured (vendor kernels use 0x310; our first try was 0x140)
+EXIT = bytes.fromhex('00007918' '00000000' '00000000' '000fc000')   # measured, one per cubin
+
+def eflags(sm):                # measured for sm_35..sm_86, derived for the rest
+    return (sm << 16) | 0x0500 | sm
+
+# ---- EIATTR records, grammar from spec/re/nvinfo-eiattr.md ----
+def rec_value(attr, value):            # fmt 0x03: the word IS the value
+    return struct.pack('<BBH', 0x03, attr, value & 0xffff)
+def rec_empty(attr):                   # fmt 0x01: no payload
+    return struct.pack('<BBH', 0x01, attr, 0)
+def rec_payload(attr, payload):        # fmt 0x04: the word is a length
+    return struct.pack('<BBH', 0x04, attr, len(payload)) + payload
+
+def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, kern_info=None):
+    text = b''.join(words) if words else EXIT
+    text += EXIT * ((1024 - len(text) % 1024) // 16 % 64)   # pad to a multiple of 1 KiB, at most 1 KiB-16
+    cbank = bytes(CBANK)
+
+    # .nv.info.<entry>: only what a kernel needs to be launchable, each record measured.
+    # Record ids taken from a vendor kernel's own .nv.info, in the order the vendor emits them:
+    #   0x37 API version, 0x35 flag, 0x1b REGCOUNT, 0x04 flag, 0x05 MAX_THREADS {x,y,z}
+    # MAX_THREADS is 0x05 and carries {128,1,1}; 0x04 is an EMPTY flag. Getting that pair the wrong way round
+    # was one of the reasons this module was refused.
+    ninfo_k  = rec_value(0x37, E_VERSION)
+    ninfo_k += rec_empty(0x35)
+    ninfo_k += rec_value(0x1b, REGS)                                 # REGCOUNT
+    ninfo_k += rec_empty(0x04)
+    ninfo_k += rec_payload(0x05, struct.pack('<III', threads, 1, 1))  # MAX_THREADS
+
+    # module .nv.info: the vendor's carries one record per kernel; ours carries the version record alone and
+    # we test whether that is sufficient rather than assuming it.
+    ninfo_m = rec_value(0x37, E_VERSION)
+    if mod_info is not None:
+        ninfo_m = mod_info            # experiment: is the module-level content load-critical?
+    if kern_info is not None:
+        ninfo_k = kern_info
+
+    names = ['', '.shstrtab', '.strtab', '.symtab', '.nv.info', '.nv.info.' + entry,
+             '.nv.rel.action', '.nv.constant0.' + entry, '.text.' + entry]
+    if shared:
+        names.append('.nv.shared.' + entry)
+    shstr = b'\0'
+    offs = {}
+    for n in names[1:]:
+        offs[n] = len(shstr); shstr += n.encode() + b'\0'
+    strtab = b'\0' + entry.encode() + b'\0'
+
+    # symbols: null, section symbols for the allocated sections, then the kernel entry
+    syms = [struct.pack('<IBBHQQ', 0, 0, 0, 0, 0, 0)]
+    sec_sym = {}
+    for name, idx in (('.text.' + entry, 8), ('.nv.constant0.' + entry, 7)):
+        sec_sym[name] = len(syms)
+        syms.append(struct.pack('<IBBHQQ', 0, 0x03, 0, idx, 0, 0))     # STT_SECTION
+    func_sym = len(syms)
+    syms.append(struct.pack('<IBBHQQ', 1, (1 << 4) | 2, STO_CUDA_ENTRY, 8, 0, len(text)))  # STB_GLOBAL STT_FUNC
+    symtab = b''.join(syms)
+
+    payloads = {'.shstrtab': shstr, '.strtab': strtab, '.symtab': symtab,
+                '.nv.info': ninfo_m, '.nv.info.' + entry: ninfo_k,
+                '.nv.rel.action': reloc, '.nv.constant0.' + entry: cbank, '.text.' + entry: text}
+    if shared:
+        payloads['.nv.shared.' + entry] = b''
+
+    out = bytearray(64)
+    layout = {}
+    for n in names[1:]:
+        pay = payloads[n]
+        align = 128 if n.startswith('.text.') else (8 if n in ('.symtab', '.nv.rel.action') else 4)
+        while len(out) % align: out.append(0)
+        layout[n] = (len(out), len(pay))
+        out += pay
+    while len(out) % 8: out.append(0)
+    shoff = len(out)
+    out += bytes(len(names) * 64)
+    phoff = len(out)
+    ph = [(6, 5, phoff, 3*56, 3*56, 8), (1, 5, 0, 0, 0, 8), (1, 6, 0, 0, 0, 8)]
+    for t, fl, off, fsz, msz, al in ph:
+        out += struct.pack('<IIQQQQQQ', t, fl, off, 0, 0, fsz, msz, al)
+
+    def shdr(i, name, typ, flags, off, size, link, info, align, entsize=0, addr=0):
+        struct.pack_into('<IIQQQQIIQQ', out, shoff + i*64, offs.get(name, 0) if name else 0,
+                         typ, flags, addr, off, size, link, info, align, entsize)
+
+    shdr(1, '.shstrtab', SHT_STRTAB, 0, *layout['.shstrtab'], 0, 0, 1)
+    shdr(2, '.strtab', SHT_STRTAB, 0, *layout['.strtab'], 0, 0, 1)
+    shdr(3, '.symtab', SHT_SYMTAB, 0, *layout['.symtab'], 2, func_sym, 8, 24)
+    shdr(4, '.nv.info', NV_INFO_TYPE, 0, *layout['.nv.info'], 3, 0, 4)
+    shdr(5, '.nv.info.' + entry, NV_INFO_TYPE, 0, *layout['.nv.info.' + entry], 3, func_sym, 4)
+    shdr(6, '.nv.rel.action', NV_RELOCINFO_TYPE, 0, *layout['.nv.rel.action'], 0, 0, 8, 8)
+    shdr(7, '.nv.constant0.' + entry, SHT_PROGBITS, SHF_ALLOC, *layout['.nv.constant0.' + entry], 0, func_sym, 4)
+    # .text sh_info = (register count << 24) | kernel symbol index. Measured: the vendor's values are
+    # 0x1e000001, 0x50000027, 0xff000057 ... - the high byte tracks each kernel's register usage, the low
+    # 24 bits are its symbol index. Writing a bare symbol index gives the driver no register count.
+    shdr(8, '.text.' + entry, SHT_PROGBITS, TEXT_FLAGS, *layout['.text.' + entry], 3,
+         (REGS << 24) | func_sym, 128)
+    if shared:
+        shdr(9, '.nv.shared.' + entry, SHT_NOBITS, 0x3, *layout['.nv.shared.' + entry], 0, func_sym, 16)
+
+    struct.pack_into('<16sHHIQQQIHHHHHH', out, 0,
+                     b'\x7fELF' + bytes([2, 1, 1, EI_OSABI, EI_ABIVERSION, 0, 0, 0, 0, 0, 0, 0]),
+                     2, 190, E_VERSION, 0, phoff, shoff, eflags(sm),
+                     64, 56, 3, 64, len(names), 1)
+    return bytes(out)
+
+def main():
+    out_path = sys.argv[1]
+    entry = 'oc_min_sm80'
+    sm, threads, words = 80, 128, []
+    reloc, shared, mod_info, kern_info = b'', False, None, None
+    i = 2
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a == '--entry': entry = sys.argv[i+1]; i += 2
+        elif a == '--arch': sm = int(sys.argv[i+1]); i += 2
+        elif a == '--threads': threads = int(sys.argv[i+1]); i += 2
+        elif a == '--modinfo': mod_info = open(sys.argv[i+1], 'rb').read(); i += 2
+        elif a == '--kerninfo': kern_info = open(sys.argv[i+1], 'rb').read(); i += 2
+        elif a == '--reloc': reloc = open(sys.argv[i+1], 'rb').read(); i += 2
+        elif a == '--shared': shared = True; i += 1
+        elif a == '--textfile':
+            blob = open(sys.argv[i+1], 'rb').read()
+            words = [blob[j:j+16] for j in range(0, len(blob) - 15, 16)]; i += 2
+        elif a == '--word':
+            h = sys.argv[i+1].replace('0x', '')
+            words.append(bytes.fromhex(h.zfill(32))); i += 2
+        else: i += 1
+    img = build(entry, sm, threads, words, reloc, shared, mod_info, kern_info)
+    open(out_path, 'wb').write(img)
+    print("wrote %s: %d bytes, entry %s, sm_%d, e_flags 0x%06x, %d instruction(s), thread limit %d"
+          % (out_path, len(img), entry, sm, eflags(sm), len(words) or 1, threads))
+
+if __name__ == '__main__':
+    main()
