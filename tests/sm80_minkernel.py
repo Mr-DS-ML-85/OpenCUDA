@@ -27,7 +27,9 @@ NV_RELOCINFO_TYPE = 0x7000000b # .nv.rel.action, measured
 STO_CUDA_ENTRY = 0x10          # sm_70+, measured (Kepler uses 0x8)
 REGS = 24                      # registers this kernel needs; also encoded in .text sh_info
 TEXT_IDX = 8                   # index of .text.<entry>
-GROUP_BY_TEXT_SECTION = False  # see the load-bearing note in spec/re/cubin-elf-format.md
+# Measured 27 of 27 on a vendor image and confirmed on hardware: .nv.info/.nv.constant0/.nv.shared all carry the
+# index of their kernel's .text SECTION. This is the default now; --ginfo/--gconst/--gshared override one at a time.
+GROUP_BY_TEXT_SECTION = True
 # Three independent pointers, because the driver validates them separately. Defaults are the configuration that
 # loads AND resolves; the measured rule (info/shared -> .text section index, constant0 -> bank symbol index) is
 # reachable a field at a time so one wrong pointer cannot hide behind another.
@@ -47,7 +49,7 @@ def rec_payload(attr, payload):        # fmt 0x04: the word is a length
     return struct.pack('<BBH', 0x04, attr, len(payload)) + payload
 
 def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, kern_info=None, regs=None,
-          text_regs=None, textinfo=None, paramrec=False, shpair=False):
+          text_regs=None, textinfo=None, paramrec=False, shpair=False, minimal_nvinfo=True):
     text = b''.join(words) if words else EXIT
     text += EXIT * ((1024 - len(text) % 1024) // 16 % 64)   # pad to a multiple of 1 KiB, at most 1 KiB-16
     cbank = bytes(CBANK)
@@ -57,11 +59,16 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
     #   0x37 API version, 0x35 flag, 0x1b REGCOUNT, 0x04 flag, 0x05 MAX_THREADS {x,y,z}
     # MAX_THREADS is 0x05 and carries {128,1,1}; 0x04 is an EMPTY flag. Getting that pair the wrong way round
     # was one of the reasons this module was refused.
-    ninfo_k  = rec_value(0x37, E_VERSION)
-    ninfo_k += rec_empty(0x35)
-    ninfo_k += rec_value(0x1b, regs if regs is not None else REGS)   # REGCOUNT
-    ninfo_k += rec_empty(0x04)
-    ninfo_k += rec_payload(0x05, struct.pack('<III', threads, 1, 1))  # MAX_THREADS
+    # Measured by dropping one record at a time from a VENDOR set that the driver accepts: only 0x05
+    # (MAX_THREADS) is load-bearing - removing it alone drops the attribute to the default 1024, and removing
+    # any other record changes nothing. So the minimal set is those 16 bytes, and everything else is optional.
+    # Note the vendor's 0x37 is fmt 0x04 carrying a 4-byte payload (113), NOT fmt 0x03 with a value; emitting
+    # the wrong FORM for a record that is optional is a plausible cause of the 200 INVALID_IMAGE our set got.
+    ninfo_k  = rec_payload(0x05, struct.pack('<III', threads, 1, 1))  # MAX_THREADS
+    if not minimal_nvinfo:
+        ninfo_k  = rec_value(0x37, E_VERSION) + rec_empty(0x35) + \
+                   rec_value(0x1b, regs if regs is not None else REGS) + \
+                   rec_empty(0x04) + ninfo_k
     if paramrec:
         # The vendor's constant-bank records: 0x0a carries {cbank, offset, size} and 0x19 carries the same size
         # on its own. Our module was reporting CONST_SIZE_BYTES = 0 where the vendor reports 256, which is
@@ -178,6 +185,7 @@ def main():
     regs = text_regs = textinfo = None
     paramrec = False
     shpair = False
+    full_nvinfo = False
     i = 2
     while i < len(sys.argv):
         a = sys.argv[i]
@@ -185,6 +193,11 @@ def main():
         elif a == '--arch': sm = int(sys.argv[i+1]); i += 2
         elif a == '--threads': threads = int(sys.argv[i+1]); i += 2
         elif a == '--paramrec': paramrec = True; i += 1
+        elif a == '--fullnvinfo': full_nvinfo = True; i += 1
+        elif a == '--exitcount':
+            n = int(sys.argv[i + 1])
+            words = [bytes.fromhex('18790000000000000000000000c00f00')] * n
+            i += 2
         elif a == '--shpair': shpair = True; i += 1
         elif a in ('--ginfo', '--gconst', '--gshared'):
             globals()[{'--ginfo': 'G_INFO', '--gconst': 'G_CONST', '--gshared': 'G_SHARED'}[a]] = int(sys.argv[i + 1], 0)
@@ -203,7 +216,7 @@ def main():
             h = sys.argv[i+1].replace('0x', '')
             words.append(bytes.fromhex(h.zfill(32))); i += 2
         else: i += 1
-    img = build(entry, sm, threads, words, reloc, shared, mod_info, kern_info, regs, text_regs, textinfo, paramrec, shpair)
+    img = build(entry, sm, threads, words, reloc, shared, mod_info, kern_info, regs, text_regs, textinfo, paramrec, shpair, not full_nvinfo)
     open(out_path, 'wb').write(img)
     print("wrote %s: %d bytes, entry %s, sm_%d, e_flags 0x%06x, %d instruction(s), thread limit %d"
           % (out_path, len(img), entry, sm, eflags(sm), len(words) or 1, threads))

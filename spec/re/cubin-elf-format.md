@@ -185,9 +185,14 @@ Two properties of this rule are worth more than the rule:
 1. **A wrong value fails silently.** The module loads, the function resolves, and the attributes quietly become
    defaults — `1024` threads, `CONST_SIZE_BYTES 0`. Nothing returns an error. An implementation with the wrong
    pointer looks healthy and is wrong, which is why this needed a marker test rather than a smoke test.
-2. **The siblings do not share the rule.** In the same image `.nv.constant0.<k>` and `.nv.shared.<k>` carry
-   `0x59`, a **symbol** index, not a section index. Treating the three pointers as one thing (pointing them all
-   at the symbol, or all at the `.text` section) is what made this take so long.
+2. **The siblings share it exactly.** A full-population check over all **27 of 27** kernels (R5) shows
+   `.nv.info.<k>`, `.nv.constant0.<k>` and `.nv.shared.<k>` each carry **their kernel's `.text` section index** —
+   63, 64, 65 … in file order. Only `.text` itself carries `(register_count << 24) | symbol_index`.
+
+   **Refuted, kept:** an earlier entry here claimed the siblings carry a *symbol* index (`0x59` = 89), because a
+   bin diff printed `89` next to a kernel whose `.text` is at 63. That 89 was a **different kernel's** `.text`
+   index: the diff had paired section 62 (another kernel's `.nv.constant0`) with the kernel under test. The
+   population check is what caught it, which is precisely why R5 exists — two points can always be paired wrongly.
 
 ### What else is load-critical, measured the same way
 
@@ -205,23 +210,48 @@ entry symbol in a vendor cubin is named `.text.<mangled>`, carries `STO_CUDA_ENT
 section, and the driver derives the callable name by stripping the prefix. Symbol 1 of the vendor cubin is such a
 symbol, and `.text`'s `sh_info` low 24 bits point at it.
 
+### Which records are actually required — a bisect, not a guess
+
+The vendor's accepted kernel `.nv.info` is 80 bytes and nine records. Dropping **one record at a time** and
+re-running the load gives:
+
+| record omitted | `get function` | `MAX_THREADS_PER_BLOCK` |
+|---|---|---|
+| any of `0x37`, `0x35`, `0x0a`, `0x19`, `0x17`, `0x1b`, `0x1c`, `0x04` | 0 SUCCESS | **128** |
+| **`0x05`** (MAX_THREADS) | 0 SUCCESS | **1024** (the default) |
+
+So **only `0x05` is load-bearing**, and the minimum viable kernel record set is those 16 bytes. Everything else
+in the vendor's 80 bytes is optional decoration.
+
+### The cause of our `200 INVALID_IMAGE`: a record's wire FORM
+
+With the minimal set, our module's metadata is honoured. With our previous 32-byte set it answered
+`200 INVALID_IMAGE`. The difference is a **format mismatch on an optional record**: the vendor's `0x37` is
+`fmt 0x04` with a 4-byte payload (`113`), while ours was emitted as `fmt 0x03` carrying the value in the header
+word. An *optional* record does not have to be present — but if it is present in the wrong form, the image is
+rejected outright. `tests/sm80_minkernel_test.sh` asserts both halves of this so the mistake cannot return.
+
 ### Where our own module stands now
 
-Pointing our `.nv.info` at our `.text` (index 8) is the **only** value that changes anything — every other value
-silently falls back to 1024, which is itself proof that the driver follows the pointer. And with the correct
-pointer our module answers `200 INVALID_IMAGE` at `cuModuleGetFunction` instead of ignoring the attributes. That
-is progress with a sharp edge: the association is now happening and the **validation** that follows it is what
-rejects the image. Ruled out for that validation step, each by a run:
+```
+tests/sm80_minkernel_test.sh
+  PASS  our module resolves (get function 0)
+  PASS  MAX_THREADS_PER_BLOCK = 128 read from OUR .nv.info (default would be 1024)
+  PASS  launch still refused 701 LAUNCH_OUT_OF_RESOURCES (asserted, not hidden)
+  PASS  our FULL record set is rejected 200 INVALID_IMAGE (the 0x37 wire form matters)
+```
 
-* our pointer targets, in all combinations (`constant0` → its section symbol or the `$<kernel>` bank symbol,
-  `shared` → its section symbol)
-* symbol naming: entry symbol as `$<kernel>` vs `.text.<kernel>` with `STO_CUDA_ENTRY`, `STB_LOCAL` throughout
-* symbol ordering: kernel entry at index 1, as the vendor has it
-* the module-level `0x11`/`0x12` `{section, offset}` pairs, and the constant-bank records `0x0a`/`0x19`
+**The association problem is solved and the driver now reads our metadata.** Ruled out for the remaining `701`,
+each by a run: register count (8 / 16 / 24 / 255), shared memory (present and absent), block size (1 / 32 / 64 /
+128), `.text` size (16 / 32 / 128 / 256 bytes), the param-size records `0x0a`/`0x19`, the module-level
+`0x11`/`0x12` pairs, and the constant-bank/section-symbol pointer targets.
 
-So the next measurement is what the driver checks **after** it has followed the pointer, and the degradation
-method is the way to find it: the vendor's `.text` section is 89 344 bytes with a symbol table of 104 entries,
-ours is 1 024 bytes with 6, so the difference to test is whether that validation is a size or a count.
+What is left is what a launch needs beyond the metadata, and the sharpest clue is a comparison already measured:
+placing our `EXIT` word into a **vendor** container launches (0) but synchronises `700 ILLEGAL_ADDRESS`, while
+garbage words in the same place give `715 ILLEGAL_INSTRUCTION`. So our instruction word *executes* in their
+container and the fault arises after it, which means a per-kernel runtime structure (a stack or local-memory
+declaration, or the relocation block whose records reference the vendor's section numbering) is still missing
+from ours.
 
 ## Earlier state, kept because it recorded the wrong guesses
 

@@ -79,6 +79,8 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sm80_patch_shdr.py` | rewrite one section-header field of a cubin (in place, refusing to shift the file) |
 | `tests/sm80_patch_kernel_nvinfo.py` | rewrite one .nv.info record of a kernel, to degrade a working image |
 | `tests/sm80_association_test.sh` | the .nv.info -> .text association, proven by degrading a vendor image |
+| `tests/sm80_patch_text_bytes.py` | write instruction bytes into a cubin section without touching any header |
+| `tests/sm80_minkernel_test.sh` | A1a gate: the driver reads OUR metadata; launch is still refused 701 |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |
 | `tests/gen_reproducibility_doc.py` | generates docs/REPRODUCIBILITY.md from the tree |
 | `tests/cubin_load.c` | minimal dlopen driver loader: does the driver accept this image? |
