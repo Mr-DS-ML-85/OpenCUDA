@@ -1,0 +1,246 @@
+# OpenCUDA — roadmap to the full NVIDIA CUDA and software ecosystem
+
+**Read this first after any context loss.** It is the durable plan: what is done, what is next, in what order,
+and what would have to be true for each step to count as finished. `STATUS.md` says what works today;
+this file says what to do next and why in that order.
+
+Last updated: step 3 of the sm_80 encoder campaign (see §Current state).
+
+---
+
+## How to use this document
+
+1. Read §Rules — they are non-negotiable and are the reason the project is credible.
+2. Read §Current state — never rebuild something listed as done, never trust something listed as unproven.
+3. Pick the **lowest-numbered unfinished step whose dependencies are met**. Steps are ordered by dependency,
+   not by taste.
+4. Every step has a **gate**: a command whose failure is unambiguous. A step is not done because code was
+   written; it is done when its gate passes and is committed.
+5. Update `STATUS.md` and this file when a gate passes or a claim is refuted. **Retractions stay in the file.**
+
+---
+
+## Rules (these have cost real time to learn; do not relax them)
+
+| # | rule | why it exists |
+|---|---|---|
+| R1 | **No NVIDIA toolchain** in the build or test loop: no `nvcc`, no `ptxas`, no `nvdisasm`. `tests/no_nvidia_toolchain_test.sh` fails if one appears. | It makes their compiler the authority on our output, and it hides gaps in our own. |
+| R2 | **Never report success for work that did not run.** A refused call beats a fake success. | Every serious defect in this project has been a claim that outran the evidence. |
+| R3 | **A comparison must prove it is comparing two different things.** Zero arrays, stale binaries and self-comparisons have each produced a "PASS". | Three separate incidents; guards are now refusals. |
+| R4 | **One run is not a measurement.** Median of ≥5 runs of ≥50 iterations; check `nvidia-smi` first; if the card is busy, pair the runs or say nothing. | A "6 % regression" turned out to be +18 %. |
+| R5 | **Sample ≠ population.** Verify across the whole extracted set (all 20 cubins, all 27 kernels), not 2–3. | Four claims were wrong on 2–3 points. |
+| R6 | **Clean-room discipline.** The RE team writes `spec/*.md` only; implementation reads the spec. | Keeps the project legally and technically defensible. |
+| R7 | **Zero third-party OSS dependencies.** No LLVM, no CUTLASS, no FFTW. Rust std or C + `-lm`. | The point is that it is ours. |
+| R8 | **A GB/s above the datasheet peak is a cache-resident working set**, not a discovery. State the size. | Prevents the most common self-deception in GPU work. |
+| R9 | **Correct the record in writing.** Superseded claims stay, marked superseded. | The route to a bug is the most valuable artifact. |
+| R10 | **Port, don't rewrite, when replacing a vendor kernel**: mirror the expression order so the two can be diffed numerically. | It is what made the Q4_K port bit-exact. |
+
+---
+
+## Current state (verified, with the command that proves it)
+
+| area | state | gate |
+|---|---|---|
+| Decode path (llama.cpp hot path) | **no NVIDIA toolchain**; dp4a **410 GB/s**, exact **61 GB/s**, quantiser byte-identical | `tests/q4k_otx_test.sh`, `tests/q4k_exact_otx_test.sh`, `tests/q8_1_otx_test.sh` |
+| SGEMM | **7977 GFLOP/s** at 1024³ = **93.7 %** of cuBLAS (8508), exact at every gate | `ocblas_bench`, `tests/ocblas_shape_gate.sh` |
+| Driver API (`libocuda`, 21 exports) | executes real GEMM through `cu*` only, **0 of 4096 wrong** | `tests/libocuda_gemm.sh` |
+| Runtime API (`libocudart`, 46 exports) | zero NVIDIA entries in `ldd`, contract 32 assertions | `libocudart/build_native.sh` |
+| `otxas` (cubin writer) | **loads and executes on sm_35** (GT 710); refuses sm_89 with exit 3 | `tests/otxas_arch_test.sh` |
+| sm_80+ container | **round-trip exact, 20 of 20**; re-laid-out image loads and resolves on the 4060 | `tests/sm80_container_test.sh` |
+| sm_80 instruction format | stride 16, control bits 96–127, **opcode bits 8–15**, dest bits 0–7, `EXIT = 0x7918…` | `tests/sass80_survey.sh`, `tests/sass80_anchors.py` |
+| Kernel driver (`nvdriver` fork) | `UserdSubmit` + `MemWrite` injection, 19 tests, patch applies clean | `cargo test --lib opencuda` in the clone |
+| RE coverage | 141 binaries hashed; **108 of 2587** CUDA entry points (4.2 %) but **100 %** of llama.cpp's GEMM need | `spec/re/campaign-plan.md` |
+
+**Not done, and not to be implied:** native sm_80+ SASS from `otxas` (opcodes unnamed beyond `EXIT`); native
+backend submission on hardware; cuDNN / cuFFT / cuSPARSE / cuRAND / NCCL / TensorRT; a real profiler.
+
+---
+
+## The layer map
+
+Work proceeds bottom-up because every layer's gate is written against the one below it.
+
+```
+L7  Frameworks        PyTorch, JAX/XLA, TensorFlow, llama.cpp, ONNX Runtime
+L6  Domain libraries  cuDNN, cuFFT, cuSPARSE, cuSOLVER, cuRAND, NCCL, NPP, TensorRT
+L5  Core libraries    cuBLAS/cuBLASLt (done 93.7 %), cuDART (done), cuBLASLt transforms (done 12.5x)
+L4  Toolchain         ocgen (CUDA C subset -> PTX), onvrtc, otxas, our own disassembler, profiler
+L3  Runtime + driver  libocuda, libocudart, submission, memory manager, contexts, streams
+L2  Kernel driver     nvdriver fork: USERD doorbell, channel, VM, allocations
+L1  Code formats      .otx (our ISA), .ptx, .cu subset, .oc container, cubin (SASS)
+L0  Measurement       specs, guards, extraction tooling, the rules above
+```
+
+Nothing above a layer can be claimed while the layer below has an unproven gate.
+
+---
+
+## Phase A — finish the native code paths (L1–L2)
+
+**A1. Name the next sm_80 opcodes by observed effect.** *(in progress — this is where we are)*
+Method: start from `EXIT = 0x7918` (bits 0–15) and the three anchors present in all 27 kernels
+(`0000794d…`, `00007947…`, `00007918…`). For each candidate opcode, build a minimal kernel with
+`tests/sm80_reserialize.py` (container is proven), run it on the **RTX 4060**, and observe the effect
+(no-op / write a value / branch). Only an opcode whose effect is observed enters the encoder.
+Gate: `tests/sass80_encode_test.sh` — a 2-instruction kernel (`MOV`-equivalent + `EXIT`) that writes a known
+value to a buffer, run on the 4060, read back correct, encoded entirely by us.
+
+**A2. Grow the encoder to the instruction set our kernels actually need.**
+Order of need, from the decode path's instruction census: global load/store, `IMAD`/`IADD3` for addressing,
+`LOP3`/`SHF` for the nibble unpack, `F2F`/`I2F` conversions, `FFMA`/`FMUL`/`FADD`, `S2R`, `BAR`, `BRA`,
+`LDS`/`STS`, `HMMA`/`FMNMX`, `SHFL`.
+Gate for each: bit-for-bit round-trip against the vendor bytes **and** a hardware run whose numeric output
+matches the PTX path within 0 (integer) or 1 ULP (float).
+
+**A3. Native backend submission on hardware (L2).**
+What is missing: a `MemWrite` implementation over the channel's USERD page (the driver already maps it), plus
+a machine running `nvidia_rs.ko`.
+Gate: `tests/libocuda_gemm.sh` passes with `OC_VENDOR_DRIVER` **unset** on the GT 710.
+
+**A4. Bare-metal cubin load through our own driver.** `cuModuleLoadData` in `libocuda` against the open
+driver, using an `otxas`-produced sm_35 image.
+Gate: a kernel assembled by `otxas`, loaded by our driver, executed, result read back correct.
+
+---
+
+## Phase B — toolchain completeness (L4)
+
+**B1. `ocgen` CUDA C subset → the full llama.cpp surface.** Today: pointers/scalars, `if/for/while`, arrays,
+arithmetic, no shared memory/vectors/atomics. Add in this order: `__shared__`, `float4`, `__syncthreads`,
+atomics, `__shfl_*`, `__dp4a`, templates-as-macros.
+Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
+reference exactly.
+
+**B2. Our own disassembler.** Needed to make the encoder cheap to extend and to audit any cubin.
+Order: Kepler (we already encode it, so decoding must invert our encoder) → sm_80 (from A1's naming work).
+Gate: decode a vendor cubin and re-encode it byte-identically for every instruction we support; report the
+count of unsupported instructions rather than silently skipping.
+
+**B3. `onvrtc` surface.** 24 of 2587 entry points today. Extend to the option set applications actually pass
+(`--gpu-architecture`, `--fmad`, `-I`, `-D`, `--std`).
+Gate: each option either changes behaviour observably or is refused by name. Silent ignoring is a bug.
+
+**B4. Profiler.** Minimum viable: per-kernel duration via `cuEvent`, per-kernel memory traffic via counters we
+control, and a GPU-side clock read in the kernel.
+Gate: a report for the Q4_K decode that explains its 410 GB/s against the 273 GB/s HBM peak (it is L2-resident)
+without guessing.
+
+---
+
+## Phase C — domain libraries (L6)
+
+Sequenced by what real applications need first. Each library follows the same recipe:
+**RE the entry points → write `spec/re/<lib>.md` → implement from the spec alone → gate on llama.cpp or a
+public reference workload.**
+
+| order | library | minimum viable surface | gate |
+|---|---|---|---|
+| C1 | **cuBLASLt** | already 186/186 surface, transform 12.5× faster than cuBLAS | done |
+| C2 | **cuBLAS** | done to 93.7 %; close the last 6 % (tile 128×128, 2 stages, swizzle) | ≥97 % of cuBLAS at 1024³, exact |
+| C3 | **cuDNN** (inference subset) | convolution (implicit GEMM), pooling, softmax, activation, batchnorm | a small CNN forward matches a CPU reference within 1e-4 |
+| C4 | **cuRAND** | Philox4_32_10 generator, `float`/`double` uniform and normal | our stream matches the published Philox vectors exactly |
+| C5 | **cuSPARSE** | SpMV CSR, SpMM CSR×dense | matches CPU reference exactly on integer data |
+| C6 | **cuFFT** | 1D/2D complex FFT, power-of-two and mixed-radix | matches CPU DFT within 1e-5 for n ≤ 4096 |
+| C7 | **cuSOLVER** | LU, Cholesky, triangular solve | residual ‖Ax−b‖ within 1e-6 on random well-conditioned systems |
+| C8 | **NCCL** | ring all-reduce over 2 GPUs, single node | numerical equality with CPU reduction; measured bandwidth reported honestly |
+| C9 | **TensorRT** | *do not start.* It is a graph compiler, not a library; it needs every layer above complete | — |
+
+---
+
+## Phase D — frameworks (L7)
+
+**D1. llama.cpp, end to end, no CUDA toolkit present.** The decode path is already ours; the rest of the build
+still expects CUDA headers.
+Gate: `llama-cli` builds and runs a GGUF model on the GT 710 with `LD_PRELOAD=libocblas.so libocudart.so`
+and **no** `/usr/local/cuda` present. Tokens/second reported with the working set stated.
+
+**D2. PyTorch CUDA backend.** PyTorch links cuBLAS, cuDNN, cuRAND, cuFFT, NCCL, cuSPARSE, cuSOLVER and the
+driver API. Every one of C1–C8 must be complete first, and `torch.cuda.is_available()` exercises the driver
+path independently.
+Gate: `torch.matmul`, `nn.Conv2d` forward, `torch.randn`, `torch.fft.fft`, `torch.linalg.solve` each match a
+CPU reference on a small tensor; then a ResNet-18 forward pass matches CPU within tolerance.
+
+**D3. JAX/XLA and ONNX Runtime.** Same shape of work: XLA FFI (custom call) into our GEMM; ORT EP that routes
+`Gemm`/`Conv`/`Softmax` to us.
+Gate: their own test suites' CUDA-backend subsets pass on our stack.
+
+---
+
+## Phase E — ecosystem completeness (what "full NVIDIA software ecosystem" also means)
+
+| step | what | gate |
+|---|---|---|
+| E1 | **Driver packaging**: DKMS module, `nvidia-smi`-equivalent (`ocsmi`) reporting the same fields | `ocsmi -q` fields match `nvidia-smi -q` on the same card |
+| E2 | **Container runtime hooks**: the `nvidia-container-cli` contract so images that request GPUs work | an unmodified CUDA container runs a compute workload |
+| E3 | **Versioned symbol sets**: `libcublas.so.12`/`.13`, `libcudart.so.12`, `_v2` spellings, and the ABI shims applications dlopen by soname | each soname resolves and the versioned symbol set matches `nm -D` of the vendor file |
+| E4 | **Multi-GPU**: P2P is firmware-blocked on consumer cards (documented in `nvdriver`); treat SLI/P2P as out of scope on consumer silicon and say so | — |
+| E5 | **Debugging**: a `cuda-gdb` subset (breakpoints on device code, register/memory reads) | set a breakpoint in an `otxas`-assembled kernel and inspect registers |
+| E6 | **Numerical conformance**: a test matrix of operations × dtypes × shapes against CPU references | a single command runs the matrix and prints pass/fail per cell, never an aggregate that hides a cell |
+
+---
+
+## Ordering, dependencies, and honest sizing
+
+```
+A1 → A2 → (A3 ∥ A4)                     native code paths
+B1, B2 ← A1                             toolchain (B2 needs A1's opcode naming)
+B3, B4  independent                      can run in parallel with A
+C2 → C3 → C4 → C5 → C6 → C7 → C8        libraries, in that dependency order
+D1 ← C2                                 llama.cpp needs only GEMM today
+D2 ← C1..C8, A3/A4                      PyTorch needs nearly everything
+D3 ← D2                                                          
+E* ← D2                                 ecosystem polish
+```
+
+Rough effort, from what each step has already cost (not from optimism):
+
+| phase | work | confidence |
+|---|---|---|
+| A1–A2 | 40–80 instruction encodings, each measured and hardware-verified | high — the method works |
+| A3–A4 | needs open-driver hardware and the USERD adapter | medium — blocked on a machine, not on ideas |
+| B1–B4 | a real compiler backend, disassembler, profiler | medium-high |
+| C2 | last 6 % of cuBLAS | high, incremental |
+| C3–C8 | one library at a time, each weeks | medium |
+| D2 | the widest surface in the ecosystem | medium-low: every C-library gap shows up at once |
+| E1–E6 | packaging and conformance | medium |
+
+**What is not realistically achievable and should be stated rather than attempted:** tensor-core performance
+parity without the vendor's own scheduling knowledge (we are at 93.7 % on SGEMM, which is the honest ceiling to
+aim for); multi-GPU P2P on consumer silicon; anything requiring NVIDIA's proprietary compiler internals.
+
+---
+
+## Immediate next actions (pick from the top)
+
+1. **A1**: name opcode `0x72` (the most frequent, 17 400×) by building a kernel that isolates it. Start from
+   the anchors; the container is proven, so only the bytes are unknown.
+2. **B2 (Kepler half)**: write the decoder that inverts `ocgen/src/sass.rs`; it makes every future encoder
+   change auditable and costs little because we already encode those words.
+3. **C2**: one more GEMM tile step toward 97 % — measure, keep only what is faster (§R4).
+4. **A3**: build the `MemWrite` adapter over USERD and try `libocuda` against `nvidia_rs.ko` if a machine can
+   run it.
+
+---
+
+## Resuming after context loss
+
+```sh
+cd opencuda
+git log --oneline -10                    # what landed recently
+cat STATUS.md                            # what is claimed, per component
+cat docs/ROADMAP.md                      # this file: what is next
+bash tests/no_nvidia_toolchain_test.sh    # R1 still holds?
+bash tests/otxas_arch_test.sh             # cubin path healthy on both cards?
+bash tests/sm80_container_test.sh         # container layer healthy?
+bash tests/q4k_otx_test.sh                # decode path healthy?
+bash tests/ocblas_shape_gate.sh           # no GEMM shape returns a wrong answer?
+python3 tests/sass80_anchors.py /tmp/cubins_local/cubin_sm80_*.bin   # format survey
+```
+
+If a gate fails, **that** is the next task, ahead of anything listed above. A red gate invalidates every
+claim that depends on it, and the roadmap step that introduced it is where to look.
+
+Extraction tooling to rebuild after a fresh machine (§ no vendor tool needed):
+`tests/fatbin_extract.py` (cubins out of a CUDA library), `tests/sm80_reserialize.py` (parse/emit a cubin),
+`tests/sass80_survey.sh` / `sass80_fields.py` / `sass80_anchors.py` (instruction format), `tests/cubin_load.c`
+(minimal dlopen loader), `otxas/` (our cubin writer).

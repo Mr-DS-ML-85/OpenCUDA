@@ -1,6 +1,6 @@
 # OpenCUDA — component status (the honest table)
 
-**Read this before the README.** "Implemented" and "verified" are different claims. Each row states
+**Read this before the README**, and read `docs/ROADMAP.md` for what to do next. "Implemented" and "verified" are different claims. Each row states
 exactly what has been proven, on what hardware, and what is still a placeholder.
 
 Legend: ✅ verified on hardware · 🔨 real but unverified on this target · 🧱 interface only / stub ·

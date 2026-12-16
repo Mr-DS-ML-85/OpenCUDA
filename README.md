@@ -28,6 +28,11 @@ No `nvcc`, no `clang`, no LLVM, no `cicc`. A `.cu` file goes in, correct GPU res
 
 ---
 
+## Where this is going
+
+`docs/ROADMAP.md` is the durable plan: every layer from the kernel driver to PyTorch, in dependency order,
+each step with a gate that fails loudly, plus what is honestly out of reach. Read it before starting work.
+
 ## The zero-vendor path — what actually works
 
 Two libraries, no NVIDIA user-space anywhere in the loop:
