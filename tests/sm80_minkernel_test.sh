@@ -1,45 +1,51 @@
 #!/usr/bin/env bash
-# Gate for A1a: does the driver honour OUR metadata in OUR container?
+# Gate A1a: a module WE build from measurements only runs on the GPU.
 #
-# The three assertions below are the state of the art, measured, and each one is a trap worth keeping shut:
-#   1 our minimal record set + the correct association pointer -> MAX_THREADS_PER_BLOCK 128, from OUR record.
-#     The default would be 1024, so 128 is proof the driver read our .nv.info.
-#   2 the same image built with our FULL record set -> get function 200 INVALID_IMAGE. The vendor's 0x37 record
-#     is fmt 0x04 carrying a 4-byte payload; emitting it as fmt 0x03 with a value invalidates the image. This
-#     assertion keeps that mistake from creeping back.
-#   3 launch is still 701 LAUNCH_OUT_OF_RESOURCES. Asserted, not hidden: the gateway is not open yet, and a gate
-#     that went green without a launch would be exactly the fake success R2 forbids.
+# Our own ELF header, section table, symbol table, our own .nv.info records, our own instruction, our own layout
+# choice. The chain that has to hold is module load -> get function -> attributes -> launch -> synchronize, all
+# zero, with the attribute proving the driver read OUR metadata and not a default.
+#
+# Three assertions exist because each one was a real trap:
+#   1 MAX_THREADS_PER_BLOCK is 128, from OUR record. The default is 1024, so this is the proof that the driver
+#     associated our .nv.info with our .text at all.
+#   2 the same image with our FULL record set is rejected 200 INVALID_IMAGE. The vendor's 0x37 record is
+#     fmt 0x04 with a 4-byte payload; emitting it as fmt 0x03 invalidates the image.
+#   3 the instruction is 0x794d. 0x7918 is the word a kernel usually ENDS with and it does not terminate
+#     anything, so a module padded with it still runs off into the next instructions.
 #
 # Exit 3 (never 0) without a GPU: "cannot check here" is not "works".
 set -u
 cd "$(dirname "$0")/.."
 
 LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
-RELOC=${OC_RELOC_BLOB:-/tmp/nv_rel_action_sm80.bin}
-[ -x "$LOADER" ] || { echo "SKIP: no load/resolve/attribute/launch harness at $LOADER"; exit 3; }
-[ -f "$RELOC" ] || { echo "SKIP: no measured .nv.rel.action blob at $RELOC"; exit 3; }
+RELOC=${OC_RELOC_BLOB:-/tmp/rel16_zero.bin}
+[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER"; exit 3; }
+[ -f "$RELOC" ] || { echo "SKIP: no relocation blob at $RELOC"; exit 3; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }
 
 fail=0
-probe() {  # probe <label> <extra flags...>  -> prints "<attrs>|<launch>"
-    python3 tests/sm80_minkernel.py /tmp/oc_min.cubin --shared --reloc "$RELOC" "$@" >/dev/null 2>&1 || {
-        echo "  FAIL  build with $* failed"; fail=1; return; }
-    "$LOADER" /tmp/oc_min.cubin oc_min_sm80 128 0 2>&1
-}
+build() { python3 tests/sm80_minkernel.py /tmp/oc_min.cubin --shared --reloc "$RELOC" "$@" >/dev/null 2>&1; }
+code() { echo "$1" | awk -v k="$2" -v f="$([ "${2#* }" != "$2" ] && echo 3 || echo 2)" 'index($0,k)==1{print $f; exit}'; }
 
-out=$(probe "minimal")            # defaults: association pointer + the 16-byte record set
-gf=$(echo "$out" | awk '/get function/{print $3}')
+build
+out=$("$LOADER" /tmp/oc_min.cubin oc_min_sm80 128 0 2>&1)
+for key in "module load" "get function" "launch" "synchronize"; do
+    got=$(code "$out" "$key")
+    [ "$got" = 0 ] && echo "  PASS  $key = 0" || { echo "  FAIL  $key = ${got:-?}"; fail=1; }
+done
 mt=$(echo "$out" | awk '/MAX_THREADS_PER_BLOCK/{print $2}')
-ln=$(echo "$out" | awk '/^launch/{print $2}')
-[ "$gf" = 0 ]   && echo "  PASS  our module resolves (get function 0)" || { echo "  FAIL  get function = ${gf:-?}"; fail=1; }
 [ "$mt" = 128 ] && echo "  PASS  MAX_THREADS_PER_BLOCK = 128 read from OUR .nv.info (default would be 1024)" \
-                || { echo "  FAIL  MAX_THREADS_PER_BLOCK = ${mt:-?}, expected 128 from our own record"; fail=1; }
-[ "$ln" = 701 ] && echo "  PASS  launch still refused 701 LAUNCH_OUT_OF_RESOURCES (asserted, not hidden)" \
-                || echo "  NOTE  launch answered ${ln:-?} - if this is 0, A1a is DONE and this gate needs rewriting"
+                || { echo "  FAIL  MAX_THREADS_PER_BLOCK = ${mt:-?}"; fail=1; }
 
-full=$(probe "full" --fullnvinfo | awk '/get function/{print $3}')
+build --fullnvinfo
+full=$(code "$("$LOADER" /tmp/oc_min.cubin oc_min_sm80 128 0 2>&1)" "get function")
 [ "$full" = 200 ] && echo "  PASS  our FULL record set is rejected 200 INVALID_IMAGE (the 0x37 wire form matters)" \
-                  || echo "  NOTE  full record set answered ${full:-?}, expected 200"
+                  || { echo "  FAIL  full record set answered ${full:-?}, expected 200"; fail=1; }
 
-[ "$fail" = 0 ] || { echo "FAIL: our metadata is not being honoured"; exit 1; }
-echo "PASS: the driver reads our metadata; launch is the remaining blocker"
+build --word 4d790000000000000000800300ea0f00
+ok=$(code "$("$LOADER" /tmp/oc_min.cubin oc_min_sm80 128 0 2>&1)" "synchronize")
+[ "$ok" = 0 ] && echo "  PASS  an explicit single 0x794d terminator also syncs 0" \
+              || { echo "  FAIL  explicit terminator: sync ${ok:-?}"; fail=1; }
+
+[ "$fail" = 0 ] && { echo "PASS A1a: our own container, metadata and instruction run on the 4060"; exit 0; }
+echo "FAIL"; exit 1

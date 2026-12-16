@@ -75,7 +75,34 @@ The control word is independent of the operation (486 of 4 166 low-96 patterns s
 not 12 bits (bits 0-3 take 9-14 of 16 values inside one opcode), and `EXIT` is one distinct final instruction
 across all 27 sections.
 
-## `EXIT` validated on silicon (and a `700` that was never ours)
+## CORRECTION: the word we called `EXIT` is padding. The terminator is `0x794d`
+
+This project carried `EXIT = 0x00007918 00000000 00000000 000fc000` for months, taken from the observation that
+**all 27 kernels end with it**. That observation is true and the conclusion drawn from it was false.
+
+The method that caught it was a probe, not a survey. Take a kernel that **faults** — half the kernels in a cubin
+dereference parameters the harness passes zeroed, so they answer `700 ILLEGAL_ADDRESS`. Write the candidate word
+as instruction 0:
+
+* if it is a real terminator, the kernel ends before touching memory and `synchronize` returns **0**,
+* if it is not, execution continues into the rest of the kernel and the fault stays **700**.
+
+| word written first | synchronize | conclusion |
+|---|---|---|
+| `0x00007918` (what we called EXIT) | **700** | execution continued — **it is padding** |
+| `0x0000794d 00000000 00008003 000fea00` | **0** | the kernel terminated before the fault |
+
+and on **six of six** faulting kernels, `0x794d` flips `700` → `0`. `tests/sm80_exit_silicon_test.sh` asserts both
+directions, so the wrong word cannot come back.
+
+**Why frequency misled us:** the real terminator is followed by one or more padding words, so the *last* word of a
+kernel is usually padding. Being last is evidence of position, not of behaviour — and a population survey over
+positions cannot tell them apart. One behavioural probe can.
+
+The same correction applies to the "warp-specialisation explains `715`" reading from earlier: the `715`s were
+often the padding words themselves, which are not valid instructions anywhere but at the end of a section.
+
+## The earlier, superseded reading (kept, as R9 requires)
 
 `EXIT` was the one instruction this project claims to encode, taken from the last 16 bytes of all 27 kernels.
 It had never been *run*. It has now, and the method is the interesting part because three earlier readings of

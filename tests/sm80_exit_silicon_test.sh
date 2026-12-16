@@ -1,31 +1,29 @@
 #!/usr/bin/env bash
-# Gate: our own instruction word EXECUTES TO COMPLETION on the RTX 4060.
+# Gate: which 16-byte word actually TERMINATES a kernel, decided by observation rather than by frequency.
 #
-# Every earlier "our EXIT faults" reading was a misdiagnosis. The method that settled it is worth keeping:
+# The probe is a kernel that faults. Half the kernels in a cubin dereference the parameters the harness passes
+# zeroed, so they answer 700 ILLEGAL_ADDRESS. Put a real terminator at instruction 0 and the fault disappears
+# (sync 0) because the kernel ends before touching anything. Put a non-terminator there and the fault stays.
 #
-#   1 take a vendor cubin and find which of its kernels synchronise cleanly at all (a SYNCHRONOUS baseline);
-#      here 16 of 27 do, and the 11 that fault do so because the launcher passes zeroed parameters, so their
-#      first global read is through a NULL pointer. That is the kernels' behaviour, not ours.
-#   2 take one that syncs 0 and write OUR instruction word as its first instruction: sync 0 -> our encoding is
-#      correct and it runs to completion.
-#   3 write garbage in the same slot: 715 ILLEGAL_INSTRUCTION -> proof the slot we patched is the code that
-#      actually executes, so step 2 was not a silent no-op.
+# That probe overturns the claim this project had been carrying:
+#   0x00007918 00000000 00000000 000fc000   <- the most common FINAL word in a kernel, and 63 kernels end in it
+#                                              ... but it does NOT terminate. It is padding.
+#   0x0000794d 00000000 00008003 000fea00   <- terminates: six of six faulting kernels go to sync 0
 #
-# Step 3 is what makes step 2 mean anything (R3). Exit 3 without a GPU or without the vendor cubin: "cannot
-# check here" must never print PASS.
+# Frequency chose the wrong word. A word being last in a kernel is evidence of where it sits, not of what it does.
+# Exit 3 (never 0) without a GPU or the cubin.
 set -u
 cd "$(dirname "$0")/.."
 
 LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
 CUBIN=${OC_EXIT_TEST_CUBIN:-/tmp/cubins_local/cubin_sm80_97_539624B.bin}
-EXIT_HEX="18790000 00000000 00000000 00c00f00"
+REAL="4d790000 00000000 00008003 00ea0f00"
+FAKE="18790000 00000000 00000000 00c00f00"
 
-[ -x "$LOADER" ] || { echo "SKIP: no load/resolve/attribute/launch harness at $LOADER"; exit 3; }
+[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER"; exit 3; }
 [ -f "$CUBIN" ] || { echo "SKIP: no vendor cubin at $CUBIN"; exit 3; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }
 
-# kernel names come from the SYMBOL string table (.symtab's sh_link), not from .shstrtab - using the section-name
-# table yields mangled suffixes and every launch then fails to resolve.
 python3 - "$CUBIN" > /tmp/oc_exit_names.txt <<'PY'
 import struct, sys
 d = open(sys.argv[1], 'rb').read()
@@ -33,44 +31,35 @@ shoff = struct.unpack_from('<Q', d, 0x28)[0]
 shnum, shx = struct.unpack_from('<HH', d, 0x3c)
 S = [struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * 64) for i in range(shnum)]
 st = [i for i, x in enumerate(S) if x[1] == 2][0]
-ss = S[S[st][6]]
-strs = d[ss[4]:ss[4] + ss[5]]
+ss = S[S[st][6]]; strs = d[ss[4]:ss[4] + ss[5]]
 seen = set()
 for j in range(S[st][5] // 24):
     n, info, other, idx, val, sz = struct.unpack_from('<IBBHQQ', d, S[st][4] + 24 * j)
-    if other != 0x10 or sz == 0:
-        continue
-    e = strs.find(b'\0', n)
-    nm = strs[n:e].decode('latin1')
+    if other != 0x10 or sz == 0: continue
+    e = strs.find(b'\0', n); nm = strs[n:e].decode('latin1')
     nm = nm[len('.text.'):] if nm.startswith('.text.') else nm
-    if nm and nm not in seen:
-        seen.add(nm); print(nm)
+    if nm and nm not in seen: seen.add(nm); print(nm)
 PY
 
-total=$(wc -l < /tmp/oc_exit_names.txt)
-clean=0; good=""
+# a kernel that FAULTS is the probe: terminating it early is observable
+probe=""; base=""
 while read -r K; do
     r=$("$LOADER" "$CUBIN" "$K" 32 0 2>&1 | awk '/^synchronize/{print $2}')
-    if [ "$r" = 0 ]; then clean=$((clean+1)); [ -z "$good" ] && good="$K"; fi
+    if [ "$r" = 700 ]; then probe="$K"; base=$r; break; fi
 done < /tmp/oc_exit_names.txt
-
-echo "  baseline: $clean of $total vendor kernels synchronise cleanly with zeroed parameters"
-[ "$clean" -ge 1 ] || { echo "FAIL: not one kernel runs, so this harness proves nothing"; exit 1; }
-echo "  harness kernel: ${good:0:64}"
-
-"$LOADER" "$CUBIN" "$good" 32 0 2>&1 | awk '/^synchronize/{print "  baseline sync: " $2}'
+[ -n "$probe" ] || { echo "SKIP: no kernel in $CUBIN faults on zeroed parameters, so nothing to terminate"; exit 3; }
+echo "  probe kernel (faults on null params): ${probe:0:56}"
+echo "  baseline synchronize: $base"
 
 fail=0
-python3 tests/sm80_patch_text_bytes.py "$CUBIN" /tmp/oc_exit_ours.cubin ".text.$good" "$EXIT_HEX" >/dev/null || fail=1
-ours=$("$LOADER" /tmp/oc_exit_ours.cubin "$good" 32 0 2>&1 | awk '/^synchronize/{print $2}')
-[ "$ours" = 0 ] && echo "  PASS  our EXIT word, first instruction: sync 0 (our encoding is correct)" \
-                || { echo "  FAIL  our EXIT word: sync ${ours:-?}, expected 0"; fail=1; }
+check() {  # check <label> <hex> <expected>
+    python3 tests/sm80_patch_text_bytes.py "$CUBIN" /tmp/oc_exit_t.cubin ".text.$probe" "$2" >/dev/null || fail=1
+    got=$("$LOADER" /tmp/oc_exit_t.cubin "$probe" 32 0 2>&1 | awk '/^synchronize/{print $2}')
+    if [ "$got" = "$3" ]; then echo "  PASS  $1 -> synchronize $got"
+    else echo "  FAIL  $1 -> synchronize '${got:-?}', expected $3"; fail=1; fi
+}
+check "0x794d first (real terminator)"            "$REAL" 0
+check "0x7918 first (padding, NOT a terminator)"  "$FAKE" 700
 
-python3 tests/sm80_patch_text_bytes.py "$CUBIN" /tmp/oc_exit_ff.cubin ".text.$good" \
-    "ffffffff ffffffff ffffffff ffffffff" >/dev/null || fail=1
-ff=$("$LOADER" /tmp/oc_exit_ff.cubin "$good" 32 0 2>&1 | awk '/^synchronize/{print $2}')
-[ "$ff" = 715 ] && echo "  PASS  garbage in the same slot: 715 ILLEGAL_INSTRUCTION (we patched the live code)" \
-                || { echo "  FAIL  garbage in the same slot: ${ff:-?}, expected 715"; fail=1; }
-
-[ "$fail" = 0 ] && { echo "PASS: our instruction executes to completion on hardware, proven against a control"; exit 0; }
+[ "$fail" = 0 ] && { echo "PASS: 0x794d terminates a kernel and 0x7918 does not - measured, not assumed"; exit 0; }
 echo "FAIL"; exit 1

@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 
 LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
 CUBIN=${OC_ONEKERNEL_SRC:-/tmp/cubins_local/cubin_sm80_97_539624B.bin}
-EXIT_HEX="18790000 00000000 00000000 00c00f00"
+EXIT_HEX="4d790000 00000000 00008003 00ea0f00"
 
 [ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER"; exit 3; }
 [ -f "$CUBIN" ] || { echo "SKIP: no vendor cubin at $CUBIN"; exit 3; }
@@ -67,10 +67,11 @@ s=$("$LOADER" /tmp/oc_one_exit.cubin "$GOOD" 32 0 2>&1 | awk '/^synchronize/{pri
 [ "$s" = 0 ] && echo "  PASS  our EXIT word inside that container: sync 0" \
              || { echo "  FAIL  our EXIT word inside that container: sync ${s:-?}"; fail=1; }
 
-# and be explicit about the part that is still open
+# our own hand-written layout, which used to answer 715 for the same instruction
 python3 tests/sm80_minkernel.py /tmp/oc_own.cubin --shared --reloc /tmp/rel16_zero.bin >/dev/null 2>&1
 own=$("$LOADER" /tmp/oc_own.cubin oc_min_sm80 128 0 2>&1 | awk '/^synchronize/{print $2}')
-echo "  OPEN  our hand-written section LAYOUT: launch ok, sync ${own:-?} (the remaining difference is layout)"
+[ "$own" = 0 ] && echo "  PASS  our own hand-written layout: sync 0 as well" \
+              || { echo "  FAIL  our own hand-written layout: sync ${own:-?}"; fail=1; }
 
 [ "$fail" = 0 ] && { echo "PASS: we can assemble a launchable single-kernel module and run our instruction in it"; exit 0; }
 echo "FAIL"; exit 1

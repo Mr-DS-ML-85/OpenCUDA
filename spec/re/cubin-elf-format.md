@@ -315,7 +315,24 @@ module our tooling built (`tests/sm80_onekernel_test.sh`).
 2. **The padding instructions were byte-reversed** (see `sm80-sass-encoding.md`), which produced `715` for a
    module whose first instruction was valid.
 
-### What is still open, stated as a bounded difference
+### Resolved: the difference was the instruction, not the layout
+
+The four layout differences listed below were tested one at a time by giving the builder a `--vendorlayout` mode
+that reproduces them exactly — no null section, no `.nv.shared`, `.nv.rel.action` before the kernel `.nv.info`, a
+larger module `.nv.info`. **None of them changed the result**; the module answered `715` in every layout.
+
+The cause was the instruction. `0x7918`, which this project called `EXIT`, does not terminate a kernel — the
+correction and the probe that found it are in `sm80-sass-encoding.md`. With the real terminator `0x794d`, our own
+hand-built module runs in either layout:
+
+```
+module load 0 SUCCESS   get function 0 SUCCESS
+MAX_THREADS_PER_BLOCK 128 (from our own .nv.info)   launch 0 SUCCESS   synchronize 0 SUCCESS
+```
+
+The layout table below is kept because it records what was tested and eliminated.
+
+### What had been open (superseded, kept for the record)
 
 Our hand-written section **layout** still answers `715` for the same instruction that runs inside the extracted
 container. Every other candidate has been eliminated by a run — metadata pointers, record sets, register count,

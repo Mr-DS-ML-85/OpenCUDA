@@ -523,3 +523,21 @@ be a fake success; the 4060 is served by the PTX path at 410 GB/s on the decode.
 Every reference is now our own code: the CPU dequantiser in `ocquant.h`, or a host implementation of the
 quantiser. `tests/no_nvidia_toolchain_test.sh` fails if `nvcc`/`ptxas` appears in any build or test script,
 and it found a real violation when first written (`achievements.sh` was ssh-ing to a GPU to run `ptxas`).
+
+## A1a — our own sm_80 module runs (2026)
+
+`tests/sm80_minkernel_test.sh`: our own ELF header, section table, symbol table, `.nv.info` records, instruction
+and layout — `module load 0`, `get function 0`, `MAX_THREADS_PER_BLOCK 128` **from our own record**, `launch 0`,
+`synchronize 0` on the RTX 4060.
+
+Two defects of ours stood in the way, both measured rather than guessed:
+
+* `.nv.constant0.<k>.sh_info` pointed at a symbol; the rule is that it carries the kernel's `.text` **section**
+  index, like `.nv.info` and `.nv.shared`. This was the `701 LAUNCH_OUT_OF_RESOURCES`.
+* the 16-byte word this project called `EXIT` (`0x7918`) is **padding**. It is the most common *final* word in a
+  kernel, which is why a survey picked it, but writing it as instruction 0 of a kernel that faults on its null
+  parameters leaves the fault intact. The terminator is **`0x794d`**: six of six faulting kernels go to
+  `synchronize 0` with it. `tests/sm80_exit_silicon_test.sh` asserts both directions.
+
+Recorded because it is the more useful artifact: frequency over positions answered "where is this word", and the
+question was "what does this word do".
