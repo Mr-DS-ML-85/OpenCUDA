@@ -102,3 +102,42 @@ clean measurement
 
 It prints utilisation and the competing processes before and after the run, and exits 2 with a warning if the
 card was busy. A number without its conditions is not a measurement.
+
+## Re-measured idle: the corrected numbers
+
+`nvidia-smi` at 2-5 % utilisation, three runs each, `tests/measure_guard.sh` in the loop.
+
+| kernel | ms | GB/s effective |
+|---|---|---|
+| fp32 matvec (same shape, no decode) | 0.265 / 0.285 / 0.267 | **253 / 235 / 252** |
+| Q4_K, **warp per row** (default) | 0.155 / 0.166 / 0.155 | **60.95 / 56.92 / 60.96** |
+| Q4_K, block per row (`OC_Q4K_OLD=1`) | 0.183 / 0.183 | 51.57 / 51.55 |
+
+So the real figures are **61 GB/s vs 51.5 GB/s — the warp kernel is +18 %** — and the contended numbers in the
+body of this document (3.89 GB/s, "1.4 % of bandwidth") are **void**. The withdrawal section above stands as
+the record of why.
+
+`q4k_gemv_test`: **PASS**, worst relative error `1.400e-06`, so every number here is for a kernel that is
+still bit-exact against the CPU reference.
+
+## The remaining 4x is decode, and it is now the only thing left
+
+fp32 reaches **253 GB/s** on the same card and the same access pattern, so the memory path is not the
+problem: a 67 MB stream moves at 93 % of peak. Q4_K reads **7× less** data (9.44 MB) and takes **0.155 ms**
+where bandwidth alone would need 0.038 ms.
+
+| | data | time | bound by |
+|---|---|---|---|
+| fp32 matvec | 67 MB | 0.265 ms | bandwidth (253 GB/s, 93 % of peak) |
+| Q4_K matvec | 9.44 MB | 0.155 ms | **decode** — 4× slower than its own data |
+
+So the kernel is instruction-bound in the nibble unpack, not waiting on memory. That is where the next
+work goes, and the target is ~0.04 ms (0.1 s per 4096-token decode pass rather than 0.6 s).
+
+### One attempt, measured and rejected
+
+Iterating **32-weight sub-blocks** instead of 16-weight halves: compute `oc_q4k_scale_min` once per
+sub-block instead of twice, and read the sub-block's 32 bytes in one pass. It halves the scale unpacking —
+and measured **32.1 GB/s, twice as slow**. The 8-deep unroll feeding a single accumulator is a serial
+dependency chain, so the extra work per iteration buys nothing and the reduced iteration count removes the
+ILP that was hiding the latency. Kept out; recorded so it is not retried.
