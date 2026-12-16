@@ -106,6 +106,14 @@ pub enum Instr {
     // Without this, a reduction has to go through shared memory with bar.sync between steps; the CUDA Q4_K
     // kernel uses shfl and is 1.4x faster for exactly that reason.
     ShflDown { src: String, delta: u32, dst: String },
+    ShflXor { src: String, delta: u32, dst: String },   // butterfly: every lane sees the whole-warp result
+    AbsF32 { src: String, dst: String },
+    MaxF32 { a: String, b: String, dst: String },
+    CvtRniS32 { src: String, dst: String },             // f32 -> s32, round to nearest (lrintf)
+    SetF32 { dst: String, bits: u32 },                  // float literal as raw bits: no type punting needed
+    DivF32 { a: String, b: String, dst: String },       // div.rn.f32, the same rounding CUDA's `/` uses
+    CmpGtF32 { a: String, b: String, p: String },
+    ShflIdx { src: String, lane: String, dst: String },  // gather an arbitrary lane
     OrU32 { a: String, b: String, dst: String },
     Label(String),
     Ret,
@@ -348,6 +356,30 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 Instr::Dp4a { a: args[0].clone(), b: args[1].clone(), acc: args[2].clone(), dst: dst(&rhs)? }
             }
             "cvt.f32.s32" => { need(1)?; Instr::CvtF32S32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "shfl.xor" => {
+                need(2)?;
+                let delta: u32 = args[1]
+                    .parse()
+                    .map_err(|_| ParseError { line: ln, msg: "shfl.xor: delta must be a u32 literal".into() })?;
+                if !delta.is_power_of_two() || delta > 16 {
+                    return Err(ParseError { line: ln, msg: "shfl.xor: delta must be 1, 2, 4, 8 or 16".into() });
+                }
+                Instr::ShflXor { src: args[0].clone(), delta, dst: dst(&rhs)? }
+            }
+            "abs.f32" => { need(1)?; Instr::AbsF32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "div.f32" => { need(2)?; Instr::DivF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "cmp.gt.f32" => { need(2)?; Instr::CmpGtF32 { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "shfl.idx" => { need(2)?; Instr::ShflIdx { src: args[0].clone(), lane: args[1].clone(), dst: dst(&rhs)? } }
+            "setf" => {
+                need(1)?;
+                // A decimal literal, converted here so the .otx file needs no type punting and no hex.
+                let v: f32 = args[0]
+                    .parse()
+                    .map_err(|_| ParseError { line: ln, msg: "setf: needs a decimal float literal".into() })?;
+                Instr::SetF32 { dst: dst(&rhs)?, bits: v.to_bits() }
+            }
             "shfl.down" => {
                 need(2)?;
                 let delta: u32 = args[1]
@@ -654,6 +686,33 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::OrU32 { a, b, dst } => {
                 s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::ShflXor { src, delta, dst } => {
+                s.push_str(&format!("\tshfl.sync.bfly.b32\t{}, {}, {}, 0x1f, 0xffffffff;\n",
+                                    r(dst), r(src), delta));
+            }
+            Instr::AbsF32 { src, dst } => {
+                s.push_str(&format!("\tabs.f32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::MaxF32 { a, b, dst } => {
+                s.push_str(&format!("\tmax.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::CvtRniS32 { src, dst } => {
+                // .rni is what lrintf does; a bare cvt.rzi truncates and would change the quantised word.
+                s.push_str(&format!("\tcvt.rni.s32.f32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::DivF32 { a, b, dst } => {
+                s.push_str(&format!("\tdiv.rn.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::CmpGtF32 { a, b, p } => {
+                s.push_str(&format!("\tsetp.gt.f32\t{}, {}, {};\n", pr(p), r(a), r(b)));
+            }
+            Instr::ShflIdx { src, lane, dst } => {
+                s.push_str(&format!("\tshfl.sync.idx.b32\t{}, {}, {}, 0x1f, 0xffffffff;\n",
+                                    r(dst), r(src), r(lane)));
+            }
+            Instr::SetF32 { dst, bits } => {
+                s.push_str(&format!("\tmov.b32\t{}, 0f{:08X};\n", r(dst), bits));
             }
             Instr::ShflDown { src, delta, dst } => {
                 // .sync form with a full mask: the sm_35-era shfl without .sync cannot be used on sm_70+.
@@ -983,6 +1042,14 @@ pub fn to_otx(p: &Program) -> String {
             Instr::CvtF32S32 { src, dst } => format!("cvt.f32.s32 {} -> {}", src, dst),
             Instr::Dp4a { a, b, acc, dst } => format!("dp4a {}, {}, {} -> {}", a, b, acc, dst),
             Instr::ShflDown { src, delta, dst } => format!("shfl.down {}, {} -> {}", src, delta, dst),
+            Instr::ShflXor { src, delta, dst } => format!("shfl.xor {}, {} -> {}", src, delta, dst),
+            Instr::AbsF32 { src, dst } => format!("abs.f32 {} -> {}", src, dst),
+            Instr::MaxF32 { a, b, dst } => format!("max.f32 {}, {} -> {}", a, b, dst),
+            Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
+            Instr::SetF32 { dst, bits } => format!("setf {} -> {}", f32::from_bits(*bits), dst),
+            Instr::DivF32 { a, b, dst } => format!("div.f32 {}, {} -> {}", a, b, dst),
+            Instr::CmpGtF32 { a, b, p } => format!("cmp.gt.f32 {}, {} -> {}", a, b, p),
+            Instr::ShflIdx { src, lane, dst } => format!("shfl.idx {}, {} -> {}", src, lane, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),

@@ -1,0 +1,71 @@
+.otx 1
+.arch sm_89
+.entry oc_fp32_matvec_otx
+.param W u64
+.param X u64
+.param Y u64
+.param rows u32
+.param cols u32
+.reg t u32
+.reg lane u32
+.reg row u32
+.reg i u32
+.reg t2 u32
+.reg t3 u32
+.reg one u32
+.reg off u64
+.reg wb u64
+.reg pb u64
+.reg acc f32
+.reg fw f32
+.reg fx f32
+.reg ft f32
+.reg fb f32
+.pred p
+.pred pexit
+  tid.x -> t
+  and.u32 t, 31 -> lane
+  shr.u32 t, 5 -> t3
+  ctaid.x -> row
+  mul.u32 row, 8 -> row
+  add.u32 row, t3 -> row
+  cmp.ge row, rows -> pexit
+  branch.if pexit, eexit
+  mul.u32 row, cols -> t3
+  mul.wide t3, 4 -> off
+  add.ptr W, off -> wb
+  zero.f32 -> acc
+  add.u32 lane, 0 -> i
+  label outer
+  cmp.ge i, cols -> p
+  branch.if p, done
+  mul.wide i, 4 -> off
+  add.ptr wb, off -> pb
+  load.f32 pb -> fw
+  add.ptr X, off -> pb
+  load.f32 pb -> fx
+  mul.f32 fw, fx -> ft
+  add.f32 acc, ft -> acc
+  set.imm 32 -> t2
+  add.u32 i, t2 -> i
+  branch outer
+  label done
+  shfl.down acc, 16 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 8 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 4 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 2 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 1 -> fb
+  add.f32 acc, fb -> acc
+  set.imm 0 -> one
+  and.u32 t, 31 -> t3
+  cmp.eq t3, one -> p
+  branch.unless p, eexit
+  mul.wide row, 4 -> off
+  add.ptr Y, off -> pb
+  store.f32 pb, acc
+  label eexit
+  ret

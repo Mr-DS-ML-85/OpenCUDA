@@ -19,20 +19,19 @@ CXXBIN=${CXXBIN:-g++}
 BUILD=${OC_BUILD:-/tmp/oc-q4k-build}
 mkdir -p "$BUILD"
 
-echo "[1/4] device code -> PTX (nvcc as assembler, arch $ARCH)"
-nvcc -ptx -arch="$ARCH" -ccbin "$CXXBIN" -I"$ROOT/libocblas" \
-     "$ROOT/libocblas/ocq4k_kernel.cu" -o "$BUILD/ocq4k.ptx"
-
-echo "[1b/4] decode kernel from our own ISA: q4k_dp4a.otx -> PTX (ocgen, no nvcc)"
+echo "[1/4] decode kernels: .otx -> PTX with ocgen  (no nvcc anywhere)"
 OCGEN="$ROOT/target/release/ocgen"
 [ -x "$OCGEN" ] || OCGEN="$ROOT/target/debug/ocgen"
 "$OCGEN" compile "$ROOT/libocblas/q4k_dp4a.otx" -o "$BUILD/ocq4k_otx.ptx"
 "$OCGEN" compile "$ROOT/libocblas/q4k_exact.otx" -o "$BUILD/ocq4k_exact_otx.ptx"
+"$OCGEN" compile "$ROOT/libocblas/q8_1.otx"      -o "$BUILD/ocq8_1_otx.ptx"
+"$OCGEN" compile "$ROOT/libocblas/fp32_matvec.otx" -o "$BUILD/ocfp32_otx.ptx"
 
-echo "[2/4] embed PTX as a NUL-terminated C string"
-python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocq4k.ptx" "$BUILD/ocq4k_ptx.h" OC_Q4K_PTX
+echo "[2/4] embed each PTX as a NUL-terminated C string"
 python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocq4k_otx.ptx" "$BUILD/ocq4k_otx_ptx.h" OC_Q4K_OTX_PTX
 python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocq4k_exact_otx.ptx" "$BUILD/ocq4k_exact_otx_ptx.h" OC_Q4K_EXACT_OTX_PTX
+python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocq8_1_otx.ptx" "$BUILD/ocq8_1_otx_ptx.h" OC_Q8_1_OTX_PTX
+python3 "$ROOT/tests/embed_ptx.py" "$BUILD/ocfp32_otx.ptx" "$BUILD/ocfp32_otx_ptx.h" OC_FP32_OTX_PTX
 
 echo "[3/4] host C -> binaries (no libcudart, no CUDA headers)"
 CFLAGS="-O2 -I$ROOT/libocblas -I$BUILD"

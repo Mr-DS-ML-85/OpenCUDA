@@ -498,3 +498,41 @@ single-block one: a shape where a term vanishes proves nothing about it.
 Also recorded: the harness's first run reported a reference of exactly zero, because `scales[]` was left at
 `calloc` zeros, which makes `d1 = m1 = 0`. The zero-guard refused to compare, which is the behaviour wanted —
 a zero reference is a broken test, not a fast kernel.
+
+## Correction: I was using `nvcc`/`ptxas` as the oracle. They are gone.
+
+Everything above was validated against a kernel built by `nvcc`, and several checks used `ptxas` to confirm our
+PTX was acceptable. That is the wrong loop twice over: it puts the NVIDIA toolchain in the build, and it makes
+their assembler the authority on whether our output is valid. Both are removed:
+
+| what | before | now |
+|---|---|---|
+| decode kernels | `ocq4k_kernel.cu` via `nvcc` | `q4k_dp4a.otx`, `q4k_exact.otx`, `q8_1.otx`, `fp32_matvec.otx` via `ocgen` |
+| build step | `nvcc -ptx` | none — `tests/build_q4k.sh` runs `ocgen` only |
+| exact-decode reference | nvcc kernel | **CPU oracle**, `oc_q4k_dequant` in `ocquant.h`, double precision |
+| dp4a reference | nvcc kernel | **CPU oracle**, q8_1 quantised on the host |
+| quantiser reference | nvcc kernel | **host reference**, compared byte for byte |
+| PTX acceptance | `ptxas -cubin` | the driver loads and runs it; that is the only judge |
+
+`libocblas/ocq4k_host.c` now loads three `ocgen`-produced modules and nothing else, and refuses if any is
+missing rather than running a partial set.
+
+### The guard is a refusal
+
+`tests/no_nvidia_toolchain_test.sh` strips comments, then fails on any `nvcc`/`ptxas` in command position in
+any build or test script, and fails if `libocblas` still includes an `nvcc`-generated header. Its first run
+found a real violation I had not noticed: `achievements.sh` was probing `ptxas` (locally and over ssh) to claim
+"assembler-valid PTX". That claim is now made on our own evidence — `ocgen` emits it and the driver runs it —
+and the ptxas probe is deleted.
+
+### Validated without the toolchain
+
+```
+quantiser      0 of 512 blocks differ, 0 of 20480 bytes   (vs host reference)
+exact decode   0 of 4096 rows differ, worst 0.000e+00      (vs CPU oracle, 4 shapes)
+dp4a decode    0 of 4096 rows differ, worst 9.108e-08      (vs CPU oracle; q8_1 is the 1.75e-04 effect)
+library        PASS vs CPU reference; 410 GB/s decode, 7975 GFLOP/s GEMM
+```
+
+One measurement worth restating: the fp32 bandwidth control kernel also came from `nvcc` before. It is now
+`libocblas/fp32_matvec.otx`, so the control that says "the decode is not memory-bound" is ours too.

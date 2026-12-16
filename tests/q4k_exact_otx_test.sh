@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Exact (float) Q4_K matvec in our own ISA, against the nvcc reference, across four shapes.
+# Exact (float) Q4_K matvec in our own ISA, against the CPU oracle in ocquant.h, across four shapes.
+# No NVIDIA toolchain takes part: the reference is our own double-precision dequantiser.
 # The nb=1 / nb=2 pair is the one that caught a block-stride pointer bug: nb=1 was bit-exact while nb=2
 # was 16/16 wrong, because the bug was `b*32` where the twin uses `b*OC_QK_K` (256).
 set -euo pipefail
@@ -18,7 +19,7 @@ gcc -O2 -o "$BUILD/q4k_exact_otx_test" tests/q4k_exact_otx_test.c \
 rc=0
 for shape in "16 1" "16 2" "64 4" "4096 16"; do
     LD_LIBRARY_PATH="$ROOT/target/release:${LD_LIBRARY_PATH:-}" OC_VENDOR_DRIVER=${OC_VENDOR_DRIVER:-1} \
-        OC_Q4K_FORCE_CUDA=1 "$BUILD/q4k_exact_otx_test" "$BUILD/q4k_exact.ptx" $shape 2>&1 \
+        "$BUILD/q4k_exact_otx_test" "$BUILD/q4k_exact.ptx" $shape 2>&1 \
         | grep -vE "open-furylibcuda|loading native" || rc=1
 done
 exit $rc

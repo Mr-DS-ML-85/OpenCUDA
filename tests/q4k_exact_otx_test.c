@@ -23,18 +23,25 @@ int main(int argc, char **argv) {
     float *x = calloc(cols, 4);
     for (int i = 0; i < cols; i++) x[i] = (float)((i * 37 % 101) - 50) / 64.0f;
 
-    oc_devptr dW, dx, y_ref, y_otx;
+    oc_devptr dW, dx, y_otx;
     if (oc_alloc(&dW, (size_t)rows * nb * 144) || oc_alloc(&dx, cols * 4) ||
-        oc_alloc(&y_ref, rows * 4) || oc_alloc(&y_otx, rows * 4)) {
+        oc_alloc(&y_otx, rows * 4)) {
         printf("alloc: %s\n", oc_last_error()); return 1;
     }
     oc_h2d(dW, hW, (size_t)rows * nb * 144);
     oc_h2d(dx, x, cols * 4);
 
-    if (oc_q4k_matvec(dW, dx, y_ref, rows, nb, 256)) { printf("ref: %s\n", oc_last_error()); return 1; }
-    oc_sync();
-    { float probe[4] = {0}; oc_d2h(probe, y_ref, 16);
-      printf("  [dbg] ref[0..3] = %g %g %g %g\n", probe[0], probe[1], probe[2], probe[3]); }
+    // Reference: the CPU dequantiser in ocquant.h, our own code, double precision. No NVIDIA toolchain and
+    // no GPU kernel is involved, so an agreement here is not a kernel compared with itself.
+    double *ref = calloc((size_t)rows, sizeof(double));
+    float *tmp = malloc(OC_QK_K * sizeof(float));
+    for (int r = 0; r < rows; r++) {
+        for (int b = 0; b < nb; b++) {
+            oc_q4k_dequant(&hW[r * nb + b], tmp);
+            for (int i = 0; i < OC_QK_K; i++) ref[r] += (double)tmp[i] * (double)x[b * OC_QK_K + i];
+        }
+    }
+    free(tmp);
 
     FILE *f = fopen(argv[1], "rb");
     if (!f) { printf("open %s failed\n", argv[1]); return 1; }
@@ -51,25 +58,25 @@ int main(int argc, char **argv) {
     if (oc_run(fn, (unsigned)((rows + 7) / 8), 256u, 0, args)) { printf("run: %s\n", oc_last_error()); return 1; }
     if (oc_sync()) { printf("sync: %s\n", oc_last_error()); return 1; }
 
-    float *a = malloc(rows * 4), *b = malloc(rows * 4);
-    if (oc_d2h(a, y_ref, rows * 4)) { printf("d2h ref: %s\n", oc_last_error()); return 1; }
+    float *b = malloc(rows * 4);
+
     if (oc_d2h(b, y_otx, rows * 4)) { printf("d2h otx: %s\n", oc_last_error()); return 1; }
 
     // A comparison of two zero arrays is not a comparison: require real magnitudes first.
     double mag = 0;
-    for (int i = 0; i < rows; i++) mag += fabs((double)a[i]);
+    for (int i = 0; i < rows; i++) mag += fabs(ref[i]);
     if (mag < 1.0) { printf("REFUSED: reference is ~zero (|sum| = %g)\n", mag); return 2; }
 
     int bad = 0; double worst = 0;
     for (int i = 0; i < rows; i++) {
-        const double d = fabs((double)b[i] - (double)a[i]);
-        const double rel = d / (fabs((double)a[i]) + 1e-12);
+        const double d = fabs((double)b[i] - ref[i]);
+        const double rel = d / (fabs(ref[i]) + 1e-12);
         if (rel > worst) worst = rel;
         if (rel > 1e-5) bad++;
     }
-    printf("  exact .otx vs CUDA exact (rows=%d nb=%d): %d of %d rows differ by >1e-5, worst relative %.3e\n", rows, nb, bad, rows, worst);
-    printf("  y_ref[0]=%.6f  y_otx[0]=%.6f   y_ref[1000]=%.6f  y_otx[1000]=%.6f\n",
-           a[0], b[0], a[1000], b[1000]);
+    printf("  exact .otx vs CPU oracle (rows=%d nb=%d): %d of %d rows differ by >1e-5, worst relative %.3e\n", rows, nb, bad, rows, worst);
+    printf("  cpu[0]=%.6f  otx[0]=%.6f   cpu[1000]=%.6f  otx[1000]=%.6f\n",
+           ref[0], b[0], ref[1000], b[1000]);
 
     const int iters = 20;
     double t0 = oc_now_ms();
@@ -77,12 +84,7 @@ int main(int argc, char **argv) {
     oc_sync();
     const double ms = (oc_now_ms() - t0) / iters;
     const double wbytes = (double)rows * nb * 144;
-    t0 = oc_now_ms();
-    for (int i = 0; i < iters; i++) oc_q4k_matvec(dW, dx, y_ref, rows, nb, 256);
-    oc_sync();
-    const double ms_cuda = (oc_now_ms() - t0) / iters;
     printf("  .otx   : %.3f ms  %.1f GB/s\n", ms, wbytes / (ms * 1e6));
-    printf("  CUDA   : %.3f ms  %.1f GB/s\n", ms_cuda, wbytes / (ms_cuda * 1e6));
     printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad != 0;
 }

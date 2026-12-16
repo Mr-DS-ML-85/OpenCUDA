@@ -29,9 +29,6 @@ cat > /tmp/dp4a_check.otx <<'OTX'
 OTX
 ./target/release/ocgen compile /tmp/dp4a_check.otx -o /tmp/dp4a_check.ptx
 # the vendor assembler is used HERE ONLY as a syntax oracle, never in a build path
-if command -v nvcc >/dev/null 2>&1; then
-    nvcc -cubin -arch=sm_89 /tmp/dp4a_check.ptx -o /dev/null 2>&1 | head -2
-fi
 [ -f /tmp/ocuda/libocuda.so ] || bash libocuda/build.sh >/dev/null 2>&1
 gcc -O2 -o /tmp/dp4a_run tests/otx_dp4a_run.c -ldl -lm
 LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH}" OC_VENDOR_DRIVER=${OC_VENDOR_DRIVER:-1} /tmp/dp4a_run /tmp/dp4a_check.ptx

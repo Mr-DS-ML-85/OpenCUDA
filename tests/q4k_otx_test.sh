@@ -12,5 +12,5 @@ python3 tests/gen_q4k_otx.py > /tmp/q4k_otx.otx
 OC_CXXBIN=${OC_CXXBIN:-} OC_ARCH=sm_89 bash tests/build_q4k.sh >/dev/null 2>&1
 gcc -O2 -o /tmp/oc-q4k-build/q4k_otx_test tests/q4k_otx_test.c libocblas/ocrt.c libocblas/ocq4k_host.c \
     -I libocblas -I /tmp/oc-q4k-build -L target/release -lopen_furylibcuda -ldl -lm
-LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH}" OC_VENDOR_DRIVER=${OC_VENDOR_DRIVER:-1} OC_Q4K_FORCE_CUDA=1 \
+LD_LIBRARY_PATH="$PWD/target/release:${LD_LIBRARY_PATH}" OC_VENDOR_DRIVER=${OC_VENDOR_DRIVER:-1} \
     /tmp/oc-q4k-build/q4k_otx_test /tmp/q4k_otx.ptx

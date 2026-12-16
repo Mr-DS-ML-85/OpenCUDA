@@ -1,0 +1,121 @@
+.otx 1
+.arch sm_89
+.entry oc_q8_1_quantize_otx
+.param X u64
+.param Y u64
+.param nblocks u32
+.reg t u32
+.reg lane u32
+.reg b u32
+.reg base u32
+.reg src u32
+.reg o u32
+.reg w u32
+.reg q u32
+.reg sq u32
+.reg t2 u32
+.reg t3 u32
+.reg one u32
+.reg off u64
+.reg xp u64
+.reg pb u64
+.reg v f32
+.reg amax f32
+.reg d f32
+.reg qf f32
+.reg ft f32
+.reg fzero f32
+.reg f127 f32
+.pred p
+.pred p2
+.pred p3
+.pred p4
+  tid.x -> t
+  and.u32 t, 31 -> lane
+  ctaid.x -> b
+  cmp.ge b, nblocks -> p
+  branch.if p, eexit
+  mul.u32 b, 32 -> t3
+  add.u32 t3, lane -> t3
+  mul.wide t3, 4 -> off
+  add.ptr X, off -> xp
+  load.f32 xp -> v
+  abs.f32 v -> amax
+  shfl.xor amax, 16 -> ft
+  max.f32 amax, ft -> amax
+  shfl.xor amax, 8 -> ft
+  max.f32 amax, ft -> amax
+  shfl.xor amax, 4 -> ft
+  max.f32 amax, ft -> amax
+  shfl.xor amax, 2 -> ft
+  max.f32 amax, ft -> amax
+  shfl.xor amax, 1 -> ft
+  max.f32 amax, ft -> amax
+  setf 127.0 -> f127
+  div.f32 amax, f127 -> d
+  zero.f32 -> qf
+  setf 0.0 -> fzero
+  cmp.gt.f32 d, fzero -> p2
+  branch.unless p2, skipq
+  div.f32 v, d -> qf
+  label skipq
+  cvt.rni.s32.f32 qf -> q
+  and.u32 lane, 3 -> t3
+  sub.u32 lane, t3 -> base
+  set.imm 0 -> w
+  add.u32 base, 0 -> src
+  shfl.idx q, src -> o
+  and.u32 o, 255 -> o
+  or.u32 w, o -> w
+  add.u32 base, 1 -> src
+  shfl.idx q, src -> o
+  and.u32 o, 255 -> o
+  mul.u32 o, 256 -> o
+  or.u32 w, o -> w
+  add.u32 base, 2 -> src
+  shfl.idx q, src -> o
+  and.u32 o, 255 -> o
+  mul.u32 o, 65536 -> o
+  or.u32 w, o -> w
+  add.u32 base, 3 -> src
+  shfl.idx q, src -> o
+  and.u32 o, 255 -> o
+  mul.u32 o, 16777216 -> o
+  or.u32 w, o -> w
+  and.u32 lane, 3 -> t3
+  set.imm 0 -> one
+  cmp.eq t3, one -> p3
+  branch.unless p3, skipst
+  shr.u32 lane, 2 -> t3
+  mul.u32 t3, 4 -> t3
+  set.imm 8 -> t2
+  add.u32 t3, t2 -> t3
+  mul.u32 b, 40 -> t2
+  add.u32 t3, t2 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr Y, off -> pb
+  st.u32 pb, w
+  label skipst
+  set.imm 0 -> sq
+  add.u32 q, 0 -> sq
+  shfl.xor sq, 16 -> o
+  add.u32 sq, o -> sq
+  shfl.xor sq, 8 -> o
+  add.u32 sq, o -> sq
+  shfl.xor sq, 4 -> o
+  add.u32 sq, o -> sq
+  shfl.xor sq, 2 -> o
+  add.u32 sq, o -> sq
+  shfl.xor sq, 1 -> o
+  add.u32 sq, o -> sq
+  set.imm 0 -> one
+  cmp.eq lane, one -> p4
+  branch.unless p4, eexit
+  mul.u32 b, 40 -> t2
+  mul.wide t2, 1 -> off
+  add.ptr Y, off -> pb
+  store.f32 pb, d
+  add.ptr pb, 4 -> pb
+  st.u32 pb, sq
+  label eexit
+  ret
