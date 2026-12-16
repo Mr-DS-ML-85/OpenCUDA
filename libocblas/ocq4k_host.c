@@ -15,6 +15,9 @@ static void      *g_fn;
 static void      *g_fn_f32;
 static void      *g_fn_warp;
 static void      *g_fnf_warp;
+static void      *g_probe;
+static void      *g_quant;
+static void      *g_dp4a;
 
 static int ensure_loaded(void) {
     if (g_fn) return 0;
@@ -25,6 +28,9 @@ static int ensure_loaded(void) {
     // one-warp-per-row variants (spec/oc-0023); absent is not fatal, so the old path still works
     g_fn_warp  = oc_module_fn(g_mod, "oc_q4k_matvec_warp_kernel");
     g_fnf_warp = oc_module_fn(g_mod, "oc_fp32_matvec_warp_kernel");
+    g_probe    = oc_module_fn(g_mod, "oc_q4k_matvec_probe_kernel");
+    g_quant    = oc_module_fn(g_mod, "oc_q8_1_quantize_kernel");
+    g_dp4a     = oc_module_fn(g_mod, "oc_q4k_matvec_dp4a_kernel");
     return (g_fn && g_fn_f32) ? 0 : 1;
 }
 
@@ -74,4 +80,28 @@ int oc_fp32_matvec(uint64_t W, uint64_t x, uint64_t y, int rows, int cols) {
     int rc = oc_run(g_fn_f32, (unsigned)rows, 256u, 0, args);
     if (rc) return rc;
     return oc_sync();
+}
+
+// Diagnostic entry: same traffic, one decode stage removed (variant 0..3). Never used by the library.
+int oc_q4k_matvec_probe(uint64_t W, uint64_t x, uint64_t y, int rows, int nb, int variant) {
+    if (ensure_loaded() || !g_probe) return 1;
+    void *args[6]; args[0]=&W; args[1]=&x; args[2]=&y; args[3]=&rows; args[4]=&nb; args[5]=&variant;
+    unsigned blocks = (unsigned)((rows + 7) / 8);
+    int rc = oc_run(g_probe, blocks, 256u, 0, args);
+    return rc ? rc : oc_sync();
+}
+
+// q8_1 activations + dp4a path (spec/oc-0023). x is quantised once, then the matvec runs on int8.
+int oc_q8_1_quantize(uint64_t x, uint64_t xq, int nblocks) {
+    if (ensure_loaded() || !g_quant) return 1;
+    void *args[3]; args[0]=&x; args[1]=&xq; args[2]=&nblocks;
+    int rc = oc_run(g_quant, (unsigned)nblocks, 32u, 0, args);
+    return rc ? rc : oc_sync();
+}
+int oc_q4k_matvec_dp4a(uint64_t W, uint64_t xq, uint64_t y, int rows, int nb) {
+    if (ensure_loaded() || !g_dp4a) return 1;
+    void *args[5]; args[0]=&W; args[1]=&xq; args[2]=&y; args[3]=&rows; args[4]=&nb;
+    unsigned blocks = (unsigned)((rows + 7) / 8);
+    int rc = oc_run(g_dp4a, blocks, 256u, 0, args);
+    return rc ? rc : oc_sync();
 }

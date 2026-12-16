@@ -194,3 +194,48 @@ Q4_K matvec, 4096x4096, idle card
   warp per row (default now)     0.155 ms   60.95 GB/s     bit-exact, +18%
   bandwidth bound                0.038 ms   ~250 GB/s      fp32 achieves 253 GB/s
 ```
+
+## The missing RE: llama.cpp uses `__dp4a`, not float MACs (6.8x)
+
+The probe above proved the kernel was instruction-bound per nibble — 4× fewer nibbles measured 3.1× faster,
+while removing the scale unpacking changed nothing (2.6 %) and the memory floor was 12× faster than the
+kernel. Every attempt to make the *floats* cheaper failed (m1 folded out: 54.7 GB/s; magic int→float:
+54.6 GB/s), because that was the wrong axis entirely.
+
+The answer was in how the reference implementation works, and it is documented publicly:
+
+* ggml discussion #1288: *"in CUDA there is an instruction `__dp4a` for per-byte dot products"*;
+* `ggml/src/ggml-cuda/mmvq.cu`: `case GGML_TYPE_Q4_K: return vec_dot_q4_K_q8_1;`.
+
+llama.cpp **quantises the activation vector to q8_1** (32 int8 values + an fp16 scale + their sum) and then
+runs `__dp4a`, which performs **four int8 multiply-adds per instruction**. Our kernel spends ~7 instructions
+per weight; that path spends ~1.6.
+
+### Implemented, and measured
+
+`oc_q8_1_quantize` (one warp per 32 values) + `oc_q4k_matvec_dp4a` (one warp per row, 8 `dp4a` per 32-weight
+sub-block, min term folded via q8_1's precomputed sum). Same matrix, same card, 30 iterations:
+
+| path | ms | GB/s | vs exact |
+|---|---|---|---|
+| exact float decode | 0.155 | 60.95 | 1× |
+| **q8_1 + `dp4a`** | **0.023** | **414.39** | **6.80×** |
+
+Agreement with the exact kernel: **worst relative 1.752e-04** — which is precisely the perturbation that
+quantising the activations introduces, and precisely the error llama.cpp accepts. This is a **numeric
+contract change**, so both paths stay in the tree: `oc_q4k_matvec` remains the exact one, `oc_q4k_matvec_dp4a`
+is the fast one, and a caller chooses.
+
+### Honest note on the 414 GB/s figure
+
+It is **above** this card's 272 GB/s HBM bandwidth because a 9.44 MB matrix fits in the 4060's 24 MB L2 — the
+measurement is L2-resident. A real 7B model streams gigabytes per token, so the HBM-bound figure is the one
+that matters: at ~272 GB/s a 4096² matvec costs ~0.035 ms, and the dp4a kernel is already within 1.5× of
+that. The exact float kernel would be ~4× further away.
+
+### What this says about the previous four attempts
+
+They were not wasted — they established *where* the cost is, which is what made the RE finding obviously
+right the moment it appeared. But the sequence is the lesson: **four boots of varying the maths, then one
+lookup of how the reference does it.** The lookup should have come first, and the probe that proved the
+kernel was instruction-bound is what justified believing the answer.

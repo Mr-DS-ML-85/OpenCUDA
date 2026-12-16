@@ -25,6 +25,12 @@ extern "C" {
 // on the CPU is a bug, and the type makes that visible.
 typedef uint64_t oc_devptr;
 
+// Q4_K matvec, two contracts (spec/oc-0023):
+//   oc_q4k_matvec        exact float decode, ~61 GB/s, bit-exact vs the CPU reference
+//   oc_q4k_matvec_dp4a   q8_1 activations + __dp4a, ~414 GB/s, ~2e-4 relative error - what llama.cpp does
+int  oc_q4k_matvec(uint64_t W, uint64_t x, uint64_t y, int rows, int nb, int threads);
+int  oc_q8_1_quantize(uint64_t x, uint64_t xq, int nblocks);
+int  oc_q4k_matvec_dp4a(uint64_t W, uint64_t xq, uint64_t y, int rows, int nb);
 int  oc_init(void);
 int  oc_device_count(int *out);
 int  oc_device_total_mem(size_t *out, int dev);

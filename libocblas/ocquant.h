@@ -77,3 +77,8 @@ static inline OC_HD void oc_q4k_dequant(const oc_q4k_block *b, float *y) {
         }
     }
 }
+
+// ---- q8_1 activations for the dp4a path (spec/oc-0023) ----
+// llama.cpp quantises the activation vector once per token and reuses it across every matrix in the layer.
+// The same shape here: quantise x, then run as many matvecs as you like against the quantised form.
+typedef struct { float d; int s; unsigned int qs[8]; } oc_q8_1;   // 32 int8 + scale + their sum
