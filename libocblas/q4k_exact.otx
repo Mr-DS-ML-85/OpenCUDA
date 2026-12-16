@@ -1,0 +1,366 @@
+.otx 1
+.arch sm_89
+.entry oc_q4k_matvec_exact_otx
+.param W u64
+.param X u64
+.param Y u64
+.param rows u32
+.param nb u32
+.reg t u32
+.reg row u32
+.reg nchunk u32
+.reg c u32
+.reg b u32
+.reg h u32
+.reg j u32
+.reg half u32
+.reg nibhi u32
+.reg nibshift u32
+.reg t2 u32
+.reg t3 u32
+.reg sc u32
+.reg mn u32
+.reg k4 u32
+.reg kj u32
+.reg km4 u32
+.reg kv u32
+.reg bshift u32
+.reg je u32
+.reg mask u32
+.reg one u32
+.reg four u32
+.reg eight u32
+.reg v u32
+.reg by u32
+.reg nib u32
+.reg off u64
+.reg wb u64
+.reg pb u64
+.reg qp u64
+.reg xp u64
+.reg acc f32
+.reg pacc f32
+.reg d1 f32
+.reg m1 f32
+.reg fd f32
+.reg fdm f32
+.reg fs f32
+.reg fm f32
+.reg fnib f32
+.reg ft f32
+.reg fx f32
+.reg fb f32
+.pred p
+.pred p2
+.pred pexit
+  tid.x -> t
+  and.u32 t, 31 -> c
+  shr.u32 t, 5 -> t3
+  ctaid.x -> row
+  mul.u32 row, 8 -> row
+  add.u32 row, t3 -> row
+  cmp.ge row, rows -> pexit
+  branch.if pexit, eexit
+  mul.u32 nb, 16 -> nchunk
+  zero.f32 -> acc
+  set.imm 252645135 -> mask
+  set.imm 4 -> four
+  set.imm 8 -> eight
+  set.imm 1 -> one
+  label outer
+  cmp.ge c, nchunk -> p
+  branch.if p, done
+  shr.u32 c, 4 -> b
+  and.u32 c, 15 -> h
+  shr.u32 h, 1 -> j
+  and.u32 h, 1 -> half
+  and.u32 j, 1 -> nibhi
+  mul.u32 row, nb -> t3
+  add.u32 t3, b -> t3
+  mul.u32 t3, 144 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr W, off -> wb
+  and.u32 j, 1 -> t3
+  mul.u32 t3, 8 -> bshift
+  and.u32 j, 1 -> t3
+  sub.u32 j, t3 -> je
+  set.imm 8 -> t3
+  add.u32 t3, je -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> k4
+  and.u32 k4, 255 -> k4
+  set.imm 4 -> t3
+  add.u32 t3, je -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> kj
+  and.u32 kj, 255 -> kj
+  add.u32 je, 0 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> km4
+  and.u32 km4, 255 -> km4
+  cmp.lt j, four -> p2
+  branch.if p2, lowsc
+  and.u32 k4, 15 -> sc
+  shr.u32 km4, 6 -> t3
+  mul.u32 t3, 16 -> t3
+  or.u32 sc, t3 -> sc
+  shr.u32 k4, 4 -> mn
+  shr.u32 kj, 6 -> t3
+  mul.u32 t3, 16 -> t3
+  or.u32 mn, t3 -> mn
+  branch scdone
+  label lowsc
+  and.u32 kj, 63 -> sc
+  and.u32 k4, 63 -> mn
+  label scdone
+  ld.global.u16 wb -> k4
+  cvt.f32.f16 k4 -> fd
+  set.imm 2 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> k4
+  cvt.f32.f16 k4 -> fdm
+  cvt.f32.u32 sc -> fs
+  mul.f32 fd, fs -> d1
+  cvt.f32.u32 mn -> fm
+  mul.f32 fdm, fm -> m1
+  shr.u32 j, 1 -> t3
+  mul.u32 t3, 32 -> t3
+  mul.u32 half, 16 -> t2
+  add.u32 t3, t2 -> t3
+  set.imm 16 -> t2
+  add.u32 t3, t2 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> qp
+  mul.u32 b, 256 -> t3
+  mul.u32 j, 32 -> t2
+  add.u32 t3, t2 -> t3
+  mul.u32 half, 16 -> t2
+  add.u32 t3, t2 -> t3
+  mul.wide t3, 4 -> off
+  add.ptr X, off -> xp
+  zero.f32 -> pacc
+  set.imm 0 -> nibshift
+  add.u32 nibhi, 0 -> t3
+  mul.u32 t3, 4 -> nibshift
+  set.imm 0 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> v
+  shr.u32 v, 0 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 8 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 16 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 24 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  set.imm 4 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> v
+  shr.u32 v, 0 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 8 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 16 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 24 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  set.imm 8 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> v
+  shr.u32 v, 0 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 8 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 16 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 24 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  set.imm 12 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> v
+  shr.u32 v, 0 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 8 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 16 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  shr.u32 v, 24 -> by
+  and.u32 by, 255 -> by
+  shr.u32 by, nibshift -> nib
+  and.u32 nib, 15 -> nib
+  cvt.f32.u32 nib -> fnib
+  mul.f32 d1, fnib -> ft
+  sub.f32 ft, m1 -> ft
+  load.f32 xp -> fx
+  mul.f32 ft, fx -> ft
+  add.f32 pacc, ft -> pacc
+  add.ptr xp, 4 -> xp
+  add.f32 acc, pacc -> acc
+  add.u32 c, 32 -> c
+  branch outer
+  label done
+  shfl.down acc, 16 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 8 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 4 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 2 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 1 -> fb
+  add.f32 acc, fb -> acc
+  and.u32 t, 31 -> t3
+  set.imm 0 -> one
+  cmp.eq t3, one -> p
+  branch.unless p, eexit
+  mul.wide row, 4 -> off
+  add.ptr Y, off -> pb
+  store.f32 pb, acc
+  label eexit
+  ret

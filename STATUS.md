@@ -448,3 +448,13 @@ PTX: 710 bytes
 cubin writer is documented as not loadable (`spec/oc-0023`). Handing back bytes the driver cannot use
 would be worse than an error. PCH heap sizing and the flow callback are accepted and ignored — they are
 cache/progress hints, and our compile is a single step with no progress to report.
+
+## Decode path: no NVIDIA toolchain at runtime
+
+| kernel | implementation | GFLOP/s or GB/s | vs nvcc twin |
+|---|---|---|---|
+| Q4_K x q8_1 matvec (dp4a) | `.otx`, built by `ocgen` | 409.9 GB/s | 98.9 % |
+| Q4_K exact float matvec | `.otx`, built by `ocgen` | 61.0 GB/s | 100.2 % |
+| SGEMM 1024^3 | `ocblas_kernel.cu` + `ocgen` | 7974 GFLOP/s | 93.7 % of cuBLAS |
+
+Both decode kernels are bit-exact against the CUDA twins (worst relative `0.000e+00`).
