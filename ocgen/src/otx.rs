@@ -102,6 +102,10 @@ pub enum Instr {
     CvtF32U32 { src: String, dst: String },     // u32 -> f32 numeric conversion
     CvtF32S32 { src: String, dst: String },     // s32 -> f32 numeric conversion (dp4a sums go negative)
     Dp4a { a: String, b: String, acc: String, dst: String },  // four int8 multiply-adds in one instruction
+    // shfl.down a, delta -> dst : warp lane t reads lane t+delta. Whole-warp mask, inactive lanes pass through.
+    // Without this, a reduction has to go through shared memory with bar.sync between steps; the CUDA Q4_K
+    // kernel uses shfl and is 1.4x faster for exactly that reason.
+    ShflDown { src: String, delta: u32, dst: String },
     OrU32 { a: String, b: String, dst: String },
     Label(String),
     Ret,
@@ -344,6 +348,16 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 Instr::Dp4a { a: args[0].clone(), b: args[1].clone(), acc: args[2].clone(), dst: dst(&rhs)? }
             }
             "cvt.f32.s32" => { need(1)?; Instr::CvtF32S32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "shfl.down" => {
+                need(2)?;
+                let delta: u32 = args[1]
+                    .parse()
+                    .map_err(|_| ParseError { line: ln, msg: "shfl.down: delta must be a u32 literal".into() })?;
+                if !delta.is_power_of_two() || delta > 16 {
+                    return Err(ParseError { line: ln, msg: "shfl.down: delta must be 1, 2, 4, 8 or 16".into() });
+                }
+                Instr::ShflDown { src: args[0].clone(), delta, dst: dst(&rhs)? }
+            }
             "label" => { need(1)?; Instr::Label(args[0].clone()) }
             "ret" => Instr::Ret,
             "set.imm" => {
@@ -640,6 +654,12 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::OrU32 { a, b, dst } => {
                 s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::ShflDown { src, delta, dst } => {
+                // .sync form with a full mask: the sm_35-era shfl without .sync cannot be used on sm_70+.
+                // Width 32 means "reduce within a warp", which is the only thing this reduction needs.
+                s.push_str(&format!("\tshfl.sync.down.b32\t{}, {}, {}, 0x1f, 0xffffffff;\n",
+                                    r(dst), r(src), delta));
             }
             Instr::Label(l) => {
                 s.push_str(&format!("$L_{}:\n", l));
@@ -962,6 +982,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::CvtF32U32 { src, dst } => format!("cvt.f32.u32 {} -> {}", src, dst),
             Instr::CvtF32S32 { src, dst } => format!("cvt.f32.s32 {} -> {}", src, dst),
             Instr::Dp4a { a, b, acc, dst } => format!("dp4a {}, {}, {} -> {}", a, b, acc, dst),
+            Instr::ShflDown { src, delta, dst } => format!("shfl.down {}, {} -> {}", src, delta, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),

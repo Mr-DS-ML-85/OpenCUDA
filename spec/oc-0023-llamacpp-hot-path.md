@@ -427,3 +427,37 @@ Verified A/B, back to back, card idle (0 % utilisation):
 `0 of 4096 rows differ by >1e-5`, worst relative **9.638e-08**. Through the library API the `.otx` path measures
 290 GB/s at the same size (0.033 ms) because it is one row per block with 128 threads instead of the twin's
 8-rows-per-block geometry — a scheduling difference, not a numerical one.
+
+## `shfl.down` closes the gap: 290.8 -> 410.2 GB/s, 99 % of nvcc, bit-identical
+
+The 1.42x deficit of the `.otx` decode kernel was the reduction, not the decode: it reduced through shared
+memory with six `bar.sync` steps because the ISA had no warp shuffle. So the ISA got one.
+
+`shfl.down a, delta -> dst` emits `shfl.sync.down.b32 d, a, delta, 0x1f, 0xffffffff`. The `.sync` form with a
+full mask is required on sm_70+; the pre-Volta bare `shfl` cannot be used. Delta is restricted to 1, 2, 4, 8, 16.
+
+Validated on silicon **before** any kernel used it (`tests/otx_shfl_test.sh`): 8 warps, each reducing its own
+32 lane ids. Expected value for warp `W` is the sum of lanes `32W..32W+31` = `1024W + 496` — a test that caught
+two wrong expectations of mine first, both worth recording because they look like ISA bugs and are not:
+
+* storing from lane **31** gives `2x` the total: `shfl.down` returns the lane's own value when `lane+delta` is
+  out of range, so the last lane doubles itself at every step. A `down` reduction finishes in **lane 0**.
+* expecting `496` for every warp is wrong: each warp reduces its *own* lanes, so warp 1 must give `1520`.
+
+### Then the kernel, rewritten to one warp per row
+
+Same geometry as the CUDA twin (`grid = (rows+7)/8`, 256 threads, 8 warps), lane-strided sub-block loop, five
+`shfl.down` steps, lane 0 stores. No shared memory, no barriers, and the geometry special case in the library
+could be deleted because the two kernels now launch identically.
+
+Through the library API, 4096 rows x 16 blocks (9.4 MB, L2-resident), card idle at 3 %, **median of 5 runs**:
+
+| path | GB/s |
+|---|---|
+| `.otx` decode, warp reduction | **410.2** |
+| nvcc dp4a twin | 414.3 |
+
+**99.0 % of the nvcc kernel, and bit-identical**: `0 of 4096 rows differ by >1e-5, worst relative 0.000e+00`.
+
+One number in an earlier run of this comparison read 466 GB/s; five repeats on an idle card did not reproduce
+it (405–411), and the card was at 14 % for that run. The 466 is not quoted as a result.

@@ -38,6 +38,7 @@
 .reg zero_i u32
 .reg stride u32
 .reg bdim u32
+.pred pexit
 .reg bshift u32
 .reg je u32
 .reg kv u32
@@ -70,15 +71,20 @@
 ---
 
   tid.x -> t
+  and.u32 t, 31 -> s
+  shr.u32 t, 5 -> t3
   ctaid.x -> row
+  mul.u32 row, 8 -> row
+  add.u32 row, t3 -> row
+  cmp.ge row, rows -> pexit
+  branch.if pexit, eexit
   mul.u32 nb, 8 -> nsub
   zero.f32 -> acc
   set.imm 1 -> one
   set.imm 4 -> four
   set.imm 8 -> eight
   set.imm 252645135 -> mask
-  tid.x -> s
-  set.imm 128 -> bdim
+  set.imm 32 -> bdim
   label outer
   cmp.ge s, nsub -> p
   branch.if p, done
@@ -259,39 +265,22 @@
   add.u32 s, bdim -> s
   branch outer
   label done
-  mul.wide t, 4 -> off
-  shared.addr red -> ra
-  add.ptr ra, off -> pb
-  st.shared pb, acc
-  bar.sync
-  set.imm 128 -> stride
-  label red1
-  shr.u32 stride, 1 -> stride
-  cmp.eq stride, 0 -> p
-  branch.if p, reddone
-  cmp.lt t, stride -> p2
-  branch.unless p2, redskip
-  mul.wide t, 4 -> off
-  add.ptr ra, off -> pb
-  ld.shared pb -> fa
-  add.u32 t, stride -> t3
-  mul.wide t3, 4 -> off
-  add.ptr ra, off -> pb
-  ld.shared pb -> fb
-  add.f32 fa, fb -> fa
-  mul.wide t, 4 -> off
-  add.ptr ra, off -> pb
-  st.shared pb, fa
-  label redskip
-  bar.sync
-  branch red1
-  label reddone
-  cmp.eq t, 0 -> p
-  branch.unless p, redstore
-  add.ptr ra, 0 -> pb
-  ld.shared pb -> fa
+  shfl.down acc, 16 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 8 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 4 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 2 -> fb
+  add.f32 acc, fb -> acc
+  shfl.down acc, 1 -> fb
+  add.f32 acc, fb -> acc
+  and.u32 t, 31 -> t3
+  set.imm 0 -> one
+  cmp.eq t3, one -> p
+  branch.unless p, eexit
   mul.wide row, 4 -> off
   add.ptr Y, off -> pb
-  store.f32 pb, fa
-  label redstore
+  store.f32 pb, acc
+  label eexit
   ret

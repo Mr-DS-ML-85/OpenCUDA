@@ -25,15 +25,20 @@ def e(x):
 def prog():
     # ---- setup ----
     e("tid.x -> t")
+    e("and.u32 t, 31 -> s")           # lane: the sub-block loop starts here and strides by one warp
+    e("shr.u32 t, 5 -> t3")           # warp index within the block
     e("ctaid.x -> row")
+    e("mul.u32 row, 8 -> row")        # 8 warps per block, one row each
+    e("add.u32 row, t3 -> row")
+    e("cmp.ge row, rows -> pexit")    # a warp past the last row must do nothing at all
+    e("branch.if pexit, eexit")
     e("mul.u32 nb, 8 -> nsub")          # sub-blocks per row
     e("zero.f32 -> acc")
     e("set.imm 1 -> one")
     e("set.imm 4 -> four")
     e("set.imm 8 -> eight")
     e("set.imm 252645135 -> mask")   # 0x0F0F0F0F: hex immediates are not accepted by the parser
-    e("tid.x -> s")          # each thread starts at its own sub-block, not at 0
-    e("set.imm 128 -> bdim")
+    e("set.imm 32 -> bdim")           # warp stride, as the CUDA twin does
     e("label outer")
     e("cmp.ge s, nsub -> p"); e("branch.if p, done")
 
@@ -137,34 +142,20 @@ def prog():
     e("branch outer")
     e("label done")
 
-    # ---- shared-memory tree reduction (no warp shuffle in this ISA) ----
-    e("mul.wide t, 4 -> off")
-    e("shared.addr red -> ra")
-    e("add.ptr ra, off -> pb")
-    e("st.shared pb, acc")
-    e("bar.sync")
-    e("set.imm 128 -> stride")
-    e("label red1")
-    e("shr.u32 stride, 1 -> stride")
-    e("cmp.eq stride, 0 -> p"); e("branch.if p, reddone")
-    e("cmp.lt t, stride -> p2"); e("branch.unless p2, redskip")
-    e("mul.wide t, 4 -> off"); e("add.ptr ra, off -> pb")
-    e("ld.shared pb -> fa")
-    e("add.u32 t, stride -> t3"); e("mul.wide t3, 4 -> off"); e("add.ptr ra, off -> pb")
-    e("ld.shared pb -> fb")
-    e("add.f32 fa, fb -> fa")
-    e("mul.wide t, 4 -> off"); e("add.ptr ra, off -> pb")
-    e("st.shared pb, fa")
-    e("label redskip")
-    e("bar.sync")
-    e("branch red1")
-    e("label reddone")
-    e("cmp.eq t, 0 -> p"); e("branch.unless p, redstore")
-    e("add.ptr ra, 0 -> pb")
-    e("ld.shared pb -> fa")
+    # ---- warp reduction with shfl.down, 5 steps, no shared memory and no barriers ----
+    # This is what the CUDA twin does and what the shared-memory version could not: the ISA gained
+    # shfl.down for exactly this reduction (validated by tests/otx_shfl_test.sh before use here).
+    e("shfl.down acc, 16 -> fb"); e("add.f32 acc, fb -> acc")
+    e("shfl.down acc, 8 -> fb");  e("add.f32 acc, fb -> acc")
+    e("shfl.down acc, 4 -> fb");  e("add.f32 acc, fb -> acc")
+    e("shfl.down acc, 2 -> fb");  e("add.f32 acc, fb -> acc")
+    e("shfl.down acc, 1 -> fb");  e("add.f32 acc, fb -> acc")
+    e("and.u32 t, 31 -> t3")
+    e("set.imm 0 -> one")
+    e("cmp.eq t3, one -> p"); e("branch.unless p, eexit")   # only lane 0 holds the row total
     e("mul.wide row, 4 -> off"); e("add.ptr Y, off -> pb")
-    e("store.f32 pb, fa")
-    e("label redstore")
+    e("store.f32 pb, acc")
+    e("label eexit")
     e("ret")
 
 regs = """.reg t u32
@@ -198,6 +189,7 @@ regs = """.reg t u32
 .reg zero_i u32
 .reg stride u32
 .reg bdim u32
+.pred pexit
 .reg bshift u32
 .reg je u32
 .reg kv u32

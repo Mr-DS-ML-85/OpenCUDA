@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     int rows_i = rows, nb_i = nb;
     void *args[] = { &dW, &dxq, &y_otx, &rows_i, &nb_i };
     // 128 threads: the shared-memory reduction in the kernel is written for exactly 128.
-    if (oc_run(fn, (unsigned)rows, 128u, 0, args)) { printf("launch failed: %s\n", oc_last_error()); return 1; }
+    if (oc_run(fn, (unsigned)((rows + 7) / 8), 256u, 0, args)) { printf("launch failed: %s\n", oc_last_error()); return 1; }
     oc_sync();
 
     float *a = malloc(rows * 4), *b = malloc(rows * 4);
@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     {
         const int iters = 20;
         double t0 = oc_now_ms();
-        for (int i = 0; i < iters; i++) oc_run(fn, (unsigned)rows, 128u, 0, args);
+        for (int i = 0; i < iters; i++) oc_run(fn, (unsigned)((rows + 7) / 8), 256u, 0, args);
         oc_sync();
         const double ms = (oc_now_ms() - t0) / iters;
         const double wb = (double)rows * nb * 144;

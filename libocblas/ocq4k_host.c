@@ -123,12 +123,11 @@ int oc_q4k_dp4a_is_otx(void) { ensure_loaded(); return g_dp4a_is_otx; }
 int oc_q4k_matvec_dp4a(uint64_t W, uint64_t xq, uint64_t y, int rows, int nb) {
     if (ensure_loaded() || !g_dp4a) return 1;
     void *args[5]; args[0]=&W; args[1]=&xq; args[2]=&y; args[3]=&rows; args[4]=&nb;
-    // The two kernels take the same five parameters but not the same launch geometry. Sending our .otx kernel
-    // the CUDA kernel's geometry silently produced a wrong answer at a 1.000e+00 relative error - the shape
-    // numbers are identical, so nothing in the API signature catches it. Geometry travels with the kernel.
+    // Both kernels now use one warp per row: grid (rows+7)/8, 256 threads (8 warps). They were NOT the same
+    // for the first .otx version, and sending it these numbers produced a wrong answer at 1.000e+00 relative
+    // error with no API error at all - the identical five-parameter signature catches nothing. If a future
+    // kernel needs a different geometry, it must carry that geometry with it.
     unsigned blocks = (unsigned)((rows + 7) / 8);
-    unsigned threads = 256u;
-    if (g_dp4a_is_otx) { blocks = (unsigned)rows; threads = 128u; }
-    int rc = oc_run(g_dp4a, blocks, threads, 0, args);
+    int rc = oc_run(g_dp4a, blocks, 256u, 0, args);
     return rc ? rc : oc_sync();
 }

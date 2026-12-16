@@ -1,0 +1,38 @@
+.otx 1
+.arch sm_89
+.entry shfl_test
+.pred p0
+.reg tid u32
+.reg i u32
+.reg acc f32
+.reg tmp f32
+.reg pb u64
+.reg off u64
+.reg k u32
+.param d_in u64
+.param d_out u64
+.param n u32
+    tid.x -> tid
+    cvt.f32.u32 tid -> acc
+    shfl.down acc, 16 -> tmp
+    add.f32 acc, tmp -> acc
+    shfl.down acc, 8 -> tmp
+    add.f32 acc, tmp -> acc
+    shfl.down acc, 4 -> tmp
+    add.f32 acc, tmp -> acc
+    shfl.down acc, 2 -> tmp
+    add.f32 acc, tmp -> acc
+    shfl.down acc, 1 -> tmp
+    add.f32 acc, tmp -> acc
+    and.u32 tid, 31 -> i
+    set.imm 0 -> k
+    cmp.eq i, k -> p0
+    branch.if p0, dostore
+    branch done
+    label dostore
+    shr.u32 tid, 5 -> i
+    mul.wide i, 4 -> off
+    add.ptr d_out, off -> pb
+    store.f32 pb, acc
+    label done
+    ret
