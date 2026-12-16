@@ -35,10 +35,83 @@ Last updated: step 3 of the sm_80 encoder campaign (see §Current state).
 | R9 | **Correct the record in writing.** Superseded claims stay, marked superseded. | The route to a bug is the most valuable artifact. |
 | R10 | **Port, don't rewrite, when replacing a vendor kernel**: mirror the expression order so the two can be diffed numerically. | It is what made the Q4_K port bit-exact. |
 | R11 | **Everything is reproducible and every file explains itself.** No file ships without a header comment stating what it is and how to run it; `docs/REPRODUCIBILITY.md` is generated from the tree and checked in CI. | A result nobody can re-run is a story, not a result. A stale index is worse than none, so it is generated, never typed. |
+| R14 | **Use the mechanisms below, in this order.** They are the difference between a measurement and a story; every one of them has already produced a result that guessing did not. | The sm_80 container, the `sh_info` register field and the EIATTR grammar were all found by them, and all four earlier wrong conclusions were made without them. |
+| R15 | **Never trust an error code from memory or from a throwaway tool.** Look it up in `spec/re/libcuda-errors.txt`, which is our own census of the driver's table. | A loader of mine said `715` was out-of-resources. It is ILLEGAL_INSTRUCTION, and several rounds of reasoning were built on the wrong name. |
 | R13 | **Every RE finding gets its own `spec/re/*.md`**, indexed in `spec/re/README.md`, with sections for artifact, method, findings, evidence and refutations — and a confidence per row where a value is matched rather than corroborated. `tests/spec_re_index_test.sh` fails otherwise. | The dirty/clean split only works if the dirty team writes the specification down; an unpublished measurement is not a specification. |
 | R12 | **A negative result is a result.** A refuted hypothesis, a refusal or a "this cannot work because X, measured" is recorded with the same care as a success, and it usually narrows the next step. | The `715` that killed one harness produced the EIATTR grammar that unblocked the next. |
 
 ---
+
+
+## Mechanisms — what an agent must actually do
+
+These are the tools and methods in this repo. Each row says what it answers and where it lives. Use them in
+this order; each one is cheap and each one has already replaced a wrong guess with a measurement.
+
+### 1. Extract the artefact, never reason about it from memory
+
+`tests/fatbin_extract.py <library> <outdir>` — pulls genuine cubins out of any CUDA `.so` by parsing the
+container. No vendor tool. **The size rule is `max(section ends, e_phoff + e_phnum * phentsize)`**; cubins keep
+their program headers *after* the section data, and cutting at the last section silently truncates.
+
+### 2. Structural bin diff — compare the fields the *consumer* reads
+
+`tests/cubin_bindiff.py <ours> <vendor> <kernel-substr>` — prints, for the same kernel, every field the driver
+parses: section `type/flags/addr/size/link/info/align/entsize`, the kernel symbol, the module `.nv.info`, the
+relocation block. **A raw byte diff is useless** once names and sizes legitimately differ; a field diff is not.
+
+What it found on first use: `.text` flags `0x100006` vs `0x200006`, `.text` `sh_info` `0x21000003` vs
+`0xff000062`, and that three sibling sections point at the `.text` **section index** rather than the symbol.
+
+### 3. Marker tests — make the consumer tell you which source won
+
+Set two distinctive, different values in the two places that could supply a value, then ask the consumer what it
+got. Example: `--regs 200` in `.nv.info` and `--textregs 33` in `.text`'s `sh_info`; `cuFuncGetAttribute` then
+reported `NUM_REGS = 33`, proving `.nv.info` was not being read at all and the `.text` field was authoritative.
+
+A marker test beats an argument: it cannot be misread.
+
+### 4. Interrogate the consumer about its own state
+
+`cuFuncGetAttribute` after `cuModuleGetFunction`, for every attribute id. This is what showed
+`MAX_THREADS_PER_BLOCK = 1024` (a default, so our metadata was ignored) and `CONST_SIZE_BYTES = 0` where the
+vendor's kernel reports `256`. **Ask what the driver thinks before theorising about why it refuses.**
+
+### 5. Population checks, not samples
+
+"27 of 27 kernel `.nv.info` sections parse exactly to their end" is a test; "it parsed this one" is not. A wrong
+grammar essentially never lands byte-exactly on the end of every section. Apply the same standard to any format
+claim (R5).
+
+### 6. Error codes from our own census
+
+`spec/re/libcuda-errors.txt`. `701 = LAUNCH_OUT_OF_RESOURCES`, `715 = ILLEGAL_INSTRUCTION`,
+`716 = MISALIGNED_ADDRESS`, `200 = INVALID_IMAGE`, `209 = NO_BINARY_FOR_GPU`. Get the name **before** forming a
+theory, and if a tool of ours disagrees with the census, the tool is wrong (R15).
+
+### 7. Keep a known-good configuration, vary one thing at a time
+
+When a working configuration exists (module loads) and a broken one does not, the default in the tool stays at
+the working one and every experiment is a **knob** (`--textinfo`, `--regs`, `--modinfo`, `--kerninfo`,
+`--reloc`, `--shared`, `--cbank`). An experiment that replaces the default silently loses the baseline.
+
+### 8. Negative results are recorded with their mechanism
+
+A refusal or a dead end goes into the spec with the exact measurement that produced it, because it narrows the
+next step: "patched vendor `.text` answers 715 ILLEGAL_INSTRUCTION on all 27 kernels, so a patched kernel cannot
+be the harness" is what redirected the work to building our own module.
+
+### The tools, by question
+
+| question | tool |
+|---|---|
+| what is inside a CUDA library? | `tests/fatbin_extract.py` |
+| what does this cubin's ELF say? | `tests/elfdump.py`-style dumping, `tests/cubin_bindiff.py` |
+| can we re-emit this cubin exactly? | `tests/sm80_reserialize.py` (and `--shift` for a re-layout) |
+| what does the metadata mean? | `tests/nvinfo_decode.py` (`--all` = population check) |
+| what is the instruction format? | `tests/sass80_survey.sh`, `sass80_fields.py`, `sass80_anchors.py` |
+| will the driver load it? | `tests/cubin_load.c`, `/tmp/launch_params.c` pattern (load → resolve → attributes → launch) |
+| build our own module | `tests/sm80_minkernel.py` (sm_80), `otxas/` (sm_35) |
 
 ## Current state (verified, with the command that proves it)
 
