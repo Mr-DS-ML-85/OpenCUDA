@@ -93,7 +93,10 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
     # section symbols. `.text` sh_info's low 24 bits point at the kernel symbol, so its index matters.
     syms = [struct.pack('<IBBHQQ', 0, 0, 0, 0, 0, 0)]
     func_sym = 1
-    syms.append(struct.pack('<IBBHQQ', 1, (1 << 4) | 2, STO_CUDA_ENTRY, TEXT_IDX, 0, len(text)))
+    # The kernel symbol is STB_LOCAL (bind 0) with STO_CUDA_ENTRY, measured from the vendor: its kernel symbol
+    # is `bind=0 type=2 other=0x10 shndx=63`. Binding it GLOBAL (what we did first) is wrong, and the vendor's
+    # whole symbol table is local - its sh_info points past the last symbol.
+    syms.append(struct.pack('<IBBHQQ', 1, (0 << 4) | 2, STO_CUDA_ENTRY, TEXT_IDX, 0, len(text)))
     syms.append(struct.pack('<IBBHQQ', 0, 0x03, 0, TEXT_IDX, 0, 0))            # .text section symbol
     syms.append(struct.pack('<IBBHQQ', 0, 0x03, 0, 7, 0, 0))                   # .nv.constant0 section symbol
     symtab = b''.join(syms)
@@ -126,7 +129,7 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
 
     shdr(1, '.shstrtab', SHT_STRTAB, 0, *layout['.shstrtab'], 0, 0, 1)
     shdr(2, '.strtab', SHT_STRTAB, 0, *layout['.strtab'], 0, 0, 1)
-    shdr(3, '.symtab', SHT_SYMTAB, 0, *layout['.symtab'], 2, 2, 8, 24)   # sh_info = first non-local
+    shdr(3, '.symtab', SHT_SYMTAB, 0, *layout['.symtab'], 2, 4, 8, 24)   # sh_info past the last symbol (all local)
     shdr(4, '.nv.info', NV_INFO_TYPE, 0, *layout['.nv.info'], 3, 0, 4)
     grp = TEXT_IDX if GROUP_BY_TEXT_SECTION else func_sym
     shdr(5, '.nv.info.' + entry, NV_INFO_TYPE, 0, *layout['.nv.info.' + entry], 3, grp, 4)

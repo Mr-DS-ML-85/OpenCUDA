@@ -129,6 +129,12 @@ not metadata we can invent — the driver uses it to size the launch.
 The vendor's symbol table puts the **kernel function symbol at index 1**, immediately after the null symbol, with
 `st_other = 0x10` and `st_shndx` = its `.text` section. `.text`'s `sh_info` low 24 bits point at that index.
 
+**The kernel symbol is `STB_LOCAL`, not global.** Measured: `sym[1] bind=0 type=2 other=0x10 shndx=63` — and the
+whole symbol table is local, because `.symtab`'s `sh_info` is **103 of 104 symbols**, i.e. it points past the end.
+Binding the kernel symbol `STB_GLOBAL` (the natural reading, and what this project did first) is not what the
+vendor ships. Changing it does not by itself make the driver read our `.nv.info`, so this is filed as a
+corrected field rather than a fix.
+
 ### Where our own module stands
 
 `tests/sm80_minkernel.py` builds a module from these rules and reaches:
