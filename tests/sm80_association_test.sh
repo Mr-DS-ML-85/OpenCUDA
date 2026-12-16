@@ -18,10 +18,10 @@
 set -u
 cd "$(dirname "$0")/.."
 
-VENDOR=${OC_VENDOR_CUBIN:-/tmp/cubins_local/cubin_sm80_117_1169256B.bin}
-LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
+VENDOR=${OC_VENDOR_CUBIN:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_117_1169256B.bin}
+LOADER=${OC_LAUNCH_PARAMS:-build/launch_params}
 
-[ -f "$VENDOR" ] || { echo "SKIP: no vendor cubin at $VENDOR (extract one with tests/fatbin_extract.py)"; exit 3; }
+[ -f "$VENDOR" ] || { echo "SKIP: no vendor cubin at $VENDOR - run: bash tests/fetch_vendor_cubins.sh"; exit 3; }
 [ -x "$LOADER" ] || { echo "SKIP: no loader at $LOADER (a load/resolve/attribute/launch harness)"; exit 3; }
 command -v nvidia-smi >/dev/null || { echo "SKIP: no GPU on this host"; exit 3; }
 nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }

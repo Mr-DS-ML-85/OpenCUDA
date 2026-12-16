@@ -15,12 +15,12 @@
 set -u
 cd "$(dirname "$0")/.."
 
-LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
-CUBIN=${OC_ONEKERNEL_SRC:-/tmp/cubins_local/cubin_sm80_97_539624B.bin}
+LOADER=${OC_LAUNCH_PARAMS:-build/launch_params}
+CUBIN=${OC_ONEKERNEL_SRC:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_97_539624B.bin}
 EXIT_HEX="4d790000 00000000 00008003 00ea0f00"
 
-[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER"; exit 3; }
-[ -f "$CUBIN" ] || { echo "SKIP: no vendor cubin at $CUBIN"; exit 3; }
+[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER - build it with: bash tests/build_launch_params.sh"; exit 3; }
+[ -f "$CUBIN" ] || { echo "SKIP: no vendor cubin at $CUBIN - run: bash tests/fetch_vendor_cubins.sh"; exit 3; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }
 
 # a kernel that synchronises cleanly in its own cubin is the one to cut out

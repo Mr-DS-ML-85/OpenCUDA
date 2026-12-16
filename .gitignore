@@ -2,3 +2,7 @@ target/
 *.o
 *.so
 *.rlib
+
+# build outputs and extracted vendor data (regenerate, never commit)
+build/
+.cache/

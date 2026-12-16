@@ -83,6 +83,10 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sm80_minkernel_test.sh` | A1a gate: the driver reads OUR metadata; launch is still refused 701 |
 | `tests/sm80_exit_silicon_test.sh` | our EXIT word runs to completion on hardware, with a garbage control |
 | `tests/sm80_extract_kernel.py` | cut one kernel out of a cubin and re-emit a complete single-kernel module |
+| `tests/helpers/launch_params.c` | the load/resolve/attribute/launch harness; dlopen, no CUDA toolkit |
+| `tests/build_launch_params.sh` | build that harness into build/launch_params |
+| `tests/fetch_vendor_cubins.sh` | populate .cache/vendor-cubins; refuses honestly on CUDA 13 (compressed) |
+| `tests/fixtures/rel16_zero.bin` | a 16-byte empty .nv.rel.action: its presence is load-critical, its content is not |
 | `tests/sm80_onekernel_test.sh` | a module WE assemble loads, launches and syncs 0 with our instruction in it |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |
 | `tests/gen_reproducibility_doc.py` | generates docs/REPRODUCIBILITY.md from the tree |

@@ -17,10 +17,10 @@
 set -u
 cd "$(dirname "$0")/.."
 
-LOADER=${OC_LAUNCH_PARAMS:-/tmp/launch_params}
-RELOC=${OC_RELOC_BLOB:-/tmp/rel16_zero.bin}
-[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER"; exit 3; }
-[ -f "$RELOC" ] || { echo "SKIP: no relocation blob at $RELOC"; exit 3; }
+LOADER=${OC_LAUNCH_PARAMS:-build/launch_params}
+RELOC=${OC_RELOC_BLOB:-tests/fixtures/rel16_zero.bin}
+[ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER - build it with: bash tests/build_launch_params.sh"; exit 3; }
+[ -f "$RELOC" ] || { echo "SKIP: no relocation blob at $RELOC (tests/fixtures/rel16_zero.bin is committed)"; exit 3; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }
 
 fail=0

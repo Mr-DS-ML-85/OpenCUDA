@@ -62,3 +62,26 @@ Scan a CUDA library for `\x7fELF`, keep images with `e_machine == 190`, and cut 
 
 The census of 20 distinct images, and the downstream proofs that depend on it: `otxas` loading on a GT 710,
 and a 20/20 byte-identical container round-trip with a re-laid-out image the driver still accepts.
+
+## CUDA 13 stores its cubins compressed — and that is why extraction returns nothing there
+
+Measured on the libraries this project has installed:
+
+| library | `\x7fELF` occurrences | `e_machine` values | first fatbin magic |
+|---|---|---|---|
+| `libcublas.so.13.2.1.1` | **1** | `62` (host x86-64) | offset 7 172 936 |
+| `libcublasLt.so.13.2.1.1` | 12 | `62`, plus 51199 / 65504 / 65535 / 7951 | offset 156 972 536 |
+
+**Not one `EM_CUDA` (190) image in either.** The fatbin container is present — the magic is there — but its cubin
+payloads are compressed, so a scan for an ELF header inside the container finds the host object and nothing else.
+The extractor therefore returns `total 0 distinct cubins` on CUDA 13 and that is the *correct* answer for this
+method, not a failure of it.
+
+**Consequence for the hardware gates.** The cubins they measure come from a machine with an older toolkit
+(CUDA 11.x, or a 12.x library whose images are not compressed). `tests/fetch_vendor_cubins.sh` says exactly that
+instead of reporting success, and the gates that need such an image exit 3 — "cannot check here" — rather than
+passing quietly.
+
+**Not done, and stated as not done:** decompressing the CUDA 13 payload. It is a real piece of work (the format is
+not documented and the images are also arch-restricted), and nothing in the current campaign needs it: the sm_80
+images from the CUDA 11.4 machine are what the encoder work is measured against.
