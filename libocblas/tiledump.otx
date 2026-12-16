@@ -1,3 +1,5 @@
+# Diagnostic: dumps a tile of the input so a GEMM's A fill can be checked against the host.
+# Developer tool, built by tests/build_ocblas.sh. Not part of any shipped path.
 .otx 1
 .arch sm_35
 .entry oc_tiledump

@@ -63,3 +63,13 @@ driver, and both available hosts run closed ones (`nvidia-drm` on the RTX 4060, 
 GT 710), with `nouveau` refusing the getparam needed to proceed. Until that changes, further RE raises
 API fidelity but cannot be verified end-to-end on real hardware — which is why every milestone above is
 measured by contract tests against the vendor's own ABI rules rather than by running a kernel.
+
+## Method
+
+This is a planning document, not a measurement: the rate behind each estimate is import coverage, counted
+from the symbol tables of the binaries already analysed.
+
+## Evidence
+
+The coverage figures here are re-derivable with the census files in this directory; the claim that matters
+- 100 % of llama.cpp's measured GEMM need - is checked by the implementation passing its gates.

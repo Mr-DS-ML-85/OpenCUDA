@@ -1,3 +1,5 @@
+# Tiled v2, 32x32 tile: exact, and the default for shapes the wide kernels refuse.
+# Built by tests/build_ocblas.sh; gate: tests/ocblas_shape_gate.sh.
 .otx 1
 .arch sm_35
 .entry oc_gemm_v2

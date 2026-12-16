@@ -1,3 +1,5 @@
+# Diagnostic: accumulator dump used while bisecting the wide-tile bugs.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_accdump2

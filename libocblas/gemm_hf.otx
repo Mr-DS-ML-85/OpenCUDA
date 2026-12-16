@@ -1,3 +1,5 @@
+# f32 x f16 -> f32 GEMM.
+# Built by tests/build_ocblas.sh; exact including odd shapes.
 .otx 1
 .arch sm_35
 .entry oc_gemm_hf

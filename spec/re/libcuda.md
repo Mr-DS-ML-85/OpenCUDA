@@ -771,3 +771,14 @@ diff of `.nv.info.<entry>` between our cubin and one the driver accepts — mech
 `cuModuleLoadData` returns **0** on our cubin, and the kernel launched from it must produce correct
 results. Until then `otxas` reports *written but unverified* (exit 2) rather than claiming success, and
 `STATUS.md` lists cubin loading as blocked.
+
+## Method
+
+Family-by-family export census, then per-family disassembly of the entry points a llama.cpp run actually
+calls, reading the stub/table dispatch pattern and the error-code table.
+
+## Evidence
+
+740 of 766 exports mapped and 105 error codes enumerated (`spec/re/libcuda-errors.txt`); the minimal call
+sequence is in `spec/re/libcuda-minpath.txt` and is what `libocuda` executes - 0 of 4096 GEMM cells wrong
+through the `cu*` surface alone.

@@ -1,3 +1,5 @@
+# Register-blocked SGEMM (4x4 per thread) - the always-exact fallback.
+# Built by tests/build_ocblas.sh. Every other GEMM tile falls back to this one when its shape gate refuses.
 .otx 1
 .arch sm_35
 .entry oc_gemm_ff

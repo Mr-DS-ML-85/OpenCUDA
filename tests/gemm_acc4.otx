@@ -1,3 +1,5 @@
+# Diagnostic: four-accumulator variant, kept because it measured slower and was reverted (spec/oc-0022).
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_acc4

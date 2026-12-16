@@ -1,3 +1,5 @@
+# Diagnostic: dumps both A and B tiles after staging, to find a fill that ignores its block offset.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_abdump

@@ -1,3 +1,5 @@
+# 64x64 tile SGEMM.
+# Built by tests/build_ocblas.sh. Four real bugs were found in its first draft (spec/oc-0022); the dispatch chain refuses to use it for shapes it cannot honour.
 .otx 1
 .arch sm_35
 .entry oc_gemm_wide

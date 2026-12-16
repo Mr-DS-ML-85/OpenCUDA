@@ -1,3 +1,5 @@
+# Diagnostic: tile dump for the tiled v2 kernel.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_tiledump

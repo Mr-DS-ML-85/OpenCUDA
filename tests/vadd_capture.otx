@@ -1,3 +1,5 @@
+# Diagnostic: vadd that writes its inputs as well as its output, so a harness bug can be told from a kernel bug.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_vadd

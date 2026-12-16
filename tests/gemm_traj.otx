@@ -1,3 +1,5 @@
+# Diagnostic: records the accumulation trajectory, used to prove the k-block indexing bug.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_traj

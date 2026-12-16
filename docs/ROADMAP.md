@@ -34,6 +34,9 @@ Last updated: step 3 of the sm_80 encoder campaign (see §Current state).
 | R8 | **A GB/s above the datasheet peak is a cache-resident working set**, not a discovery. State the size. | Prevents the most common self-deception in GPU work. |
 | R9 | **Correct the record in writing.** Superseded claims stay, marked superseded. | The route to a bug is the most valuable artifact. |
 | R10 | **Port, don't rewrite, when replacing a vendor kernel**: mirror the expression order so the two can be diffed numerically. | It is what made the Q4_K port bit-exact. |
+| R11 | **Everything is reproducible and every file explains itself.** No file ships without a header comment stating what it is and how to run it; `docs/REPRODUCIBILITY.md` is generated from the tree and checked in CI. | A result nobody can re-run is a story, not a result. A stale index is worse than none, so it is generated, never typed. |
+| R13 | **Every RE finding gets its own `spec/re/*.md`**, indexed in `spec/re/README.md`, with sections for artifact, method, findings, evidence and refutations — and a confidence per row where a value is matched rather than corroborated. `tests/spec_re_index_test.sh` fails otherwise. | The dirty/clean split only works if the dirty team writes the specification down; an unpublished measurement is not a specification. |
+| R12 | **A negative result is a result.** A refuted hypothesis, a refusal or a "this cannot work because X, measured" is recorded with the same care as a success, and it usually narrows the next step. | The `715` that killed one harness produced the EIATTR grammar that unblocked the next. |
 
 ---
 
@@ -235,6 +238,8 @@ aim for); multi-GPU P2P on consumer silicon; anything requiring NVIDIA's proprie
 ```sh
 cd opencuda
 git log --oneline -10                    # what landed recently
+python3 tests/gen_reproducibility_doc.py  # rebuild the file index if anything moved
+bash tests/reproducibility_test.sh        # R11: nothing tracked is undocumented
 cat STATUS.md                            # what is claimed, per component
 cat docs/ROADMAP.md                      # this file: what is next
 bash tests/no_nvidia_toolchain_test.sh    # R1 still holds?

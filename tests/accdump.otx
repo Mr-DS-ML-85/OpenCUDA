@@ -1,3 +1,5 @@
+# Diagnostic: writes the accumulator tile so a GEMM's partial sums can be compared on the host.
+# Diagnostic kernel: not part of any shipped path, kept for bisecting.
 .otx 1
 .arch sm_35
 .entry oc_accdump

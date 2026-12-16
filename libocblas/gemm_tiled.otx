@@ -1,3 +1,5 @@
+# Tiled 32x32 shared-memory SGEMM, the first correct tiled kernel.
+# Built by tests/build_ocblas.sh; exact at 64^3 and 128^3 (spec/oc-0020).
 .otx 1
 .arch sm_35
 .entry oc_gemm_tiled_ff

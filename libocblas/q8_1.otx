@@ -1,3 +1,5 @@
+# q8_1 activation quantiser: amax via xor butterfly, d = amax/127, lrintf, four bytes per word.
+# Built by tests/build_q4k.sh; gate: tests/q8_1_otx_test.sh (byte-identical to a host reference over 512 blocks). A multiply by 1/127 instead of a division differed by one ULP in 25 of 512 blocks.
 .otx 1
 .arch sm_89
 .entry oc_q8_1_quantize_otx

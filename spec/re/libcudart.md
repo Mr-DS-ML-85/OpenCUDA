@@ -1111,3 +1111,15 @@ forwarded to the driver, not refused by the runtime.
 Consequence for our implementation: refusing a zero-size copy or memset would reject a call NVIDIA
 accepts — a drop-in break disguised as strictness. `cudaMalloc(0)` remains an invalid value, so the two
 cases had to be separated rather than treated by one rule.
+
+## Method
+
+Export census from the symbol table; then disassembly of each entry point named in the llama.cpp import
+set, reading prologues for ABI widths and following the state pointer to its per-handle offset. No vendor
+tool is used to read the numbers in this document.
+
+## Evidence
+
+The census tables and the 44/44 llama.cpp symbol mapping in section 1; every offset quoted is a disassembly
+address or a struct offset that the implementation `ocudart-core` reproduces and its 32-assertion contract
+test checks. Corrections are recorded in place rather than edited away.

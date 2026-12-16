@@ -122,3 +122,14 @@ SASS dump is the shared-memory instruction count, not global bandwidth.
 The rule this restores: **before optimising a kernel, disassemble the vendor's kernel of the same shape and
 count its instructions.** The numbers in §2 and §3 took about ten minutes to obtain and would have removed a
 whole session of guessing.
+
+## Method
+
+Kernel names extracted from the cubins inside `libcublasLt.so` (482 sm_80 images), then per-kernel resource
+tables and SASS instruction counts read directly from those cubins.
+
+## Evidence
+
+The shared-memory budget `12 544 = 2 x (4096 + 2048) + 256` is reproduced exactly by our `gemm_wide3` tile,
+which is the independent check: copying the vendor's pinned parameters is what took the GEMM from 46x behind
+cuBLAS to 93.7 % of it.

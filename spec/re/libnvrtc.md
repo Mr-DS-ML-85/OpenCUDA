@@ -91,3 +91,13 @@ movl $0x1,(%rsi)     ; minor = 1
 ```
 
 Hard-coded immediates, so it reports the toolkit it was built with, not the driver.
+
+## Method
+
+Export census with sizes, then disassembly of the compile entry points to locate the process-wide state
+flag and the option handling.
+
+## Evidence
+
+All 26 exports enumerated; the single-global-init finding is consistent with its 24/24 test series in
+`tests/build_onvrtc.sh`.

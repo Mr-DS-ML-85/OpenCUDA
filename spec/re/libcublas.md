@@ -480,3 +480,14 @@ this section adds that the state object behind those globals has its **own vtabl
 global byte guards  ->  global state pointer  ->  state { +0x4 mode, +0x8 opaque }
                                               ->  config { +0x10 vtable{0x0,0x8,0x10} }
 ```
+
+## Method
+
+Export table plus the wrapper graph: each `*_v2` entry was disassembled to identify the mode selection and
+the internal function it forwards to, and the 175-edge graph was built from those call sites.
+
+## Evidence
+
+756 of 757 exports mapped, with the wrapper graph reproduced as `spec/re/libcublas-graph.txt`. The numbers
+that matter for the implementation - ABI widths and the state constructor - are the ones `libocblas` now
+reproduces on hardware: GEMM is exact and reaches 93.7 % of cuBLAS at 1024^3.

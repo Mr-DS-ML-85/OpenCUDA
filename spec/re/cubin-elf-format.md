@@ -1,0 +1,100 @@
+# `spec/re/cubin-elf-format.md` — the cubin container, measured
+
+**Artifact:** any `*.cubin` extracted from a CUDA library. Pinned examples:
+`libcublasLt.so.11.5.2.43` → sm_35 `0x230523` (952 bytes, 5 sections) and sm_80 `0x500550`
+(1 169 256 bytes, 117 sections).
+
+**Why this file exists:** `otxas` (our cubin writer) was rejected with `CUDA_ERROR_INVALID_IMAGE` for a long
+time, and the earlier notes blamed `EIATTR` payloads. That was wrong. Every field below was measured, and the
+six that were wrong are listed with their before/after values.
+
+## Method (no vendor tool)
+
+`tests/fatbin_extract.py` scans a library for `\x7fELF`, keeps images whose `e_machine == 190` (`EM_CUDA`), and
+cuts the image at `max(section ends, e_phoff + e_phnum * e_phentsize)`.
+
+**Trap, and it is not obvious:** the program header table lies **after** the section data, so an image cut at
+the end of the last section loses its phdrs. The first extraction attempt did exactly that and produced images
+that looked truncated for no visible reason.
+
+`tests/sm80_reserialize.py` then parses to a description and re-emits it; `tests/elfdump.py`-style dumping is
+what produced the tables below.
+
+## ELF header
+
+| field | value | note |
+|---|---|---|
+| `EI_CLASS`, `EI_DATA` | 2, 1 | ELF64, little-endian |
+| `EI_OSABI` | **51** | not 0 |
+| `EI_ABIVERSION` | **7** | not 0 |
+| `e_type` | 2 | `ET_EXEC`, not `ET_REL` |
+| `e_machine` | 190 | `EM_CUDA` |
+| `e_version` | **0x72** (114) | toolkit marker: 0x71 = 11.3, 0x72 = 11.4; **not** `EV_CURRENT` |
+| `e_flags` | see below | encodes the SM |
+| `e_phoff` / `e_phnum` | after the shdrs / **3** | a cubin with `e_phnum = 0` is refused |
+
+### `e_flags` for an SM, measured on eight arches
+
+| sm | e_flags | sm | e_flags |
+|---|---|---|---|
+| 35 | `0x230523` | 70 | `0x460546` |
+| 50 | `0x320532` | 75 | `0x4b054b` |
+| 60 | `0x3c053c` | 80 | `0x500550` |
+| 61 | `0x3d053d` | 86 | `0x560556` |
+
+All eight fit **`(sm << 16) | 0x0500 | sm`** with `sm` in decimal. `sm_89` is therefore `0x590059` —
+*derived from the rule, not measured*, because CUDA 12+ keeps its cubins compressed and no plain sm_89 image is
+reachable without a vendor tool. Say so wherever it is used.
+
+## Section types and flags
+
+| section | `sh_type` | `sh_flags` | other |
+|---|---|---|---|
+| `.shstrtab`, `.strtab` | 3 (`STRTAB`) | 0 | |
+| `.symtab` | 2 (`SYMTAB`) | 0 | `sh_link` → `.strtab`, `sh_info` = first non-local index |
+| `.nv.info` | **`0x70000000`** | 0 | module-level records |
+| `.nv.info.<kernel>` | **`0x70000000`** | 0 | `sh_link` → `.symtab`, `sh_info` = kernel symbol index |
+| `.nv.rel.action` | **`0x7000000b`** | 0 | `sh_entsize` 8 |
+| `.nv.constant0.<kernel>` | 1 (`PROGBITS`) | `0x002` | `sh_addr = 0` |
+| `.text.<kernel>` | 1 (`PROGBITS`) | **`0x100006`** | `sh_addralign` **128** |
+| `.nv.shared.<kernel>` | 8 (`NOBITS`) | `0x003` | no file bytes |
+| `.rel.*` | 9 (`REL`) | 0 | `sh_entsize` 16 |
+
+Writing `sh_type = 0` (`SHT_NULL`) and `sh_name = 0` for every section — which is what we did — hands the
+driver a section table with no named or typed content.
+
+## Program headers (exactly three)
+
+```
+ph[0]  PT_PHDR (6)   flags R|X   p_offset = <the phdr table itself>   p_filesz = 3*56   p_align 8
+ph[1]  PT_LOAD (1)   flags R|X   empty
+ph[2]  PT_LOAD (1)   flags R|W   empty
+```
+
+## Symbols
+
+* section symbols: `STT_SECTION`, `st_shndx` = the section they describe;
+* kernel symbol: `STT_FUNC`, `st_size` = `.text` size, and **`st_other = 0x10` on sm_70+** for
+  `STO_CUDA_ENTRY`.
+
+**The `0x8` trap:** Kepler uses `st_other = 0x8` for a CUDA entry. Searching an sm_80 cubin for `0x8` finds no
+kernel symbols at all, and "no entry found" then reads like a broken image when the image is fine. This cost a
+debugging round and is recorded so it costs no more.
+
+## Evidence — what proves the tables
+
+| check | result |
+|---|---|
+| `otxas` sm_35 image on a GT 710 (driver 470) | `cuModuleLoadData` 0 → `cuModuleGetFunction` 0 → `cuLaunchKernel` 0 → `cuCtxSynchronize` 0 |
+| the same image on an RTX 4060 (sm_89) | `209 NO_BINARY_FOR_GPU` — correct, the code is Kepler |
+| `tests/sm80_container_test.sh` round-trip | **20 of 20** cubins re-emitted byte-identically |
+| the same, re-laid out at new offsets | 1 169 256 → 1 173 624 bytes, driver **loads it and resolves a kernel entry** |
+
+The last two matter together: identical bytes alone would only prove we can copy a file.
+
+## Refuted on the way
+
+* "the fault is in the `EIATTR` payloads" — wrong; the ELF header and section table were the cause, and the
+  `EIATTR` grammar is separate (`nvinfo-eiattr.md`).
+* "`e_version` should be `EV_CURRENT` (1)" — no genuine cubin has that.
+* "`.text` flags `0x006`" — short by the `0x100000` CUDA marker.

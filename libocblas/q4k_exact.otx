@@ -1,3 +1,5 @@
+# Exact float Q4_K matvec - the same algorithm without quantising the activations.
+# Mirrors the CUDA twin line for line so the two can be diffed. Built by tests/build_q4k.sh; gate: tests/q4k_exact_otx_test.sh (bit-exact vs the CPU oracle across four shapes). 61 GB/s.
 .otx 1
 .arch sm_89
 .entry oc_q4k_matvec_exact_otx

@@ -1,3 +1,5 @@
+# Guarded any-shape SGEMM: scalar bounds-checked fills, guarded stores, k rounded up.
+# Built by tests/build_ocblas.sh; exact at 1x1x1, 100x76x100, 127x63x95, 33x65x97, 250^3, 1000^3.
 .otx 1
 .arch sm_35
 .entry oc_gemm_wide_edge

@@ -1,3 +1,5 @@
+# 128x64 tile, k-block 32, one stage.
+# Built by tests/build_ocblas.sh. An earlier '6% regression' claim about this kernel was retracted: ten runs of 50 showed +18% (spec/oc-0022 section 15).
 .otx 1
 .arch sm_35
 .entry oc_gemm_wide2

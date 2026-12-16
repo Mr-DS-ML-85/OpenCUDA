@@ -289,3 +289,13 @@ context. So the escape currently answers `-EOPNOTSUPP` even for a valid request.
 Wiring it means: obtain the `nv_rs_rmapi_file`'s channel for the escape, compute `plan_kick`, write
 `userd[0..2]` at `USERD_GP_PUT` (`0x8c`), then write the token. That is the next patch, and it needs a GPU
 to verify — which this host cannot provide for `nvidia_rs.ko`.
+
+## Method
+
+Source-level reading of the `nvdriver/nvdriver` tree plus a build and test run, with the doorbell mechanism
+established from the driver's own `fifo` helpers rather than invented.
+
+## Evidence
+
+19 `opencuda` unit tests, including a recording mock that asserts the USERD pointer words and the doorbell
+at `userd_base + 0x8c`; the patch applies cleanly to a pristine tree (553 insertions, 3 files).
