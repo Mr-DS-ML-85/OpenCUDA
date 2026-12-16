@@ -428,7 +428,7 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
 struct Ctx {
     prog: Program,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
-    nreg: [u32; 4],                                        // u32, u64, f32, u16 counters
+    nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
     nlabel: u32,
 }
@@ -440,6 +440,8 @@ impl Ctx {
             Ty::U64 => &mut self.nreg[1],
             Ty::F32 => &mut self.nreg[2],
             Ty::U16 => &mut self.nreg[3],
+            // s32 needs its own register class: PTX will not accept a .b32 register in dp4a.
+            Ty::S32 => &mut self.nreg[4],
         };
         let name = format!("{hint}{idx}");
         *idx += 1;
@@ -476,7 +478,7 @@ fn lower(f: &Fn) -> Result<Program, String> {
             body: Vec::new(),
         },
         regs: Default::default(),
-        nreg: [0, 0, 0, 0],
+        nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
     };

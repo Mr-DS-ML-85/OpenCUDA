@@ -15,8 +15,17 @@ pub mod sass;
 pub mod cu;
 pub mod otx;
 
-/// Which PTX ISA revision to declare. 7.4 covers sm_80+.
+/// Which PTX ISA revision to declare. 7.4 covers sm_80+, but 7.4 does not KNOW about sm_89/sm_90+, and the
+/// driver rejects the pair outright ("load failed", no further detail). The version now follows the target.
 pub const PTX_VERSION: &str = "7.4";
+
+/// PTX ISA revision that first knows this target. Undeclared targets keep 7.4.
+pub fn ptx_version_for(target: &str) -> &'static str {
+    match target {
+        "sm_89" | "sm_90" | "sm_90a" | "sm_100" | "sm_120" => "8.0",
+        _ => PTX_VERSION,
+    }
+}
 
 /// A tiny PTX program being built up line by line.
 pub struct Ptx {
@@ -26,7 +35,7 @@ pub struct Ptx {
 impl Ptx {
     pub fn new(target: &str) -> Self {
         let mut out = String::new();
-        out.push_str(&format!(".version {}\n", PTX_VERSION));
+        out.push_str(&format!(".version {}\n", ptx_version_for(target)));
         out.push_str(&format!(".target {}\n", target));
         out.push_str(".address_size 64\n\n");
         Ptx { out }

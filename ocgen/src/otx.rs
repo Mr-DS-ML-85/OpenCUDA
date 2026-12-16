@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ty {
     U32,
+    S32,
     U64,
     F32,
     U16,
@@ -46,6 +47,7 @@ impl Ty {
     fn parse(s: &str) -> Option<Ty> {
         match s {
             "u32" => Some(Ty::U32),
+            "s32" => Some(Ty::S32),   // needed by dp4a: the sum of int8 products can be negative
             "u64" => Some(Ty::U64),
             "f32" => Some(Ty::F32),
             "u16" => Some(Ty::U16),
@@ -58,6 +60,7 @@ impl Ty {
             Ty::U64 => "rd",
             Ty::F32 => "f",
             Ty::U16 => "h",
+            Ty::S32 => "s",   // its own class: .s32 registers, emitted as %s<n>
         }
     }
 }
@@ -97,6 +100,8 @@ pub enum Instr {
     CvtF32F16 { src: String, dst: String },     // widen u16 half bits to f32
     LdGlobalU32 { ptr: String, dst: String },   // raw u32 word load (bit patterns)
     CvtF32U32 { src: String, dst: String },     // u32 -> f32 numeric conversion
+    CvtF32S32 { src: String, dst: String },     // s32 -> f32 numeric conversion (dp4a sums go negative)
+    Dp4a { a: String, b: String, acc: String, dst: String },  // four int8 multiply-adds in one instruction
     OrU32 { a: String, b: String, dst: String },
     Label(String),
     Ret,
@@ -333,6 +338,12 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "or.u32" => { need(2)?; Instr::OrU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            // dp4a a, b, acc -> dst  :  dst = acc + sum of four int8 products (PTX dp4a)
+            "dp4a" => {
+                need(3)?;
+                Instr::Dp4a { a: args[0].clone(), b: args[1].clone(), acc: args[2].clone(), dst: dst(&rhs)? }
+            }
+            "cvt.f32.s32" => { need(1)?; Instr::CvtF32S32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "label" => { need(1)?; Instr::Label(args[0].clone()) }
             "ret" => Instr::Ret,
             "set.imm" => {
@@ -408,6 +419,7 @@ fn check_labels(body: &[Instr]) -> Result<(), ParseError> {
 fn ptx_ty(t: Ty) -> &'static str {
     match t {
         Ty::U32 => "u32",
+        Ty::S32 => "s32",
         Ty::U64 => "u64",
         Ty::F32 => "f32",
         Ty::U16 => "u16",
@@ -448,7 +460,7 @@ pub fn to_ptx(p: &Program) -> String {
     let pr = |n: &str| -> String { pmap.get(n).cloned().unwrap_or_else(|| n.to_string()) };
 
     let mut s = String::new();
-    s.push_str(&format!(".version {}\n", crate::PTX_VERSION));
+    s.push_str(&format!(".version {}\n", crate::ptx_version_for(&p.arch)));
     s.push_str(&format!(".target {}\n", p.arch));
     s.push_str(".address_size 64\n\n");
 
@@ -490,6 +502,9 @@ pub fn to_ptx(p: &Program) -> String {
             "rd" => "b64",
             "f" => "f32",
             "h" => "b16",
+            // dp4a and cvt.f32.s32 need a SIGNED register: handing them a generic .b32 is rejected by the
+            // driver's JIT, and the failure surfaces only as "module load failed".
+            "s" => "s32",
             _ => "b32",
         };
         s.push_str(&format!("\t.reg .{}\t%{}<{}>;\n", ty, k, n));
@@ -614,6 +629,14 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::CvtF32U32 { src, dst } => {
                 s.push_str(&format!("\tcvt.f32.u32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::CvtF32S32 { src, dst } => {
+                s.push_str(&format!("\tcvt.rn.f32.s32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::Dp4a { a, b, acc, dst } => {
+                // .u32 form: bytes are treated as unsigned, which is what Q4_K nibbles need (0..15).
+                // q8_1 activations are signed, so the product still takes their sign from the byte value.
+                s.push_str(&format!("\tdp4a.u32.u32\t{}, {}, {}, {};\n", r(dst), r(a), r(b), r(acc)));
             }
             Instr::OrU32 { a, b, dst } => {
                 s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -937,6 +960,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::CvtF32F16 { src, dst } => format!("cvt.f32.f16 {} -> {}", src, dst),
             Instr::LdGlobalU32 { ptr, dst } => format!("ld.global.u32 {} -> {}", ptr, dst),
             Instr::CvtF32U32 { src, dst } => format!("cvt.f32.u32 {} -> {}", src, dst),
+            Instr::CvtF32S32 { src, dst } => format!("cvt.f32.s32 {} -> {}", src, dst),
+            Instr::Dp4a { a, b, acc, dst } => format!("dp4a {}, {}, {} -> {}", a, b, acc, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),
