@@ -218,7 +218,11 @@ done; only the instruction bytes remain.
 | control word | **bits 96–127**; 258 distinct top words over 6120 instructions, 486 low-96 patterns share none |
 | `EXIT` encoding | `0x00007918 00000000 00000000 000fc000` — **one** distinct final instruction across all 27 sections |
 
-Opcode field layout, register encoding and immediate forms are **not** known yet and are not guessed at.
+Opcode field layout is now **measured** over 56 568 instructions from 27 kernels: bits 0–7 destination
+register (7–28 distinct per opcode), **bits 8–15 opcode** (98 distinct, with 2 298 distinct `(word1,word2)`
+shapes under one opcode), bits 16–47 sources/immediates, bits 48–55 reserved (92.6 % zero), bits 96–127
+control. Refuted on the way: the opcode is *not* 12 bits, because bits 0–3 take 9–14 of their 16 values
+inside a single opcode. Which opcode is *which* instruction is still unknown and is not guessed at.
 
 ## What is blocked, and why
 

@@ -163,3 +163,47 @@ Two facts recorded because they cost time:
 ```
 bash tests/sm80_container_test.sh
 ```
+
+## Step 3: the sm_80 instruction layout, measured and refuted where it could be
+
+All counts below are over **56 568 instructions from 27 unrelated kernels** in one shipped cuBLAS cubin
+(`tests/sass80_anchors.py`, `tests/sass80_fields.py`). Nothing here is a guess; each claim has the count that
+supports it and, where possible, the test that could have refuted it.
+
+### Anchors first: instructions whose semantics are forced by ubiquity
+
+| instruction | kernels containing it |
+|---|---|
+| `00007918 00000000 00000000 000fc000` | **27 of 27** — this is `EXIT`, already measured |
+| `0000794d 00000000 03800000 000fea00` | **27 of 27** |
+| `00007947 fffffff0 0383ffff 000fc000` | **27 of 27** |
+| `000a7805 …`, `001c7805 …`, `001e7805 …` | 22–25 of 27 |
+
+An instruction present in every unrelated kernel can only be doing something every kernel must do: return,
+sync, or read a parameter. Those are the next anchors to name.
+
+### Field layout
+
+| bits | what | evidence |
+|---|---|---|
+| 0–7 | destination register | within one opcode only **7–28 distinct** values, max `0xc3` |
+| **8–15** | **opcode** | **98 distinct** values across 56 568 instructions; `(word1,word2)` takes **2 298** different shapes inside opcode `0x72`, so operands vary freely under it |
+| 16–23, 24–31, 32–39, 40–47 | source registers / immediates | up to 244 distinct values, all ≤ `0xff` |
+| 48–55 | reserved/predicate | top value `0x00` at **92.6 %** |
+| 96–127 | scheduling control | 258 distinct top words, independent of the operation (step 1) |
+
+Most frequent opcodes: `0x72` 17 400×, `0x78` 11 204×, `0x7a` 9 385×, `0x79` 5 677×, `0x7c` 3 581×.
+
+### Refutations performed, not skipped
+
+* **Is the opcode 12 bits rather than 8?** If bits 0–3 belonged to the opcode, at most 16 values could occur
+  *inside* one opcode byte. Measured: bits 0–3 take **9 to 14 of the 16** values within each of opcodes
+  `0x72`, `0x78`, `0x7a`, `0x79`. They are operand bits. Hypotheses refuted, not merely uncorroborated.
+* **Could bits 8–15 be something else, like a length or a flag?** Then `(word1,word2)` would be constrained
+  under it. It is not: 2 298 distinct shapes under one value.
+
+### What is still unknown
+
+Which opcode is which instruction. That needs the pairing of a pattern with an effect observed on hardware,
+which is the next step, and it starts from two certainties: `EXIT = 0x7918` in bits 0–15, and the three
+all-kernel anchors above. Until an opcode is named by an observed effect it does not enter the encoder.
