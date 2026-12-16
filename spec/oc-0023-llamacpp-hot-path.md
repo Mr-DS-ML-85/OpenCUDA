@@ -141,3 +141,26 @@ sub-block instead of twice, and read the sub-block's 32 bytes in one pass. It ha
 and measured **32.1 GB/s, twice as slow**. The 8-deep unroll feeding a single accumulator is a serial
 dependency chain, so the extra work per iteration buys nothing and the reduced iteration count removes the
 ILP that was hiding the latency. Kept out; recorded so it is not retried.
+
+## Why the sub-block shape is 2× slower, and why 61 GB/s is this layout's structural best
+
+Two attempts at iterating 32-weight sub-blocks instead of 16-weight halves both measured ~32 GB/s, with one
+accumulator and with eight. Eight accumulators removed the ILP explanation, so the cause is not latency:
+
+```
+sub-block j's bytes live at   (j >> 1) * 32      ->  j = 0,1 -> bytes 0..31
+                                                      j = 2,3 -> bytes 32..63
+```
+
+Sub-blocks **j and j+1 share the same 32-byte range** — they differ only in which nibble is read. Assigning a
+lane per sub-block therefore makes lane 0 and lane 1 read *identical bytes*, so half of all the traffic is
+duplicated. That matches the 2× slowdown exactly, and it is why the 16-weight chunk mapping (each chunk = one
+16-byte half, one nibble set, no overlap) is the right decomposition for this layout.
+
+So **61 GB/s is the structural best for the current decode**, and the remaining 4× is instruction count, not
+memory and not latency: 16.7M MACs plus 16.7M nibble extractions in 0.155 ms is ~1.4 % of this card's MAC
+throughput, and ~7 integer ops per weight go into masking, shifting and float conversion.
+
+The next lever is therefore to cut instructions per weight — the classic tricks are two-nibble-at-once
+`__byte_perm` expansion and a magic-constant int→float conversion — not more restructuring of the loop.
+Recorded here so the next session starts from the diagnosis rather than repeating both attempts.
