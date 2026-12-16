@@ -164,3 +164,33 @@ throughput, and ~7 integer ops per weight go into masking, shifting and float co
 The next lever is therefore to cut instructions per weight — the classic tricks are two-nibble-at-once
 `__byte_perm` expansion and a magic-constant int→float conversion — not more restructuring of the loop.
 Recorded here so the next session starts from the diagnosis rather than repeating both attempts.
+
+## Four attempts, three null results, and the honest state of this kernel
+
+Every one of these was measured on an idle card (2-5 %), after `q4k_gemv_test` passed:
+
+| attempt | result | verdict |
+|---|---|---|
+| block per row → **warp per row** + shuffle reduce | 51.5 → **61.0 GB/s** | **kept**, +18 % |
+| 32-weight sub-blocks, 1 accumulator | 32.1 GB/s | rejected — duplicated reads (above) |
+| 32-weight sub-blocks, 8 accumulators | 30.3 / 32.2 GB/s | rejected — same mechanism |
+| 4 independent accumulators in the chunk loop | 60.9 GB/s | **null** — the compiler already had the ILP |
+| `float4` loads for x | 57.4 / 61.0 / 61.0 GB/s | **null** — x loads were never the cost |
+
+The pattern is worth stating plainly: **one of five hypotheses about this kernel was right**. The nibble
+decode's cost is not where intuition puts it — not the reduction, not the ILP, not the x loads, not the scale
+unpacking. What is established is that fp32 on the same shape reaches 253 GB/s, so memory and access pattern
+are ruled out, and the kernel is limited by the per-weight instruction stream itself.
+
+Finding the actual limiter needs a profiler counter (instructions issued per weight), not more guessed
+rewrites. Until there is one, this kernel stays at **61 GB/s, 4× from its bandwidth bound**, and every claim
+above is reproducible with `tests/measure_guard.sh` and `tests/q4k_bench.c`.
+
+### Session summary for this path
+
+```
+Q4_K matvec, 4096x4096, idle card
+  block per row (old default)    0.183 ms   51.57 GB/s
+  warp per row (default now)     0.155 ms   60.95 GB/s     bit-exact, +18%
+  bandwidth bound                0.038 ms   ~250 GB/s      fp32 achieves 253 GB/s
+```
