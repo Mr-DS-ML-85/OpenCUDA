@@ -83,10 +83,11 @@ Nothing above a layer can be claimed while the layer below has an unproven gate.
 **A1a. Build our own minimal sm_80 kernel with correct `.nv.info`.** *(module now LOADS; launch still refused)*
 Status: `tests/sm80_minkernel.py` builds a complete sm_80 module from scratch and it **loads**
 (`cuModuleLoadData` 0, `cuModuleGetFunction` 0). Four things had to be present together: module `.nv.info`,
-kernel `.nv.info`, a 216-byte `.nv.rel.action` and `.nv.shared`. Launch is still refused with **701** — and it is
-refused identically with the *vendor's own* `.text` in our container, while the vendor container launches that
-same code successfully. So the remaining difference is in the container, not the instructions. That is the
-bisect to run next, and it is cheap: our container is 7 336 bytes and every field is a variable.
+kernel `.nv.info`, a 216-byte `.nv.rel.action` and `.nv.shared`. Launch is refused with **701 LAUNCH_OUT_OF_RESOURCES** (note: `701`, not `715` — our own error census in
+`spec/re/libcuda-errors.txt` had been misread, and `715` is ILLEGAL_INSTRUCTION). `cuFuncGetAttribute` reports
+nothing wrong, but `CONST_SIZE_BYTES` is **0** where the vendor's kernel reports **256**, so the constant bank is
+not being associated with the kernel. That is the next measurable target, and `tests/cubin_bindiff.py` is the
+tool that found it by diffing the fields the driver reads.
 
 Patching a vendor kernel's `.text` does not work and the reason is measured: a warp-specialised kernel with
 its barriers intact but its code replaced answers `715 LAUNCH_OUT_OF_RESOURCES` for **all 27 kernels of the

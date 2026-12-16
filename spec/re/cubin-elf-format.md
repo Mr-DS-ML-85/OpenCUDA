@@ -108,3 +108,51 @@ The last two matter together: identical bytes alone would only prove we can copy
   `EIATTR` grammar is separate (`nvinfo-eiattr.md`).
 * "`e_version` should be `EV_CURRENT` (1)" — no genuine cubin has that.
 * "`.text` flags `0x006`" — short by the `0x100000` CUDA marker.
+
+## Per-kernel section grouping (measured, and it is load-bearing)
+
+Every kernel contributes a **quad** of sections that share a grouping value in `sh_info`:
+
+| section | `sh_info` | verified how |
+|---|---|---|
+| `.nv.info.<kernel>` | **the `.text` section index** | vendor kernel's `.text` is section **63** and all three sibling sections carry `info = 0x3f = 63` |
+| `.nv.constant0.<kernel>` | same | idem |
+| `.nv.shared.<kernel>` | same | idem |
+| `.text.<kernel>` | `(register_count << 24) \| kernel_symbol_index` | `0x2e000001` for a kernel with `NUM_REGS = 46` whose function symbol is index 1 |
+
+The register-count field is **confirmed on hardware**: setting `.text` `sh_info` to `0x2e000003` makes the driver
+report `cuFuncGetAttribute(NUM_REGS) = 46` and derive `MAX_THREADS_PER_BLOCK = 256` from it. So the high byte is
+not metadata we can invent — the driver uses it to size the launch.
+
+### The symbol order matters too
+
+The vendor's symbol table puts the **kernel function symbol at index 1**, immediately after the null symbol, with
+`st_other = 0x10` and `st_shndx` = its `.text` section. `.text`'s `sh_info` low 24 bits point at that index.
+
+### Where our own module stands
+
+`tests/sm80_minkernel.py` builds a module from these rules and reaches:
+
+```
+module load       0 SUCCESS
+get function      0 SUCCESS
+launch          701 LAUNCH_OUT_OF_RESOURCES
+```
+
+`701` is a real resource refusal, not a malformed image, and `cuFuncGetAttribute` reports nothing wrong
+(`NUM_REGS 24`, `SHARED_SIZE_BYTES 0`, `LOCAL_SIZE_BYTES 0`, `CONST_SIZE_BYTES 0`). The vendor's equivalent
+kernel reports `CONST_SIZE_BYTES = 256`, so **our constant bank is not being associated with the kernel** —
+that is the live suspect, and it is measurable: the `0x0a`/`0x19` records in the kernel's `.nv.info` carry
+`{cbank, offset}` pairs and are the obvious next candidate.
+
+Switching the grouping to the `.text` section index — which is what the vendor does — currently breaks function
+resolution in our module (`get function 200 INVALID_IMAGE`), so the tool keeps the loading configuration as its
+default and exposes the experiment as a knob. That inconsistency is recorded as open rather than papered over.
+
+### Correction: the error numbers were wrong in earlier notes
+
+`spec/re/libcuda-errors.txt` (our own census) says **701 = LAUNCH_OUT_OF_RESOURCES** and
+**715 = ILLEGAL_INSTRUCTION**. Earlier entries in this project described `715` as an out-of-resources error,
+because a throwaway loader's error table had the same mistake; the conclusions drawn from it in `oc-0025`
+about warp specialisation are therefore about an *illegal instruction*, not a resource limit. The name is
+corrected here and in the tool; the earlier text is left in place and marked.
