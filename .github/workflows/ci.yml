@@ -52,6 +52,20 @@ jobs:
       - name: DRM probe (informational, no GPU needed)
         run: ./target/release/ocdrm-probe || true
 
+      # A refusal, not a reminder: this FAILS if nvcc or ptxas is invoked by any build or test script.
+      - name: no NVIDIA toolchain anywhere
+        run: bash tests/no_nvidia_toolchain_test.sh
+
+      # otxas emits a cubin; these check the ELF contract field by field and that --arch sm_89 refuses.
+      # The hardware step (loading the image on an sm_35 GPU) skips itself when no such host is reachable.
+      - name: otxas ELF contract + arch refusal
+        run: bash tests/otxas_arch_test.sh
+
+      # Instruction-format survey of an extracted sm_80 cubin. SKIPs cleanly when no vendor library
+      # is present, which is the case on a hosted runner - it does not pretend to have passed.
+      - name: sm_80 instruction format survey
+        run: bash tests/sass80_survey.sh
+
   # Hardware-dependent checks (L4-L6) cannot run on hosted runners:
   # no GPU, no vendor driver, no libcuda. They are verified on real hardware and
   # recorded in STATUS.md / spec/. Do not fake them here.

@@ -67,6 +67,42 @@ $ /tmp/ocud_native/native_test
 PASS (0 failures)
 ```
 
+## Architecture support — sm_35 and the RTX 4060 (`sm_89`)
+
+Two cards, two paths, both measured on the hardware. One file, two answers, and the difference is the
+point:
+
+| card | path | state |
+|---|---|---|
+| **GT 710**, `sm_35` | `otxas --arch sm_35` → **cubin** (our own SASS) | `cuModuleLoadData` 0 → `cuModuleGetFunction` 0 → `cuLaunchKernel` 0 → `cuCtxSynchronize` 0 — **executes** |
+| **RTX 4060**, `sm_89` | `ocgen` → **PTX** → driver JIT | runs: **410 GB/s** Q4_K decode, **7978 GFLOP/s** SGEMM |
+| the *same* sm_35 cubin, on the 4060 | — | `209 NO_BINARY_FOR_GPU` — correct, the image is Kepler SASS |
+
+The cubin path stalled for a long time on `CUDA_ERROR_INVALID_IMAGE`. It was not the `EIATTR` records it
+was guessed to be; it was the ELF contract, measured from genuine cubins extracted out of a CUDA 11.5
+library (`tests/fatbin_extract.py`, no vendor tool): `EI_OSABI` 51, `EI_ABIVERSION` 7, `e_version` 0x72,
+three program headers *after* the section headers, real `sh_type`/`sh_name` on every section, and `.text`
+flags `0x100006`. Full table: `spec/oc-0025-otxas-elf-contract.md`.
+
+```
+$ bash tests/otxas_arch_test.sh
+  ok   EI_OSABI = 51
+  ok   3 program headers, after the section headers
+  ok   every section has a non-zero sh_type
+  ok   refused sm_89 with exit 3 and wrote nothing
+  ok   local GPU (sm_89) refuses Kepler SASS with NO_BINARY_FOR_GPU, as it must
+  ok   irfan@…(sm_35) loaded, resolved and executed our cubin
+PASS
+```
+
+**What is not done: a native `sm_80+` cubin from `otxas`.** Ampere and Ada use 128-bit instruction words
+with an encoding unrelated to Kepler's, and `otxas --arch sm_89` refuses (exit 3) rather than emit Kepler
+words under an Ada flag — an image that would load and then fault, which is a fake success and the one
+thing this project does not ship. Step 1 of that campaign is measured and reproducible
+(`tests/sass80_survey.sh`): 16-byte instruction stride across 27 `.text` sections, the control word is
+bits 96–127 and varies independently of the operation, and `EXIT` is
+`0x00007918 00000000 00000000 000fc000` — one distinct final instruction across all 27 sections.
+
 **What this is not.** It is the API *contract*, not GPU execution. `oc_submit_stub.c` returns
 `CUDA_ERROR_NOT_SUPPORTED` for every submission symbol on purpose: a launch that reported success
 without running would let a caller read stale memory, which is the worst failure a compute library can
@@ -87,9 +123,14 @@ A clean-room replacement for the cuBLAS `*Ex` GEMM family was built and run on a
 | `cublasGemmStridedBatchedEx` | `ARCH_MISMATCH` | **OK** |
 | `cublasGemmEx` F16→F32 | `ARCH_MISMATCH` | **OK** |
 
-`libocblas.so` (800 KB, `sm_35`, built with nvcc 11.4 + g++-10) exports the real cuBLAS symbols, so
-it works via `LD_PRELOAD` with **zero application changes**. The cause and the RE evidence are in
-`spec/cublas-arch-gate.md`.
+`libocblas.so` exports the real cuBLAS symbols, so it works via `LD_PRELOAD` with **zero application
+changes**. The cause and the RE evidence are in `spec/cublas-arch-gate.md`.
+
+**Correction to the record.** The table above was measured when `libocblas` was still built with
+`nvcc 11.4 + g++-10`. It is not any more: `tests/build_ocblas.sh` and `tests/build_q4k.sh` run **`ocgen`
+only**, and `tests/no_nvidia_toolchain_test.sh` *fails* if `nvcc` or `ptxas` appears in any build or test
+script. The results below are from the toolchain-free build. The old sentence is kept here because
+silently editing it would hide that the project changed how it builds.
 
 ---
 

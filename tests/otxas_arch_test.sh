@@ -54,11 +54,18 @@ else echo "  FAIL expected exit 3 and no file, got rc=$rc"; fail=1; fi
 
 echo "[5/5] driver verdicts"
 gcc -O1 -o "$B/cubin_load" tests/cubin_load.c -ldl 2>/dev/null
-out=$("$B/cubin_load" "$B/sm35.cubin" test_entry 2>&1 | grep cuModuleLoadData)
+verdict=$("$B/cubin_load" "$B/sm35.cubin" test_entry 2>&1)
+out=$(echo "$verdict" | grep cuModuleLoadData)
+init=$(echo "$verdict" | grep cuInit)
 case "$out" in
   *"209"*) echo "  ok   local GPU (sm_89) refuses Kepler SASS with NO_BINARY_FOR_GPU, as it must" ;;
   *"0 CUDA_SUCCESS"*) echo "  ok   local GPU accepted it (this machine is sm_35)" ;;
-  *) echo "  FAIL local driver answer: $out"; fail=1 ;;
+  *)
+    if echo "$init" | grep -qv "0 CUDA_SUCCESS"; then
+        echo "  --   no usable local driver here; the driver verdict was skipped (not passed)"
+    else
+        echo "  FAIL local driver answer: $out"; fail=1
+    fi ;;
 esac
 if ssh -o BatchMode=yes -o ConnectTimeout=5 "$GPU_HOST" true 2>/dev/null; then
   scp -q -o BatchMode=yes "$B/sm35.cubin" "$B/cubin_load" "$GPU_HOST":/tmp/ 2>/dev/null

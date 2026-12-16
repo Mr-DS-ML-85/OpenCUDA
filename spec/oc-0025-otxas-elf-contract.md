@@ -106,3 +106,28 @@ Starting that campaign needs, in order:
 
 Until then the RTX 4060 is served by the PTX path, which is not a workaround: it is 410 GB/s on the decode and
 7975 GFLOP/s on the GEMM, and it runs our generated code, not theirs.
+
+## Step 1 of the sm_80+ encoder: what can be measured before any decoding
+
+`tests/sass80_survey.py` parses an extracted sm_80 kernel cubin (27 `.text` sections, 1 169 256 bytes) and
+answers the questions an encoder has to start with. All of it is measurement of a vendor artefact.
+
+| question | answer | how |
+|---|---|---|
+| instruction size | **16 bytes (128 bits)** | every one of 27 `.text` sizes is divisible by 16 |
+| where does the operation end and scheduling begin? | **bits 96–127 are the control word** | 6 120 instructions carry only **258** distinct top words, and **486** of the 4 166 distinct low-96-bit patterns appear with more than one top word — so the top word is independent of the operation |
+| most common control words | `0x000fe400` (1734×), `0x000fe200` (1660×), `0x000fc400` (412×) | the middle byte carries the stall/interlock field; bits 23–16 are `0x0f` in the five most common |
+| **the EXIT encoding** | `0x00007918 00000000 00000000 000fc000` | **one distinct final instruction across all 27 sections** |
+| tail padding | `0x00007918 …` repeated | the last three instructions of a real kernel are EXIT, EXIT, EXIT |
+
+The EXIT result is the same milestone `oc-0023` reached for Kepler: an instruction whose encoding is known
+exactly, verified across every kernel in a shipped library rather than inferred from one sample. An encoder
+can be grown from here one instruction at a time, each with a bit-for-bit round-trip against the vendor image.
+
+What is *not* known yet, and is not guessed at in this document: the opcode field layout, the register operand
+encoding, and the immediate/constant-bank forms. Those need the step-2 pairing of byte patterns with effects
+observed on hardware.
+
+```
+python3 tests/sass80_survey.py /tmp/cubins/cubin_sm80_*.bin
+```

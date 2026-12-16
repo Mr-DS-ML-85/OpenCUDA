@@ -175,18 +175,51 @@ with a narrow allow on the C-ABI module only.
 | context fields measured | **3** (`+0xf8` aux, `+0x100` ops, `+0x108` state) |
 | corrections recorded, not deleted | **5** |
 
-## `otxas` — own cubin packager (C)
+## `otxas` — own cubin packager (C) — **loads and executes on sm_35**
 
-Emits a documented ELF64 cubin (`ET_EXEC`, `e_flags 0x230523`, nine sections, `STO_CUDA_ENTRY`).
-**Not loadable yet**: `cuModuleLoadData` faults inside `libcuda.so.1`. Recorded in `otxas/README.md`
-and `spec/oc-0023` §9–29. Not in the build; nothing shipping depends on it.
+Emits an ELF64 cubin (`ET_EXEC`, nine sections, `STO_CUDA_ENTRY`) from SASS words encoded by
+`ocgen/src/sass.rs`, and the driver now loads it:
+
+| card | answer |
+|---|---|
+| GT 710 (`sm_35`) | `cuModuleLoadData` **0** → `cuModuleGetFunction` 0 → `cuLaunchKernel` 0 → `cuCtxSynchronize` 0 |
+| RTX 4060 (`sm_89`) | `209 NO_BINARY_FOR_GPU` — correct, the image is Kepler SASS |
+
+The blocker was **not** the `EIATTR` content that `spec/oc-0023` guessed at. It was the ELF contract,
+measured from genuine cubins extracted out of a CUDA 11.5 library with no vendor tool
+(`tests/fatbin_extract.py`):
+
+| field | was | measured |
+|---|---|---|
+| `EI_OSABI` / `EI_ABIVERSION` | 0 / 0 | **51 / 7** |
+| `e_version` | 1 | **0x72** |
+| program headers | **none** | **3**, placed *after* the section headers |
+| `sh_type` / `sh_name` | **0** on every section | real types (`0x70000000` `.nv.info`, `0x7000000b` `.nv.rel.action`) and names |
+| `.text` `sh_flags` / align | `0x006` / 0x40 | **`0x100006`** / **128** |
+
+`--arch` is parametric: eight measured cubins all fit `e_flags = (sm << 16) | 0x0500 | sm`, so `sm_89` =
+`0x590059` is *derived from that rule, not measured*. `--arch sm_89` **refuses** (exit 3): there is no
+128-bit SASS encoder yet, and Kepler words under an Ada flag would load and then fault. Evidence:
+`spec/oc-0025-otxas-elf-contract.md`, `tests/otxas_arch_test.sh`.
+
+### sm_80+ encoder: step 1 measured, nothing more
+
+`tests/sass80_survey.sh` on a genuine sm_80 kernel cubin (27 `.text` sections):
+
+| measured | value |
+|---|---|
+| instruction stride | **16 bytes (128 bits)**, all 27 sections divisible by 16 |
+| control word | **bits 96–127**; 258 distinct top words over 6120 instructions, 486 low-96 patterns share none |
+| `EXIT` encoding | `0x00007918 00000000 00000000 000fc000` — **one** distinct final instruction across all 27 sections |
+
+Opcode field layout, register encoding and immediate forms are **not** known yet and are not guessed at.
 
 ## What is blocked, and why
 
 | blocked | reason |
 |---|---|
 | `openlibcuda` native submission | both hosts run closed kernel drivers; `nouveau` rejected |
-| `otxas` loading | metadata content, not structure — every `readelf`-visible field matches |
+| native `sm_80+` cubin from `otxas` | needs an encoder for the 128-bit Ampere/Ada encoding; no CUDA SASS backend exists in our disassembler, so it is a measured campaign (step 1 done, `spec/oc-0025`) |
 | pseudocode via revula | snap Ghidra needs JDK 25, revula launches JDK 21 |
 
 ## `occublas-core` (Rust) — binary #2 implemented from its own RE
@@ -467,3 +500,16 @@ no program headers, every `sh_type` and `sh_name` was zero, and `.text` flags we
 All six were measured from genuine cubins extracted from CUDA 11.5 (`spec/oc-0025`). `--arch sm_89` refuses
 with exit 3, because the 4060 needs the 128-bit instruction encoding and Kepler words under an Ada flag would
 be a fake success; the 4060 is served by the PTX path at 410 GB/s on the decode.
+
+## Decode path — no NVIDIA toolchain, both cards
+
+| kernel | source | measured | vs the old nvcc build |
+|---|---|---|---|
+| Q4_K x q8_1 matvec (dp4a) | `libocblas/q4k_dp4a.otx` → `ocgen` | **409.9 GB/s** | 98.9 % |
+| Q4_K exact float matvec | `libocblas/q4k_exact.otx` → `ocgen` | **61.0 GB/s** | 100.2 % |
+| q8_1 quantiser | `libocblas/q8_1.otx` → `ocgen` | byte-identical to a host reference | — |
+| fp32 bandwidth control | `libocblas/fp32_matvec.otx` → `ocgen` | — | — |
+
+Every reference is now our own code: the CPU dequantiser in `ocquant.h`, or a host implementation of the
+quantiser. `tests/no_nvidia_toolchain_test.sh` fails if `nvcc`/`ptxas` appears in any build or test script,
+and it found a real violation when first written (`achievements.sh` was ssh-ing to a GPU to run `ptxas`).
