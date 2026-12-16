@@ -380,3 +380,24 @@ above the card's 273 GB/s HBM peak because the 9.4 MB matrix is L2-resident; at 
 The three earlier sections of this document that said "not usable / never produced a validated result" are now
 superseded — and they stay in the file, because the route from a false PASS to a misaligned byte load is the
 most useful thing in it.
+
+### Shipped in the library, and the trap that came with it
+
+`libocblas/q4k_dp4a.otx` is now built at library build time by **`ocgen`** (`tests/build_q4k.sh` step 1b) and
+loaded as a second module. `oc_q4k_matvec_dp4a` prefers it and falls back to the nvcc kernel if it is absent.
+
+The first wiring attempt produced a **wrong answer at a 1.000e+00 relative error and an impossible 977 GB/s**,
+with no error from any API. Cause: the CUDA kernel runs grid `(rows+7)/8` with 256 threads, ours is one row per
+block with 128, and both take the same five parameters — so the signature agreed while the work did not.
+Geometry now travels with the kernel (`g_dp4a_is_otx`).
+
+Measured through the library, same 9.4 MB working set, card idle:
+
+| path | ms | GB/s | vs exact float |
+|---|---|---|---|
+| exact float decode (nvcc) | 0.155 | 61.0 | 1.00x |
+| q8_1 + dp4a, **our `.otx`** | 0.032 | 290.7 | **4.76x** |
+| q8_1 + dp4a, CUDA twin | 0.023 | 414.0 | 6.79x |
+
+The `.otx` kernel is 1.42x behind the nvcc one because it reduces through shared memory with barriers where
+CUDA uses `shfl`, which this ISA does not have. That is the price of the reduction, stated rather than hidden.

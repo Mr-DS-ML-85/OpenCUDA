@@ -1,0 +1,297 @@
+.otx 1
+.arch sm_89
+.entry oc_q4k_matvec_otx
+.param W u64
+.param XQ u64
+.param Y u64
+.param rows u32
+.param nb u32
+.shared red 512
+.reg t u32
+.reg row u32
+.reg nsub u32
+.reg s u32
+.reg b u32
+.reg j u32
+.reg tmp u32
+.reg t2 u32
+.reg t3 u32
+.reg sc u32
+.reg mn u32
+.reg k4 u32
+.reg kj u32
+.reg km4 u32
+.reg dh u32
+.reg dmh u32
+.reg m6 u32
+.reg one u32
+.reg four u32
+.reg eight u32
+.reg mask u32
+.reg nibshift u32
+.reg qw u32
+.reg nib u32
+.reg qi u32
+.reg isum s32
+.reg sq u32
+.reg sqn u32
+.reg zero_i u32
+.reg stride u32
+.reg bdim u32
+.reg bshift u32
+.reg je u32
+.reg kv u32
+.reg t4 u32
+.reg qo u32
+.reg d1 f32
+.reg m1 f32
+.reg fd f32
+.reg fs f32
+.reg fdm f32
+.reg fm f32
+.reg fa f32
+.reg fb f32
+.reg fis f32
+.reg fsq f32
+.reg fsum f32
+.reg fdq f32
+.reg ft f32
+.reg acc f32
+.reg zero f32
+.reg wb u64
+.reg qp u64
+.reg xp u64
+.reg aq u64
+.reg pb u64
+.reg ra u64
+.reg off u64
+.pred p
+.pred p2
+---
+
+  tid.x -> t
+  ctaid.x -> row
+  mul.u32 nb, 8 -> nsub
+  zero.f32 -> acc
+  set.imm 1 -> one
+  set.imm 4 -> four
+  set.imm 8 -> eight
+  set.imm 252645135 -> mask
+  tid.x -> s
+  set.imm 128 -> bdim
+  label outer
+  cmp.ge s, nsub -> p
+  branch.if p, done
+  shr.u32 s, 3 -> b
+  and.u32 s, 7 -> j
+  mul.u32 row, nb -> tmp
+  add.u32 tmp, b -> tmp
+  mul.u32 tmp, 144 -> tmp
+  mul.wide tmp, 1 -> off
+  add.ptr W, off -> wb
+  and.u32 j, 1 -> t3
+  mul.u32 t3, 8 -> bshift
+  and.u32 j, 1 -> t3
+  sub.u32 j, t3 -> je
+  set.imm 8 -> t3
+  add.u32 t3, je -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> k4
+  and.u32 k4, 255 -> k4
+  set.imm 4 -> t3
+  add.u32 t3, je -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> kj
+  and.u32 kj, 255 -> kj
+  add.u32 je, 0 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> kv
+  shr.u32 kv, bshift -> km4
+  and.u32 km4, 255 -> km4
+  set.imm 63 -> m6
+  cmp.lt j, four -> p2
+  branch.if p2, lowsc
+  and.u32 k4, 15 -> sc
+  shr.u32 km4, 6 -> t3
+  mul.u32 t3, 16 -> t3
+  or.u32 sc, t3 -> sc
+  shr.u32 k4, 4 -> mn
+  shr.u32 kj, 6 -> t3
+  mul.u32 t3, 16 -> t3
+  or.u32 mn, t3 -> mn
+  branch scdone
+  label lowsc
+  and.u32 kj, 63 -> sc
+  and.u32 k4, 63 -> mn
+  label scdone
+  ld.global.u16 wb -> dh
+  mul.wide 2, 1 -> off
+  add.ptr wb, off -> pb
+  ld.global.u16 pb -> dmh
+  cvt.f32.f16 dh -> fd
+  cvt.f32.u32 sc -> fs
+  mul.f32 fd, fs -> d1
+  cvt.f32.f16 dmh -> fdm
+  cvt.f32.u32 mn -> fm
+  mul.f32 fdm, fm -> m1
+  shr.u32 j, 1 -> t3
+  mul.u32 t3, 32 -> t3
+  add.u32 t3, 16 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr wb, off -> qp
+  mul.u32 b, 8 -> t3
+  add.u32 t3, j -> t3
+  mul.u32 t3, 40 -> t3
+  mul.wide t3, 1 -> off
+  add.ptr XQ, off -> xp
+  mul.wide 8, 1 -> off
+  add.ptr xp, off -> aq
+  and.u32 j, 1 -> t3
+  mul.u32 t3, 4 -> nibshift
+  set.imm 0 -> isum
+  set.imm 0 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 0 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 4 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 4 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 8 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 8 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 12 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 12 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 16 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 16 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 20 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 20 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 24 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 24 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  set.imm 28 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr qp, off -> pb
+  ld.global.u32 pb -> qw
+  shr.u32 qw, nibshift -> nib
+  and.u32 nib, mask -> nib
+  set.imm 28 -> qo
+  mul.wide qo, 1 -> off
+  add.ptr aq, off -> pb
+  ld.global.u32 pb -> qi
+  dp4a nib, qi, isum -> isum
+  cvt.f32.s32 isum -> fis
+  mul.f32 d1, fis -> fa
+  ld.global.u32 xp -> sq
+  mul.wide 4, 1 -> off
+  add.ptr xp, off -> pb
+  ld.global.u32 pb -> sq
+  set.imm 0 -> zero_i
+  sub.u32 zero_i, sq -> sqn
+  cvt.f32.s32 sqn -> fsq
+  mul.f32 m1, fsq -> fb
+  add.f32 fa, fb -> fsum
+  load.f32 xp -> fdq
+  mul.f32 fdq, fsum -> ft
+  add.f32 acc, ft -> acc
+  add.u32 s, bdim -> s
+  branch outer
+  label done
+  mul.wide t, 4 -> off
+  shared.addr red -> ra
+  add.ptr ra, off -> pb
+  st.shared pb, acc
+  bar.sync
+  set.imm 128 -> stride
+  label red1
+  shr.u32 stride, 1 -> stride
+  cmp.eq stride, 0 -> p
+  branch.if p, reddone
+  cmp.lt t, stride -> p2
+  branch.unless p2, redskip
+  mul.wide t, 4 -> off
+  add.ptr ra, off -> pb
+  ld.shared pb -> fa
+  add.u32 t, stride -> t3
+  mul.wide t3, 4 -> off
+  add.ptr ra, off -> pb
+  ld.shared pb -> fb
+  add.f32 fa, fb -> fa
+  mul.wide t, 4 -> off
+  add.ptr ra, off -> pb
+  st.shared pb, fa
+  label redskip
+  bar.sync
+  branch red1
+  label reddone
+  cmp.eq t, 0 -> p
+  branch.unless p, redstore
+  add.ptr ra, 0 -> pb
+  ld.shared pb -> fa
+  mul.wide row, 4 -> off
+  add.ptr Y, off -> pb
+  store.f32 pb, fa
+  label redstore
+  ret
