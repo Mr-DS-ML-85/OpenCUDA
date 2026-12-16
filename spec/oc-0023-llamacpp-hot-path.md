@@ -229,7 +229,8 @@ is the fast one, and a caller chooses.
 ### Honest note on the 414 GB/s figure
 
 It is **above** this card's 272 GB/s HBM bandwidth because a 9.44 MB matrix fits in the 4060's 24 MB L2 — the
-measurement is L2-resident. A real 7B model streams gigabytes per token, so the HBM-bound figure is the one
+measurement is L2-resident. Measured at sizes that leave L2 (spec/oc-0024): **221.6 GB/s at 37.7 MB and
+244.8 GB/s at 75.5 MB**, i.e. 90 % of spec. That is the number to quote for a real model. A real 7B model streams gigabytes per token, so the HBM-bound figure is the one
 that matters: at ~272 GB/s a 4096² matvec costs ~0.035 ms, and the dp4a kernel is already within 1.5× of
 that. The exact float kernel would be ~4× further away.
 

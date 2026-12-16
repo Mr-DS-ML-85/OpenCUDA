@@ -9,8 +9,12 @@ int oc_q4k_matvec(uint64_t W, uint64_t x, uint64_t y, int rows, int nb, int thre
 int oc_q8_1_quantize(uint64_t x, uint64_t xq, int nblocks);
 int oc_q4k_matvec_dp4a(uint64_t W, uint64_t xq, uint64_t y, int rows, int nb);
 
-int main(void) {
-    const int rows = 4096, nb = 16, cols = nb * OC_QK_K;
+int main(int argc, char **argv) {
+    // Size is a parameter because the interesting question is whether the GB/s figure survives leaving L2:
+    // nb=16 -> 9.4 MB (L2-resident on this card), nb=64 -> 37.7 MB (HBM).
+    const int rows = argc > 1 ? atoi(argv[1]) : 4096;
+    const int nb   = argc > 2 ? atoi(argv[2]) : 16;
+    const int cols = nb * OC_QK_K;
     const size_t nblk = (size_t)rows * nb;
     const double wbytes = (double)nblk * sizeof(oc_q4k_block);
     oc_q4k_block *hW = malloc(nblk * sizeof(oc_q4k_block));
