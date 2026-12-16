@@ -338,3 +338,45 @@ so the wrong one is named by the hardware instead of inferred from which variant
 One diversion is worth recording because it wasted a round: the "all loads removed" variant appeared to prove
 the loads were fine, but its own store wrote to `y + (row*128 + tid)*4` — 256× past the 16 KB buffer. A bisect
 variant needs the same correctness scrutiny as the thing it is bisecting.
+
+## FIXED: the 716 was a misaligned byte read, found by RE not by bisecting
+
+The bisect had narrowed it to the pointer arithmetic. The thing that actually identified it was changing the
+question: instead of stripping more of my kernel, assemble **the same PTX with `ptxas` and run that cubin**.
+
+It faulted identically — `716` on launch, sticky context afterwards. That ruled out the driver's JIT and
+proved a genuine runtime misalignment inside the kernel.
+
+From there the answer is immediate on inspection, and a little embarrassing:
+
+```
+oc_q4k_block:  d@0 (f16)   dmin@2 (f16)   scales@4 (12 bytes)   qs@16 (128 bytes)
+                                              ^^^^^^
+scales[j] sits at byte 4 + j -> ODD for every odd j
+```
+
+`scales[]` entries are **bytes**, and this ISA has no `ld.global.u8`, so the generator read them with
+`ld.global.u16`. A 16-bit load at an odd address is misaligned: the launch fails with
+`CUDA_ERROR_MISALIGNED_ADDRESS`, and because the error is sticky, *every subsequent API call in the process*
+returns 716 — which is why it looked like the copy path was broken and why a bisect kept pointing elsewhere.
+
+**Fix:** read an aligned 16-bit word at `(index & ~1)` and select the byte with a shift, exactly the way the
+CUDA compiler does it for a `uint8_t` load it cannot make directly.
+
+### Verified, and measured
+
+```
+.otx vs CUDA dp4a: 0 of 4096 rows differ by >1e-5, worst relative 9.638e-08
+y_ref[0]=1808.401611  y_otx[0]=1808.401611   y_ref[1000]=3333.773193 y_otx[1000]=3333.773193
+
+.otx  : 0.030 ms   318.5 GB/s
+CUDA  : 0.023 ms   408.2 GB/s
+```
+
+The decode path now runs in our own ISA at **318 GB/s**, 1.28x behind the nvcc-built twin (it reduces through
+shared memory with barriers, where the CUDA kernel uses warp shuffles — the ISA has no `shfl`). Both figures are
+above the card's 273 GB/s HBM peak because the 9.4 MB matrix is L2-resident; at HBM sizes both land near 250.
+
+The three earlier sections of this document that said "not usable / never produced a validated result" are now
+superseded — and they stay in the file, because the route from a false PASS to a misaligned byte load is the
+most useful thing in it.

@@ -87,6 +87,21 @@ int main(int argc, char **argv) {
         printf("FAIL: both outputs are zero - nothing was compared\n");
         return 1;
     }
+    // Timing: the .otx path against the CUDA twin on the same data.
+    {
+        const int iters = 20;
+        double t0 = oc_now_ms();
+        for (int i = 0; i < iters; i++) oc_run(fn, (unsigned)rows, 128u, 0, args);
+        oc_sync();
+        const double ms = (oc_now_ms() - t0) / iters;
+        const double wb = (double)rows * nb * 144;
+        t0 = oc_now_ms();
+        for (int i = 0; i < iters; i++) oc_q4k_matvec_dp4a(dW, dxq, y_otx, rows, nb);
+        oc_sync();
+        const double ms_cuda = (oc_now_ms() - t0) / iters;
+        printf("  .otx   : %.3f ms  %.1f GB/s\n", ms, wb / (ms * 1e6));
+        printf("  CUDA   : %.3f ms  %.1f GB/s\n", ms_cuda, wb / (ms_cuda * 1e6));
+    }
     printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }

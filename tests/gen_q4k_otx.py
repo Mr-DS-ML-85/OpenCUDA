@@ -45,23 +45,33 @@ def prog():
     e("mul.u32 tmp, 144 -> tmp")
     e("mul.wide tmp, 1 -> off"); e("add.ptr W, off -> wb")
 
-    # ---- scale / min: 6-bit unpack, two different formulas ----
-    e("add.u32 j, 4 -> t2")                       # index j+4
-    # scales[j+4]
-    e("add.u32 t2, 4 -> t3")                      # byte offset 4 + (j+4)
+    # ---- scale / min: 6-bit unpack ----
+    #
+    # THE BUG THIS REPLACED: scales[] entries are BYTES, and this ISA has no ld.global.u8, so they were read
+    # with ld.global.u16 - which is misaligned for every odd j (byte 4+j is then odd). The driver reports that
+    # as 716 CUDA_ERROR_MISALIGNED_ADDRESS on LAUNCH, and the context is sticky afterwards, so it looked like
+    # the copy path was broken. RE found it: the ptxas-assembled cubin faulted identically, proving a runtime
+    # misalignment rather than a JIT quirk.
+    #
+    # Fix: read an aligned 16-bit word at (index & ~1) and select the byte with a shift.
+    e("and.u32 j, 1 -> t3"); e("mul.u32 t3, 8 -> bshift")     # byte shift inside the word: 0 or 8
+    e("and.u32 j, 1 -> t3"); e("sub.u32 j, t3 -> je")         # je = j & ~1, so je and je+1 are one word
+    # scales[j + 4] lives at byte 8 + j
+    e("set.imm 8 -> t3"); e("add.u32 t3, je -> t3")
     e("mul.wide t3, 1 -> off"); e("add.ptr wb, off -> pb")
-    e("ld.global.u16 pb -> k4")
-    # scales[j]
-    e("add.u32 j, 4 -> t3")
+    e("ld.global.u16 pb -> kv"); e("shr.u32 kv, bshift -> k4"); e("and.u32 k4, 255 -> k4")
+    # scales[j] lives at byte 4 + j
+    e("set.imm 4 -> t3"); e("add.u32 t3, je -> t3")
     e("mul.wide t3, 1 -> off"); e("add.ptr wb, off -> pb")
-    e("ld.global.u16 pb -> kj")
+    e("ld.global.u16 pb -> kv"); e("shr.u32 kv, bshift -> kj"); e("and.u32 kj, 255 -> kj")
+    # scales[j - 4] lives at byte j
+    e("add.u32 je, 0 -> t3")
+    e("mul.wide t3, 1 -> off"); e("add.ptr wb, off -> pb")
+    e("ld.global.u16 pb -> kv"); e("shr.u32 kv, bshift -> km4"); e("and.u32 km4, 255 -> km4")
+
     e("set.imm 63 -> m6")
     e("cmp.lt j, four -> p2"); e("branch.if p2, lowsc")
     # high: sc = (k4 & 0x0F) | ((k[j-4] >> 6) * 16) ; mn = (k4 >> 4) | ((k[j] >> 6) * 16)
-    e("sub.u32 j, 4 -> t3")
-    e("add.u32 t3, 4 -> t3")
-    e("mul.wide t3, 1 -> off"); e("add.ptr wb, off -> pb")
-    e("ld.global.u16 pb -> km4")                  # k[j-4]
     e("and.u32 k4, 15 -> sc")
     e("shr.u32 km4, 6 -> t3"); e("mul.u32 t3, 16 -> t3"); e("or.u32 sc, t3 -> sc")
     e("shr.u32 k4, 4 -> mn")
@@ -188,6 +198,10 @@ regs = """.reg t u32
 .reg zero_i u32
 .reg stride u32
 .reg bdim u32
+.reg bshift u32
+.reg je u32
+.reg kv u32
+.reg t4 u32
 .reg qo u32
 .reg d1 f32
 .reg m1 f32
