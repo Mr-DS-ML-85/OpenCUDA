@@ -244,7 +244,15 @@ tests/sm80_minkernel_test.sh
 **The association problem is solved and the driver now reads our metadata.** Ruled out for the remaining `701`,
 each by a run: register count (8 / 16 / 24 / 255), shared memory (present and absent), block size (1 / 32 / 64 /
 128), `.text` size (16 / 32 / 128 / 256 bytes), the param-size records `0x0a`/`0x19`, the module-level
-`0x11`/`0x12` pairs, and the constant-bank/section-symbol pointer targets.
+`0x11`/`0x12` pairs, the constant-bank/section-symbol pointer targets, an explicit `REGCOUNT` record, the
+`.nv.rel.action` content (the section must exist — without it the load fails `200` — but a zeroed or minimal
+header behaves identically), and every section *kind* the vendor has that we lack (`.debug_frame`,
+`.rel.debug_frame`, `.nv.constant2.<k>`; none of them is launch-critical).
+
+What remains is therefore not the metadata and not the instructions — our `EXIT` is proven to execute to
+completion on this GPU inside a vendor container (`tests/sm80_exit_silicon_test.sh`) — but something a working
+vendor kernel carries that a hand-built one does not. The next step is the **opposite direction**: build a
+one-kernel container out of a vendor image by subtraction, until it stops launching.
 
 What is left is what a launch needs beyond the metadata, and the sharpest clue is a comparison already measured:
 placing our `EXIT` word into a **vendor** container launches (0) but synchronises `700 ILLEGAL_ADDRESS`, while
@@ -284,3 +292,44 @@ guessed: the vendor's module `.nv.info` carries **27 records of attr `0x2f`**, o
 `{.nv.shared section index, shared bytes}`. Our module carries exactly one such record. It is the only
 structural difference left between a module whose attributes are honoured and one whose are not, so the
 candidate to test is whether that table is what the driver walks in order to *find* each kernel's sections.
+
+## A single-kernel module we assemble ourselves: loads, resolves, launches, syncs 0
+
+`tests/sm80_extract_kernel.py` cuts one kernel's quad out of a vendor image and re-emits a complete cubin — our
+own ELF header, section table, symbol table, filtered and rebased module `.nv.info`, relocation block and the
+kernel sections. The driver accepts it end to end:
+
+```
+module load 0 SUCCESS   get function 0 SUCCESS   launch 0 SUCCESS   synchronize 0 SUCCESS
+```
+
+and writing **our** `EXIT` word into its entry slot keeps `sync 0`, so our instruction runs to completion inside a
+module our tooling built (`tests/sm80_onekernel_test.sh`).
+
+### Two bugs this found in our own builder
+
+1. **`.nv.constant0.<k>.sh_info` defaulted to the symbol index.** The measured rule is that it carries its
+   kernel's `.text` **section** index, like `.nv.info` and `.nv.shared`. With the wrong pointer the launch was
+   refused `701 LAUNCH_OUT_OF_RESOURCES`; with the right one it proceeds to `launch 0`. This was the last field
+   standing between our container and a launch.
+2. **The padding instructions were byte-reversed** (see `sm80-sass-encoding.md`), which produced `715` for a
+   module whose first instruction was valid.
+
+### What is still open, stated as a bounded difference
+
+Our hand-written section **layout** still answers `715` for the same instruction that runs inside the extracted
+container. Every other candidate has been eliminated by a run — metadata pointers, record sets, register count,
+shared memory, `.text` size (16 … 8192 bytes), block size, the relocation block's content, the entry symbol's
+binding, and the instruction bytes themselves (identical in both).
+
+The remaining differences are structural and few, which is why this is now a small job rather than a hunt:
+
+| | extracted container (works) | hand-built (715) |
+|---|---|---|
+| section 0 | `.shstrtab` — **no null section** | null section present |
+| `.nv.shared` | **absent** for this kernel | present, size 0 |
+| section order | `shstrtab, strtab, symtab, .nv.info, .nv.rel.action, .nv.info.<k>, .nv.constant0.<k>, .text.<k>` | `.nv.rel.action` comes *after* `.nv.info.<k>` |
+| module `.nv.info` | 24 bytes | 12 bytes |
+
+The next step is to make the hand-built layout match that table exactly, one row at a time, each verified by
+`tests/sm80_onekernel_test.sh` which already asserts both halves (works there, still open here).

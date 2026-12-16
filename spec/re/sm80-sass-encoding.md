@@ -74,3 +74,58 @@ where the data could refute them (`tests/sass80_*.py`).
 The control word is independent of the operation (486 of 4 166 low-96 patterns share it), the opcode field is
 not 12 bits (bits 0-3 take 9-14 of 16 values inside one opcode), and `EXIT` is one distinct final instruction
 across all 27 sections.
+
+## `EXIT` validated on silicon (and a `700` that was never ours)
+
+`EXIT` was the one instruction this project claims to encode, taken from the last 16 bytes of all 27 kernels.
+It had never been *run*. It has now, and the method is the interesting part because three earlier readings of
+the same fault were wrong.
+
+Run on the RTX 4060 (`tests/sm80_exit_silicon_test.sh` asserts every row):
+
+| what is in the entry slot | result |
+|---|---|
+| the vendor kernel, untouched | sync **0** on 16 of its 27 kernels |
+| our `EXIT` word, first instruction | sync **0** |
+| `0xff` × 16, same slot | sync **715** ILLEGAL_INSTRUCTION |
+
+The control matters: without the `0xff` row, "sync 0" could mean the patch never took effect (R3). The `715`
+proves the slot we write is the code the hardware fetches.
+
+**The `700` seen earlier was a misdiagnosis.** A kernel patched to `EXIT`-only still reported
+`700 ILLEGAL_ADDRESS`, which looked like our instruction faulting. It is not: **16 of 27 kernels in this cubin
+synchronise cleanly**, and the 11 that do not are the ones that dereference their parameters — which the harness
+passes zeroed, so their first global read is through a NULL pointer. The fault is the *kernel's* behaviour under
+the harness's inputs, not the instruction stream's validity. The population count is what separated the two, a
+single sample never could (R5).
+
+Two other hypotheses were killed on the way, both by a run:
+
+* **the relocation block**: zeroing `.nv.rel.action` entirely changed nothing (`700` before and after), so the
+  fault is not a mistranslated relocation. A follow-up showed the section's *presence* is load-critical (removing
+  it gives `200 INVALID_IMAGE`) while its *content* is not, at least for a module this simple.
+* **the instruction's position or count**: our `EXIT` as the first instruction, as the only instruction, with one
+  to sixteen copies, and at every block size 1/32/64/128, all behave identically.
+
+Also corrected here: kernel names must be read from the **symbol** string table (`.symtab`'s `sh_link`), not from
+`.shstrtab`. Using the section-name table yields mangled *suffixes*, every `cuModuleGetFunction` then answers
+`500 NOT_FOUND`, and it is easy to mistake that for a container problem.
+
+### A byte-order bug that cost a whole round: `EXIT` written in word order
+
+The measured instruction is `0x00007918 00000000 00000000 000fc000`. The bytes **in the image** are little-endian
+within each word, so the literal has to be written already reversed:
+
+```
+correct:   18 79 00 00 | 00 00 00 00 | 00 00 00 00 | 00 c0 0f 00
+our first: 00 00 79 18 | 00 00 00 00 | 00 00 00 00 | 00 0f c0 00
+```
+
+The first entry slot was correct in both cases (it was supplied separately), but the *padding* used the reversed
+literal, so a module with one good instruction was followed by 63 illegal ones. The symptom was
+`715 ILLEGAL_INSTRUCTION` for a section whose first instruction was provably fine.
+
+**The lesson is about the fault, not the fix: the driver validates the whole `.text`, not just the entry.** A
+single correct instruction cannot make an image legal. Confirm it against the vendor's own last 16 bytes before
+trusting any hand-written literal (`xxd` on an extracted cubin is enough), and keep the `assert len(EXIT) == 16`
+in the builder.

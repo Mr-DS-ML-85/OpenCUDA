@@ -35,7 +35,12 @@ GROUP_BY_TEXT_SECTION = True
 # reachable a field at a time so one wrong pointer cannot hide behind another.
 G_INFO = G_SHARED = G_CONST = None
 CBANK = 0x310                  # constant bank size, measured (vendor kernels use 0x310; our first try was 0x140)
-EXIT = bytes.fromhex('00007918' '00000000' '00000000' '000fc000')   # measured, one per cubin
+# The measured word is 0x00007918 00000000 00000000 000fc000; the bytes IN THE IMAGE are little-endian, so the
+# literal must be written already reversed (18 79 00 00 ...). It was written in word order, which byte-swapped
+# every padding instruction: one good EXIT followed by 63 illegal ones, and the driver validates the whole .text,
+# so a perfect first instruction still answered 715. Verified against the vendor's own last 16 bytes.
+EXIT = bytes.fromhex('18790000' '00000000' '00000000' '00c00f00')
+assert len(EXIT) == 16, len(EXIT)
 
 def eflags(sm):                # measured for sm_35..sm_86, derived for the rest
     return (sm << 16) | 0x0500 | sm
@@ -116,7 +121,11 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
     # The kernel symbol is STB_LOCAL (bind 0) with STO_CUDA_ENTRY, measured from the vendor: its kernel symbol
     # is `bind=0 type=2 other=0x10 shndx=63`. Binding it GLOBAL (what we did first) is wrong, and the vendor's
     # whole symbol table is local - its sh_info points past the last symbol.
-    syms.append(struct.pack('<IBBHQQ', text_sym_name, (0 << 4) | 2, STO_CUDA_ENTRY, TEXT_IDX, 0, len(text)))
+    # The entry symbol's BINDING is not cosmetic. In the working single-kernel container built from vendor
+    # sections the entry is info=0x12 (STB_GLOBAL | STT_FUNC); ours was 0x02 (STB_LOCAL). The big xmma cubin
+    # happens to use LOCAL entries, so both forms exist in the wild - but this is the one field that differs
+    # between a container that runs our EXIT and one that answers 715 for the same instruction.
+    syms.append(struct.pack('<IBBHQQ', text_sym_name, (1 << 4) | 2, STO_CUDA_ENTRY, TEXT_IDX, 0, len(text)))
     syms.append(struct.pack('<IBBHQQ', text_sym_name, 0x03, 0, TEXT_IDX, 0, 0))
     # The vendor's .nv.constant0/.nv.shared `sh_info` point at a SYMBOL, not a section (0x59 = a symbol index in
     # the image this was measured on), so each of those sections needs its own named section symbol to point at.
@@ -154,11 +163,14 @@ def build(entry, sm, threads, words, reloc=b'', shared=False, mod_info=None, ker
 
     shdr(1, '.shstrtab', SHT_STRTAB, 0, *layout['.shstrtab'], 0, 0, 1)
     shdr(2, '.strtab', SHT_STRTAB, 0, *layout['.strtab'], 0, 0, 1)
-    shdr(3, '.symtab', SHT_SYMTAB, 0, *layout['.symtab'], 2, 6, 8, 24)   # sh_info past the last symbol (all local)
+    shdr(3, '.symtab', SHT_SYMTAB, 0, *layout['.symtab'], 2, 1, 8, 24)   # entry is the first GLOBAL   # sh_info past the last symbol (all local)
     shdr(4, '.nv.info', NV_INFO_TYPE, 0, *layout['.nv.info'], 3, 0, 4)
     grp = TEXT_IDX if GROUP_BY_TEXT_SECTION else func_sym
     gi = G_INFO if G_INFO is not None else grp
-    gc = G_CONST if G_CONST is not None else func_sym   # 3 = .nv.constant0 section symbol, 4 = "$<entry>" bank
+    # The measurement is that .nv.constant0.<k> also carries its .text SECTION index (7 of 7 checked, 27 of 27
+    # in the bigger image). This defaulted to func_sym, which is NOT what the vendor does, and a working
+    # single-kernel image built from vendor sections shows the difference plainly: info 7 there, 1 here.
+    gc = G_CONST if G_CONST is not None else grp
     gs = G_SHARED if G_SHARED is not None else grp     # 5 = .nv.shared section symbol
     shdr(5, '.nv.info.' + entry, NV_INFO_TYPE, 0, *layout['.nv.info.' + entry], 3, gi, 4)
     shdr(6, '.nv.rel.action', NV_RELOCINFO_TYPE, 0, *layout['.nv.rel.action'], 0, 0, 8, 8)
