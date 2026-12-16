@@ -458,3 +458,12 @@ cache/progress hints, and our compile is a single step with no progress to repor
 | SGEMM 1024^3 | `ocblas_kernel.cu` + `ocgen` | 7974 GFLOP/s | 93.7 % of cuBLAS |
 
 Both decode kernels are bit-exact against the CUDA twins (worst relative `0.000e+00`).
+
+## otxas: cubin loading works
+
+`otxas --arch sm_35` emits a cubin the driver loads and executes on a GT 710. The blocker was the ELF
+contract, not the SASS: `EI_OSABI`/`EI_ABIVERSION`/`e_version` were 0/0/1 instead of 51/7/0x72, there were
+no program headers, every `sh_type` and `sh_name` was zero, and `.text` flags were missing `0x100000`.
+All six were measured from genuine cubins extracted from CUDA 11.5 (`spec/oc-0025`). `--arch sm_89` refuses
+with exit 3, because the 4060 needs the 128-bit instruction encoding and Kepler words under an Ada flag would
+be a fake success; the 4060 is served by the PTX path at 410 GB/s on the decode.

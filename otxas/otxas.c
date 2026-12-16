@@ -57,8 +57,15 @@ static const unsigned char RELOC[0xd8] = {
 #define NSEC 9
 static const size_t TEXT_SZ = 0x40, CONST_SZ = 0x140;
 
+// e_flags for a target SM, derived from eight genuine cubins extracted from CUDA 11.5 cuBLAS
+// (spec/oc-0025):  sm_35=0x230523, sm_50=0x320532, sm_60=0x3c053c, sm_61=0x3d053d, sm_70=0x460546,
+// sm_75=0x4b054b, sm_80=0x500550, sm_86=0x560556. Every one fits (sm << 16) | 0x0500 | sm, in decimal SM.
+// sm_89 (the RTX 4060) is therefore 0x590059 - derived from the rule, not measured, because CUDA 12+
+// libraries keep their cubins compressed and none is reachable without a vendor tool.
+static uint32_t eflags_for_sm(int sm) { return ((uint32_t)sm << 16) | 0x0500u | (uint32_t)sm; }
+
 static size_t write_cubin(const char *path, const char *entry,
-                          const uint64_t *words, size_t nwords) {
+                          const uint64_t *words, size_t nwords, int sm) {
     // String-table order copied from the vendor cubin: .shstrtab .strtab .symtab
     // .nv.info .nv.info.<e> .nv.rel.action .nv.constant0.<e> .text.<e>
     char nm[8][64];
@@ -82,21 +89,31 @@ static size_t write_cubin(const char *path, const char *entry,
     size_t off_cst = off_rel + sizeof RELOC;
     size_t off_txt = off_cst + CONST_SZ;
     size_t off_sh  = (off_txt + TEXT_SZ + 7) & ~(size_t)7;
-    size_t total   = off_sh + NSEC*sizeof(Elf64_Shdr);
+    // Real cubins carry a program header table AFTER the section headers (measured, spec/oc-0025):
+    //   ph[0] PT_PHDR  flags R|X  off=<phdr table>  filesz = 3*56  align 8
+    //   ph[1] PT_LOAD  flags R|X  empty
+    //   ph[2] PT_LOAD  flags R|W  empty
+    // Our cubin had e_phnum = 0, which the driver answers with CUDA_ERROR_INVALID_IMAGE.
+    size_t off_ph  = off_sh + NSEC*sizeof(Elf64_Shdr);
+    size_t total   = off_ph + 3*sizeof(Elf64_Phdr);
 
     unsigned char *b = calloc(1,total);
     Elf64_Ehdr *eh=(Elf64_Ehdr*)b;
     memcpy(eh->e_ident,ELFMAG,SELFMAG);
     eh->e_ident[EI_CLASS]=ELFCLASS64; eh->e_ident[EI_DATA]=ELFDATA2LSB;
     eh->e_ident[EI_VERSION]=EV_CURRENT;
-    eh->e_type=ET_EXEC; eh->e_machine=190; eh->e_version=EV_CURRENT;
-    eh->e_flags=0x230523;  // low byte 0x23 = 35 = sm_35, high bits = toolkit version
+    // Measured from a genuine sm_35 cubin (CUDA 11.4/11.5 cuBLAS): EI_OSABI 51, EI_ABIVERSION 7,
+    // e_version 0x72 = 114. We wrote 0/0/1, and the driver answers that with INVALID_IMAGE.
+    eh->e_ident[EI_OSABI]=51; eh->e_ident[EI_ABIVERSION]=7;
+    eh->e_type=ET_EXEC; eh->e_machine=190; eh->e_version=0x72;
+    eh->e_flags=eflags_for_sm(sm);   // low byte = SM number; measured, see eflags_for_sm
     // These two were INSIDE the comment above, so e_shoff stayed 0 (calloc'd zero) and the
     // section header table was never pointed at. readelf reported "section headers, starting at
     // offset 0" - i.e. the ELF header itself. A loader that walks that table reads the header and
     // then garbage, which is consistent with the fault inside libcuda.so.1.
     eh->e_shoff=off_sh; eh->e_ehsize=sizeof(Elf64_Ehdr);
     eh->e_shentsize=sizeof(Elf64_Shdr); eh->e_shnum=NSEC; eh->e_shstrndx=1;
+    eh->e_phoff=off_ph; eh->e_phnum=3; eh->e_phentsize=sizeof(Elf64_Phdr);
 
     memcpy(b+off_shs,shstr,shstr_sz); memcpy(b+off_str,strtab,strtab_sz);
     memcpy(b+off_nv,NVINFO,sizeof NVINFO); memcpy(b+off_nvk,NVINFO_K,sizeof NVINFO_K);
@@ -115,7 +132,23 @@ static size_t write_cubin(const char *path, const char *entry,
     sy[4].st_other=0x8;   // STO_CUDA_ENTRY - marks this symbol as a kernel entry point.
                           // readelf shows it as "[<other>: 10]" in a vendor cubin.
 
+    Elf64_Phdr *ph=(Elf64_Phdr*)(b+off_ph);
+    ph[0].p_type=6;      ph[0].p_flags=5; ph[0].p_offset=off_ph; ph[0].p_filesz=3*sizeof(Elf64_Phdr);
+    ph[0].p_memsz=ph[0].p_filesz; ph[0].p_align=8;
+    ph[1].p_type=1;      ph[1].p_flags=5; ph[1].p_align=8;
+    ph[2].p_type=1;      ph[2].p_flags=6; ph[2].p_align=8;
+
     Elf64_Shdr *sh=(Elf64_Shdr*)(b+off_sh);
+    // Section types measured from a genuine cubin (spec/oc-0025). calculla left every one of these at 0
+    // (SHT_NULL), so the driver saw a section table with no named or typed content.
+    sh[1].sh_name=on[0]; sh[1].sh_type=SHT_STRTAB;
+    sh[2].sh_name=on[1]; sh[2].sh_type=SHT_STRTAB;
+    sh[3].sh_name=on[2]; sh[3].sh_type=SHT_SYMTAB;
+    sh[4].sh_name=on[3]; sh[4].sh_type=0x70000000;   // .nv.info        (SHT_CUDA_INFO)
+    sh[5].sh_name=on[4]; sh[5].sh_type=0x70000000;   // .nv.info.<e>
+    sh[6].sh_name=on[5]; sh[6].sh_type=0x7000000b;   // .nv.rel.action  (SHT_CUDA_RELOCINFO)
+    sh[7].sh_name=on[6]; sh[7].sh_type=SHT_PROGBITS;
+    sh[8].sh_name=on[7]; sh[8].sh_type=SHT_PROGBITS;
     // 1 .shstrtab
         sh[1].sh_offset=off_shs; sh[1].sh_size=shstr_sz; sh[1].sh_addralign=1;
     // 2 .strtab
@@ -133,11 +166,11 @@ static size_t write_cubin(const char *path, const char *entry,
         sh[6].sh_offset=off_rel; sh[6].sh_size=sizeof RELOC; sh[6].sh_addralign=8;
     sh[6].sh_entsize=8;
     // 7 .nv.constant0.<entry>
-        sh[7].sh_flags=SHF_ALLOC; sh[7].sh_addr=0x7000005;
+        sh[7].sh_flags=SHF_ALLOC; sh[7].sh_addr=0;   // measured 0 in every genuine cubin we have
     sh[7].sh_offset=off_cst; sh[7].sh_size=CONST_SZ; sh[7].sh_addralign=4; sh[7].sh_info=8;
     // 8 .text.<entry>
-        sh[8].sh_flags=SHF_ALLOC|SHF_EXECINSTR;
-    sh[8].sh_offset=off_txt; sh[8].sh_size=TEXT_SZ; sh[8].sh_addralign=0x40;
+        sh[8].sh_flags=0x100006;   // SHF_ALLOC|SHF_EXECINSTR plus the CUDA 0x100000 marker, measured
+    sh[8].sh_offset=off_txt; sh[8].sh_size=TEXT_SZ; sh[8].sh_addralign=128;
     sh[8].sh_link=3; sh[8].sh_info=0x2000004;
 
     FILE *f=fopen(path,"wb"); if(!f){free(b);return 0;}
@@ -150,12 +183,28 @@ int main(int argc, char **argv) {
     // agreement. If it still faults, the metadata itself is inconsistent.
     const char *out = (argc > 1) ? argv[1] : "/tmp/min.cubin";
     const char *ent = (argc > 2) ? argv[2] : "oc_min";
-    (void)out; (void)ent;
+    int sm = 35;
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--arch")) {
+            if (sscanf(argv[i + 1], "sm_%d", &sm) != 1) { printf("otxas: --arch wants sm_NN\n"); return 3; }
+        }
+    // The .otx -> SASS encoder (ocgen/src/sass.rs) encodes Kepler 64-bit instruction words. Ampere and Ada
+    // use 128-bit words with a different encoding, and that encoder does not exist yet. Emitting Kepler
+    // words under an sm_89 flag would produce a cubin the driver accepts structurally and then faults on -
+    // a fake success. Refuse instead, and name the path that does work on that card.
+    if (sm != 35) {
+        printf("otxas: no SASS encoder for sm_%d - refusing rather than emitting a wrong-arch image\n", sm);
+        printf("otxas:   sm_35  -> this tool (Kepler 64-bit words, verified on a GT 710)\n");
+        printf("otxas:   sm_80+ -> the PTX path: ocgen compile <file>.otx -o <file>.ptx, then cuModuleLoadData\n");
+        printf("otxas:   (that path is what runs on the RTX 4060 today, at 410 GB/s on the Q4_K decode)\n");
+        return 3;
+    }
     uint64_t words[8] = {
         0x0800000000bc10c0ull, 0x64c03c00089c0006ull, 0xe4c03c007f9c03feull,
         EXIT_W, 0x12007ffffc1c003cull, NOP_W, NOP_W, NOP_W };
-    size_t n = write_cubin(out,ent,words,8);
-    printf("otxas: wrote %s (%zu bytes, 9 sections, text 0x40)\n", out, n);
+    size_t n = write_cubin(out,ent,words,8,sm);
+    printf("otxas: wrote %s (%zu bytes, 9 sections, text 0x40, sm_%d, e_flags=0x%06x)\n",
+           out, n, sm, eflags_for_sm(sm));
     // Verification is BEST EFFORT and never destroys the artefact.
     //
     // It used to return 1 on any failure, so a host without a usable driver produced no cubin at all -
