@@ -315,3 +315,26 @@ the launch stops faulting — with `tests/otx_fault_bisect.c` unchanged, since i
 Worth stating plainly: **the `.otx` Q4_K kernel is not yet usable.** It compiles, loads and launches, and its
 CUDA twin produces correct values (row0 = 1808.354736) — but this kernel faults on first launch, so it has
 never produced a validated result. Nothing in this document claims otherwise.
+
+### Bisect log (so the next session does not repeat it)
+
+Each row is a variant of the `.otx` kernel, launched once, with the question "does the context survive".
+
+| variant | result | conclusion |
+|---|---|---|
+| full kernel, grid = 4096 rows | 716, sticky | faults |
+| full kernel, **grid = 1 row** | 716, sticky | not an index running off a big matrix |
+| **reduction removed** (`gen_q4k_otx_nored.py`) | 716 | the reduction and `shared.addr` are not the cause |
+| **`dp4a` removed**, all loads kept | 716 | `dp4a` is not the cause |
+| scale unpack → constants | 700 | faults elsewhere too |
+| all loads removed (bad bisect: its own store was 256× out of bounds) | 700 | **invalid variant, ignore** |
+
+What the survivors have in common is the **pointer arithmetic**: `wb` (weight block), `qp` (quant words),
+`aq` (q8_1 words) and `xp` (q8_1 scale/sum) are computed in every variant that faults, and every variant that
+removes them also removes something else. That is the remaining suspect, and the next step is not another
+strip-down but **instrumentation**: have the kernel store the four computed offsets into `y` and read them back,
+so the wrong one is named by the hardware instead of inferred from which variant crashes.
+
+One diversion is worth recording because it wasted a round: the "all loads removed" variant appeared to prove
+the loads were fine, but its own store wrote to `y + (row*128 + tid)*4` — 256× past the 16 KB buffer. A bisect
+variant needs the same correctness scrutiny as the thing it is bisecting.
