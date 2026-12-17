@@ -310,3 +310,82 @@ Two more found the same way:
 And a regression I caused and caught: seeding `float4` into the type table shadowed its own lowering (four
 registers, 16-byte stride) and broke every float4 kernel. `float4` is now deliberately not seeded, with the reason
 written next to the list.
+
+## Round 3: state spaces, half precision, overloads — 194 of 209 real files (92.8 %)
+
+Every construct below was added because a real `ggml-cuda` file stopped on it, and each was then exercised: a
+compiled-and-run kernel on the GPU where the answer is checkable, or a gate in `tests/`.
+
+### The local state space
+
+A local array used to be a register file with a **constant index only**. It is now a frame in the LOCAL state space:
+
+| fact | how it was established |
+|---|---|
+| a `.local` declaration must precede the body's instructions | emitted mid-body it assembled and read **zeros** |
+| `cvta.local.u64` assembles, then faults (CUDA error 700) on driver 620.73.04 | hand-written PTX, three variants |
+| `mov.u64 %rd, symbol` gives an address `ld.local`/`st.local` accept | the same three variants |
+
+`tests/local_array_test.sh` runs `for (i<5) t[i] = i*i;` then sums and requires **30** on hardware.
+
+A local array **passed to a helper** keeps its space: the parameter is marked as a local pointer for the duration of
+the inlining, so the callee indexes it with `ld.local`. Verified: `f(a, 3.0f)` over a frame of ones returns **12**.
+
+A **shared pointer** (`float * s = smem + blockDim.x;`) is 32-bit arithmetic into the shared window plus shared
+loads — a different address space from both of the above, and tracked separately for that reason.
+
+### Half precision
+
+`half`, `__half` and `half2` are 16-bit types (`FType::U16`, stride 2). `__float2half` is `cvt.rn.f16.f32`,
+`__half2float` is `cvt.f32.f16`, and a half store is `st.global.u16`. Measured on the GPU: 1.5 and 2.25 round-trip
+through both conversions exactly.
+
+### Overloads
+
+`warp_reduce_sum` is declared three times — `(int)`, `(float)`, `(float2)`. Keeping one body per name inlined the
+**wrong** one, which surfaced far away as "`__warp_reduce_sum_c1_a` has no member `x`". Every overload is now kept and
+the call site picks by argument count and first-parameter type.
+
+### Template parameters
+
+- a **default value** is a value: `template<int width = 32>` binds 32, not "unknown". Binding 0 made `width/2` a
+  zero-length loop — a reduction that summed nothing.
+- a **default type** (`typename T_add = float`) is accepted.
+- a function template with an unresolved value parameter and **no instantiation in the unit** emits **no code** and
+  says so, which is what nvcc does. Inventing 0 would have compiled the file and run a kernel that does nothing.
+
+### Whole-syntax classes closed this round
+
+| construct | lowering |
+|---|---|
+| `static_cast<T>(x)`, `reinterpret_cast`, `const_cast` | a cast, like `(T)x` |
+| C++ references `T & r = e;`, `(float4 &)(x)` | a pointer at the ABI level |
+| `auto x = e;` | a declaration typed by its initialiser (llama.cpp's `CUDA_CHECK` is built on it) |
+| `{a, b, c}` initialisers | member by member into a struct local, a struct in memory, or a local array |
+| `__shared__ float a[8], b[8], c[8];` | one window per array |
+| `constexpr int n = 16/4; float x[n];` | the length folds through the constant table |
+| `sizeof(T)` | folded at the text level, so array lengths and constant expressions both fold |
+| `18446744073709551615` | a u64 literal reinterpreted as the same 64 bits |
+| `1.` | a float literal (the dot needs no trailing digit) |
+| `*p = v;`, `*p /= n;`, `p[i] *= k;` | a store through a computed address; the value's type picks the width |
+| `c += a == b;` | the compound right-hand side is parsed as a comparison |
+| `if (0 && 0) { … }` | folded away (this is how the CUDA headers' dead conversion branches disappeared) |
+| `std::is_same_v<A,B>` | folded at the text level, so `if constexpr` is an ordinary `if` |
+| `__ldg(&x)`, `__ldg(p + i)` | the load itself; the cache hint is not the answer, the pointer's element type is |
+| unary `*` (`*ptr`, `*(const int *)p`) | index 0 of the pointer |
+| `__reduce_add_sync` | `redux.sync.add.s32` |
+| `ggml_cuda_shfl_up`, `__shfl_up_sync` | `shfl.up.b32` |
+| `__restrict__`, stray `#` from stringification | dropped in the lexer |
+| host functions | skipped: nvcc's device pass never sees them |
+
+### The boundaries that remain (measured, not guessed)
+
+| file(s) | construct | why it is not lowered yet |
+|---|---|---|
+| `upscale.cu` | C++ **lambda** (`auto f = [](float x){…};`) | a lambda is a closure: it needs a callee value, and a call through one is an indirect call |
+| `unary.cu`, `getrows.cu`, `lightning-indexer.cu` | **indirect calls** through a function pointer | the ISA has no call instruction at all; a callee known only at run time cannot be inlined |
+| `cpy.cu` | **multi-dimensional `__shared__`** (`tile[2][N][N+1]`) | flattening needs an index chain the shared path does not build |
+| `allreduce.cu` | a local array whose length comes from a **kernel parameter** | the size is not known at compile time, and nvcc rejects the same code |
+| `conv2d.cu`, `convert.cu` | remaining `:` / `char2` member paths | one construct each, still being measured |
+
+This is why B1 is not ticked: a tick means zero limits, and five constructs are still named above.

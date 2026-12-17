@@ -415,6 +415,18 @@ fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
 /// are `.x/.y/.z/.w`, its layout is contiguous, and modelling it as an array gives the pointer element size for
 /// free. `float4` as a *local declaration* keeps its own lowering (four registers, 16-byte stride) and is handled
 /// before this table is consulted.
+/// The shape of a CUDA vector type name: element type, member count and element width in bytes.
+fn vec_dims(name: &str) -> Option<(FType, usize, usize)> {
+    let (el, n) = vector_shape(name)?;
+    let w = match el {
+        FType::U8 => 1,
+        FType::U16 => 2,
+        FType::U64 => 8,
+        _ => 4,
+    };
+    Some((el, n, w))
+}
+
 fn vector_shape(name: &str) -> Option<(FType, usize)> {
     let (base, n) = if let Some(b) = name.strip_suffix('4') {
         (b, 4)
@@ -454,6 +466,14 @@ fn seed_vector_types(t: &mut TypeTable) {
         ("float3", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32)]),
         ("dim3", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32)]),
         ("float4", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32), ("w", FType::F32)]),
+        ("char2", vec![("x", FType::U8), ("y", FType::U8)]),
+        ("char4", vec![("x", FType::U8), ("y", FType::U8), ("z", FType::U8), ("w", FType::U8)]),
+        ("short2", vec![("x", FType::U16), ("y", FType::U16)]),
+        ("short4", vec![("x", FType::U16), ("y", FType::U16), ("z", FType::U16), ("w", FType::U16)]),
+        ("uchar2", vec![("x", FType::U8), ("y", FType::U8)]),
+        ("uchar4", vec![("x", FType::U8), ("y", FType::U8), ("z", FType::U8), ("w", FType::U8)]),
+        ("ushort2", vec![("x", FType::U16), ("y", FType::U16)]),
+        ("half2", vec![("x", FType::U16), ("y", FType::U16)]),
         // `float4` IS seeded, and the declaration branch for it runs BEFORE the struct-local branch, so a `float4`
         // local keeps its own lowering (four registers, 16-byte stride) while a `float4 *` parameter, a cast to it
         // and a member access through it all resolve to a real 16-byte shape with x/y/z/w at 0/4/8/12.
@@ -1505,6 +1525,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // the type table resolves. The list used to be three hardcoded words.
         if matches!(s.as_str(), "int" | "unsigned" | "float" | "bool" | "size_t" | "int64_t" | "uint64_t"
             | "int32_t" | "uint32_t" | "char" | "long" | "short" | "double")
+            || vec_dims(&s).is_some()
             || resolve_type(&s, 0, &TypeTable::default()).is_some()
         {
             let ty_word = s.clone();
@@ -3610,6 +3631,14 @@ fn field_addr(c: &mut Ctx, e: &Expr) -> Result<(String, FType), String> {
             c.prog.body.push(Instr::AddPtr { base: baddr, off: scaled, dst: d.clone() });
             Ok((d, elem))
         }
+        // A member of an aggregate local that holds a pointer: `copy.src` used as a base.
+        Expr::UnionMember(name, m) => {
+            if let Some(r) = c.agg_regs.get(name).and_then(|mm| mm.get(m)).cloned() {
+                let ft = c.unions.get(name).and_then(|u| u.get(m).cloned()).unwrap_or(FType::Ptr);
+                return Ok((r, ft));
+            }
+            Err(format!("`{name}.{m}` is not a held member"))
+        }
         // A cast is a typed pointer: `(int4 *)(base + off)` knows both the address and the shape.
         Expr::Cast(b, ft) => {
             let (addr, _) = expr(c, b)?;
@@ -4427,6 +4456,20 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         // A name that is not a variable may still be a named constant: an enum value, or a `const int` local that
         // was folded at declaration. Without this fallback `o[0] = M::V;` said "unknown variable V" although the
         // constant was in the table the whole time.
+        Expr::Var(n) if n.contains('.') => {
+            // `copy.src` where the parser could not resolve the member at parse time: the base is an aggregate local
+            // and the member is one of its registers. Falls through to a normal lookup when that is not the case.
+            let (base, member) = n.split_once('.').unwrap_or((n.as_str(), ""));
+            if c.agg_regs.get(base).and_then(|m| m.get(member)).cloned().is_some() {
+                let r = c.agg_regs.get(base).and_then(|m| m.get(member)).cloned().unwrap();
+                let ty = c.unions.get(base).and_then(|u| u.get(member).cloned()).unwrap_or(FType::U32);
+                return Ok((r, if matches!(ty, FType::F32) { Ty::F32 } else { Ty::U32 }));
+            }
+            match c.var(n) {
+                Ok(v) => Ok(v),
+                Err(e) => c.const_of(n).ok_or(e),
+            }
+        }
         Expr::Var(n) => {
             // a constant (or register) reached through an inlined helper's rename prefix
             let bare_ok = |name: &str| -> Option<String> {
