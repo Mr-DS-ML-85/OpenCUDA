@@ -103,6 +103,23 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
         }
         if c.is_ascii_digit() {
             let s = i;
+            // Hexadecimal: `0x80000000` used to lex as Num(0) followed by the identifier `x80000000`, which
+            // surfaced as `expected ';', found Ident("x80000000")` in ggml's fp16 conversion.
+            if c == '0' && i + 1 < b.len() && (b[i + 1] == 'x' || b[i + 1] == 'X') {
+                i += 2;
+                let digits: String = b[i..].iter().take_while(|d| d.is_ascii_hexdigit()).collect();
+                i += digits.len();
+                while i < b.len() && matches!(b[i], 'u' | 'U' | 'l' | 'L') {
+                    i += 1;
+                }
+                // Parse as u64 and reinterpret: `0xff000000000000ff` does not fit in i64 but is an ordinary
+                // 64-bit constant (ggml's ksigns64 table is full of them).
+                let v = u64::from_str_radix(&digits, 16)
+                    .map(|v| v as i64)
+                    .map_err(|_| CuError { pos: s, msg: format!("bad hex literal `0x{digits}`") })?;
+                out.push((Tok::Num(v), s));
+                continue;
+            }
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == 'u' || b[i] == 'U') {
                 i += 1;
             }
@@ -133,6 +150,11 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
             if i < b.len() && (b[i] == 'f' || b[i] == 'F') {
                 is_float = true;
                 i += 1;
+            } else {
+                // integer suffixes: `1ll`, `5ul`, `7L`
+                while i < b.len() && matches!(b[i], 'l' | 'L' | 'u' | 'U') {
+                    i += 1;
+                }
             }
             let txt: String = b[s..i]
                 .iter()
@@ -179,6 +201,8 @@ enum Expr {
     Elem(Box<Expr>, Box<Expr>),
     /// `v.x` on a `float4` local. The lexer folds the dot into the identifier, so this arrives as one name.
     VecComp(String, usize),
+    /// `u.member` on a local aggregate: one register, reinterpreted per member.
+    UnionMember(String, String),
     Call(String, Vec<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
     Builtin(String),
@@ -202,6 +226,8 @@ enum Stmt {
     ExprStmt(Expr),
     /// `float4 v = a4[i];` - four f32 registers.
     DeclVec4(String, Option<Expr>),
+    /// `union { uint32_t as_bits; float as_value; } fp32;` - one register, reinterpreted per member.
+    DeclUnion(String, Vec<(String, FType)>),
     /// `__shared__ float s[N];` - a shared-memory array, declared in the module rather than allocated per thread.
     SharedDecl { name: String, ty: Ty, count: u32 },
     Decl(String, Option<Expr>),
@@ -247,6 +273,11 @@ struct P {
 }
 
 impl P {
+    /// The token under the cursor, as a value (used by the `++`/`--` lookahead).
+    fn peek0(&self) -> Tok {
+        self.peek().clone()
+    }
+
     fn peek(&self) -> &Tok {
         &self.t[self.i].0
     }
@@ -525,7 +556,18 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                     Some(FType::Ptr) | Some(FType::PtrStruct(_)) => Ty::U64,
                     Some(FType::Struct(_)) => return err(p.pos(), format!("a `{b}` parameter must be a pointer")),
                     Some(FType::Arr(..)) | None => {
-                        return err(p.pos(), format!("unsupported parameter type `{b}` with {n} '*'"))
+                        // Say what the table knows, so a missing typedef can be told apart from a type this
+                        // subset has no register class for.
+                        let alias = p.types.aliases.get(b).cloned();
+                        let known = if p.types.aliases.contains_key(b) {
+                            match &alias {
+                                Some(t) => format!(" (alias of `{t}`, which does not resolve)"),
+                                None => String::new(),
+                            }
+                        } else {
+                            format!(" (no typedef for `{b}`; {} aliases known)", p.types.aliases.len())
+                        };
+                        return err(p.pos(), format!("unsupported parameter type `{b}` with {n} '*'{known}"))
                     }
                 },
             };
@@ -587,6 +629,16 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
+    // Leading storage/qualifier words: `const uint32_t w = ...;`, `static const float k = ...;`. They change
+    // nothing about the value, and leaving them in place made the declaration look like an assignment to a
+    // variable called `const` ("expected '=', found Ident "uint32_t"").
+    while let Tok::Ident(w) = p.peek().clone() {
+        if matches!(w.as_str(), "const" | "volatile" | "static" | "register" | "constexpr" | "mutable") {
+            p.i += 1;
+        } else {
+            break;
+        }
+    }
     // block
     if p.peek() == &Tok::Punct('{') {
         p.i += 1;
@@ -596,6 +648,16 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         p.expect_punct('}')?;
         return Ok(Stmt::Block(v));
+    }
+    // prefix `++x;` / `--x;`
+    if matches!(p.peek(), Tok::Punct('+' | '-'))
+        && p.t.get(p.i + 1).map(|(t, _)| *t == p.peek0()).unwrap_or(false)
+    {
+        let op = if p.peek() == &Tok::Punct('+') { '+' } else { '-' };
+        p.i += 2;
+        let target = parse_expr(p)?;
+        p.expect_punct(';')?;
+        return Ok(Stmt::Assign(target.clone(), Expr::Bin(op, Box::new(target), Box::new(Expr::Num(1)))));
     }
     // for
     if let Tok::Ident(s) = p.peek().clone() {
@@ -734,7 +796,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         if s == "return" {
             p.i += 1;
-            let v = if p.peek() == &Tok::Punct(';') { None } else { Some(parse_arg(p)?) };
+            let v = if p.peek() == &Tok::Punct(';') { None } else { Some(parse_cmp(p)?) };
             p.expect_punct(';')?;
             return Ok(Stmt::Return(v));
         }
@@ -744,7 +806,6 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             ("goto", "`goto` is not in this subset"),
             ("struct", "`struct` is not in this subset"),
             ("typedef", "`typedef` is not in this subset"),
-            ("union", "`union` is not in this subset"),
             ("__shared__", "`__shared__` memory is not in this subset"),
             ("static", "`static` storage is not in this subset"),
             ("extern", "`extern` declarations are not in this subset"),
@@ -777,6 +838,14 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         if let Some((_, why)) = REFUSED_STMT.iter().find(|(k, _)| *k == s) {
             return err(p.pos(), format!("unsupported in this subset: `{s}` - {why}"));
         }
+        // `union { uint32_t as_bits; float as_value; } fp32;` - a local used for type punning, which is how the
+        // fp16/bf16 conversions in llama.cpp read one representation as another. The members share offset 0, so the
+        // local is ONE register and each member access reinterprets it.
+        if s == "union" || s == "struct" {
+            if let Some(decl) = parse_local_aggregate(p, s == "union")? {
+                return Ok(decl);
+            }
+        }
         // declaration: `float4 v = a4[i];` - the vector form is separate because it is four registers, not one.
         if s == "float4" {
             p.i += 1;
@@ -799,7 +868,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         {
             p.i += 1;
             let var = p.expect_ident()?;
-            let init = if p.eat_punct('=') { Some(parse_expr(p)?) } else { None };
+            let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
             p.expect_punct(';')?;
             return Ok(Stmt::Decl(var, init));
         }
@@ -822,6 +891,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             return Ok(Stmt::ExprStmt(lhs));
         }
     }
+    // postfix `x++;` / `x--;`
+    if matches!(p.peek(), Tok::Punct('+' | '-')) {
+        let op = if p.peek() == &Tok::Punct('+') { '+' } else { '-' };
+        if p.t.get(p.i + 1).map(|(t, _)| *t == Tok::Punct(op)).unwrap_or(false) {
+            p.i += 2;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(op, Box::new(lhs), Box::new(Expr::Num(1)))));
+        }
+    }
     for c in ['+', '-', '*', '/', '%'] {
         if p.peek() == &Tok::Punct(c)
             && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
@@ -832,16 +910,87 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(c, Box::new(lhs), Box::new(rhs))));
         }
     }
+    // `<<=` and `>>=` before the single-character forms, or `<<` would be taken as a shift expression.
+    for (a, b, op) in [('<', '<', 'S'), ('>', '>', 'R')] {
+        if p.peek() == &Tok::Punct(a)
+            && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct(b)).unwrap_or(false)
+            && p.t.get(p.i + 2).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
+        {
+            p.i += 3;
+            let rhs = parse_expr(p)?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(op, Box::new(lhs), Box::new(rhs))));
+        }
+    }
+    // `|=`, `&=`, `^=` - the bitset idiom in ggml-impl.h is `bitset[i >> SHR] |= 1u << (i & MASK)`.
+    for op in ['&', '|', '^'] {
+        if p.peek() == &Tok::Punct(op)
+            && !p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct(op)).unwrap_or(false)
+            && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
+        {
+            p.i += 2;
+            let rhs = parse_expr(p)?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(op, Box::new(lhs), Box::new(rhs))));
+        }
+    }
     p.expect_punct('=')?;
     // parse_arg, so that `x = (a > b) ? a : b;` and `ok = a != b;` parse: an assignment's right-hand side is a full
     // C expression, which includes comparisons and ternaries.
-    let rhs = parse_arg(p)?;
+    let rhs = parse_cmp(p)?;
     p.expect_punct(';')?;
     Ok(Stmt::Assign(lhs, rhs))
 }
 
 /// A call argument: an expression, optionally continuing into a comparison. `__ballot_sync(mask, pred < 16)` and
 /// `atomicAdd(n, 1)` must both parse, so the comparison is optional here rather than required as in `parse_cmp`.
+/// Parse `union [Tag] { members } name;` or `struct [Tag] { members } name;` as a LOCAL declaration.
+/// Returns Ok(None) without consuming anything when this is not that shape, so the caller can carry on.
+fn parse_local_aggregate(p: &mut P, is_union: bool) -> Result<Option<Stmt>, CuError> {
+    let save = p.i;
+    let _ = is_union;
+    p.i += 1; // `union` / `struct`
+    if let Tok::Ident(_) = p.peek().clone() {
+        p.i += 1; // optional tag
+    }
+    if p.peek() != &Tok::Punct('{') {
+        p.i = save;
+        return Ok(None);
+    }
+    p.i += 1;
+    let mut members: Vec<(String, FType)> = Vec::new();
+    while p.peek() != &Tok::Punct('}') && p.peek() != &Tok::Eof {
+        let mut toks: Vec<Tok> = Vec::new();
+        while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof && p.peek() != &Tok::Punct('}') {
+            toks.push(p.peek().clone());
+            p.i += 1;
+        }
+        if p.peek() == &Tok::Punct(';') { p.i += 1; }
+        if toks.is_empty() { continue; }
+        let consts = p.types.consts.clone();
+        let lookup = move |e: &Expr| fold_const(e, &consts);
+        for m in split_declarators(&toks, &p.types, &lookup) {
+            members.push(m);
+        }
+    }
+    if p.peek() == &Tok::Punct('}') { p.i += 1; }
+    let name = match p.peek().clone() {
+        Tok::Ident(n) => n,
+        _ => {
+            p.i = save;
+            return Ok(None);
+        }
+    };
+    p.i += 1;
+    if p.peek() != &Tok::Punct(';') {
+        p.i = save;
+        return Ok(None);
+    }
+    p.i += 1;
+    p.types.unions.insert(name.clone(), members.iter().cloned().collect());
+    Ok(Some(Stmt::DeclUnion(name, members)))
+}
+
 fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
     let l = parse_expr(p)?;
     // ternary, right-associative, lower precedence than any comparison
@@ -864,7 +1013,17 @@ fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
         _ => return Ok(l),
     };
     let r = parse_expr(p)?;
-    Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
+    let cmp = Expr::Bin(op, Box::new(l), Box::new(r));
+    // `a < b ? x : y` - the comparison binds tighter than `?:`, so the ternary takes the whole comparison as its
+    // condition. Checking only in the no-comparison path left `(two_w < cutoff ? a : b)` as an unparsed `?`.
+    if p.peek() == &Tok::Punct('?') {
+        p.i += 1;
+        let a = parse_arg(p)?;
+        p.expect_punct(':')?;
+        let b = parse_arg(p)?;
+        return Ok(Expr::Tern(Box::new(cmp), Box::new(a), Box::new(b)));
+    }
+    Ok(cmp)
 }
 
 /// Apply `[...]` and `->field` suffixes to any atom, so `(cast)[i]` and `(expr)->field` parse.
@@ -936,7 +1095,32 @@ impl Expr {
 fn parse_cmp(p: &mut P) -> Result<Expr, CuError> {
     // A condition is an expression with an OPTIONAL comparison on top: `if (!x)`, `if (p)`, `if (a == b)` are all
     // legal, and requiring the comparison operator rejected the first two.
-    parse_arg(p)
+    // `||` binds loosest, then `&&`, then the comparison - C's own order.
+    let mut l = parse_cmp1(p)?;
+    loop {
+        if p.peek() == &Tok::Punct('|')
+            && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('|')).unwrap_or(false)
+        {
+            p.i += 2;
+            let r = parse_cmp1(p)?;
+            l = Expr::Bin('O', Box::new(l), Box::new(r));
+            continue;
+        }
+        break;
+    }
+    Ok(l)
+}
+
+fn parse_cmp1(p: &mut P) -> Result<Expr, CuError> {
+    let mut l = parse_arg(p)?;
+    while p.peek() == &Tok::Punct('&')
+        && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('&')).unwrap_or(false)
+    {
+        p.i += 2;
+        let r = parse_arg(p)?;
+        l = Expr::Bin('A', Box::new(l), Box::new(r));
+    }
+    Ok(l)
 }
 
 fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
@@ -989,27 +1173,41 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
     }
     // Shifts, then & ^ | - C precedence, one tier each. These used to be named refusals; the ISA needed one
     // instruction each (shl.b32, shr.u32, and.b32, xor.b32) and now has them.
-    while p.peek() == &Tok::Punct('<') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('<')).unwrap_or(false) {
+    // Each loop stops before a compound `op=`, exactly as the multiplicative tier does: without the guard the `|`
+    // of `bitset[i] |= x` was taken as bitwise OR and the statement died on the following `=`.
+    while p.peek() == &Tok::Punct('<')
+        && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('<')).unwrap_or(false)
+        && p.t.get(p.i + 2).map(|(t, _)| t != &Tok::Punct('=')).unwrap_or(true)
+    {
         p.i += 2;
         let r = parse_term(p)?;
         l = Expr::Bin('S', Box::new(l), Box::new(r));      // shift left
     }
-    while p.peek() == &Tok::Punct('>') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false) {
+    while p.peek() == &Tok::Punct('>')
+        && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false)
+        && p.t.get(p.i + 2).map(|(t, _)| t != &Tok::Punct('=')).unwrap_or(true)
+    {
         p.i += 2;
         let r = parse_term(p)?;
         l = Expr::Bin('R', Box::new(l), Box::new(r));      // shift right
     }
-    while p.peek() == &Tok::Punct('&') {
+    while p.peek() == &Tok::Punct('&')
+        && p.t.get(p.i + 1).map(|(t, _)| t != &Tok::Punct('&') && t != &Tok::Punct('=')).unwrap_or(true)
+    {
         p.i += 1;
         let r = parse_term(p)?;
         l = Expr::Bin('&', Box::new(l), Box::new(r));
     }
-    while p.peek() == &Tok::Punct('^') {
+    while p.peek() == &Tok::Punct('^')
+        && p.t.get(p.i + 1).map(|(t, _)| t != &Tok::Punct('=')).unwrap_or(true)
+    {
         p.i += 1;
         let r = parse_term(p)?;
         l = Expr::Bin('^', Box::new(l), Box::new(r));
     }
-    while p.peek() == &Tok::Punct('|') {
+    while p.peek() == &Tok::Punct('|')
+        && p.t.get(p.i + 1).map(|(t, _)| t != &Tok::Punct('|') && t != &Tok::Punct('=')).unwrap_or(true)
+    {
         p.i += 1;
         let r = parse_term(p)?;
         l = Expr::Bin('|', Box::new(l), Box::new(r));
@@ -1033,6 +1231,12 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             // than silently producing a number that the ISA cannot build without a select.
             p.i += 1;
             Ok(Expr::Unary('!', Box::new(parse_atom(p)?)))
+        }
+        Tok::Punct('&') if p.t.get(p.i + 1).map(|(t, _)| t != &Tok::Punct('&')).unwrap_or(true) => {
+            // Address-of: `&x`. Only the address OF A LOCAL reaches codegen, and only through `memcpy` - see the
+            // lowering there. A general `&local` would need local memory, which the ISA does not have yet.
+            p.i += 1;
+            Ok(Expr::Unary('&', Box::new(parse_atom(p)?)))
         }
         Tok::Punct('~') => {
             // Bitwise NOT: parsed here, lowered in expr().
@@ -1108,8 +1312,13 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 p.expect_punct(')')?;
                 return Ok(Expr::Call(s, args));
             }
-            // `v.x` .. `v.w` on a float4 local. Checked before the builtin branch because the lexer produces one
-            // identifier for `name.component`.
+            // A member of a LOCAL aggregate: `fp32.as_bits`, `fp32.as_value`. One register holds the bytes and the
+            // member's type decides how they are read, so this is a node of its own, not a field offset.
+            if let Some((head, comp)) = s.rsplit_once('.') {
+                if p.types.unions.get(head).map(|m| m.contains_key(comp)).unwrap_or(false) {
+                    return Ok(Expr::UnionMember(head.to_string(), comp.to_string()));
+                }
+            }
             if let Some((head, comp)) = s.rsplit_once('.') {
                 let idx = match comp {
                     "x" => Some(0usize), "y" => Some(1), "z" => Some(2), "w" => Some(3),
@@ -1158,6 +1367,9 @@ struct Ctx {
     /// `float4 *` parameters, and `float4` locals (name -> the four f32 registers it occupies).
     vec4_ptrs: std::collections::BTreeSet<String>,
     vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
+    /// Local aggregates (unions/small structs) as one register, with their member types, so `u.as_value` and
+    /// `u.as_bits` read the same bytes as different types.
+    unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
     /// (break label, continue label) for each enclosing loop, innermost last.
     loops: Vec<(String, String)>,
     /// `__device__` helpers, inlined at their call sites.
@@ -1308,6 +1520,7 @@ fn rn(e: &Expr, pfx: &str) -> Expr {
         Expr::Var(n) => Expr::Var(format!("{pfx}{n}")),
         Expr::Index(n, i) => Expr::Index(format!("{pfx}{n}"), Box::new(rn(i, pfx))),
         Expr::VecComp(n, k) => Expr::VecComp(format!("{pfx}{n}"), *k),
+        Expr::UnionMember(n, m) => Expr::UnionMember(format!("{pfx}{n}"), m.clone()),
         Expr::Unary(o, x) => Expr::Unary(*o, Box::new(rn(x, pfx))),
         Expr::Arrow(b, f) => Expr::Arrow(Box::new(rn(b, pfx)), f.clone()),
         Expr::Elem(b, i) => Expr::Elem(Box::new(rn(b, pfx)), Box::new(rn(i, pfx))),
@@ -1365,11 +1578,13 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
         Stmt::Break => Stmt::Break,
         Stmt::Continue => Stmt::Continue,
         Stmt::Barrier => Stmt::Barrier,
+        Stmt::DeclUnion(n, m) => Stmt::DeclUnion(format!("{pfx}{n}"), m.clone()),
     }
 }
 
 fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     let mut c = Ctx {
+        unions: std::collections::BTreeMap::new(),
         prog: Program {
             arch: "sm_80".into(),
             entry: f.name.clone(),
@@ -1410,6 +1625,21 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
 
 fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
     match s {
+        // A local aggregate: ONE register holding its bytes, plus the member table so each access can pick a type.
+        // Every member is at offset 0 (a union) or in one register (a small struct), which is what the punning
+        // helpers in llama.cpp need; anything wider would need local memory and is refused by its own name later.
+        Stmt::DeclUnion(name, members) => {
+            let bytes: usize = members.iter().map(|(_, ft)| ft.size(&TypeTable::default())).max().unwrap_or(4);
+            if bytes > 8 {
+                return Err(format!("local aggregate `{name}` is {bytes} bytes: wider than one register pair"));
+            }
+            let ty = if bytes > 4 { Ty::U64 } else { Ty::U32 };
+            let r = c.fresh(ty, name);
+            c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
+            c.regs.insert(name.clone(), (r, ty));
+            c.unions.insert(name.clone(), members.iter().cloned().collect());
+            Ok(())
+        }
         Stmt::Block(v) => {
             for x in v {
                 stmt(c, x)?;
@@ -1481,6 +1711,35 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Assign(lhs, rhs) => {
+            // `fp32.as_bits = w;` - write the register that holds the aggregate. The right-hand side is evaluated
+            // first, then copied into the aggregate's register as raw bits when the types differ.
+            if let Expr::UnionMember(name, member) = lhs {
+                let want = c
+                    .unions
+                    .get(name)
+                    .and_then(|m| m.get(member).cloned())
+                    .ok_or(format!("`{name}` has no member `{member}`"))?;
+                let (rv, rt) = expr(c, rhs)?;
+                let (reg, cur) = c
+                    .regs
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("`{name}` is not a declared aggregate"))?;
+                let rv = if matches!(want, FType::F32) == (rt == Ty::F32) {
+                    rv
+                } else {
+                    let d = c.fresh(cur, "pun");
+                    c.prog.body.push(Instr::MovBits { dst: d.clone(), src: rv });
+                    d
+                };
+                if rv != reg {
+                    match cur {
+                        Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: reg, src: rv }),
+                        _ => c.prog.body.push(Instr::MovU32 { dst: reg, src: rv }),
+                    }
+                }
+                return Ok(());
+            }
             // A float4 TARGET is handled before the right-hand side is evaluated: a vector value has no
             // single register, so `expr(rhs)` cannot produce it. The first version of this put the vector
             // case inside the match below, which runs after the evaluation, and `var = v;` failed with
@@ -1925,6 +2184,30 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             let (addr, ft) = field_addr(c, e)?;
             load_field(c, addr, &ft)
         }
+        Expr::UnionMember(name, member) => {
+            let ft = c
+                .unions
+                .get(name)
+                .and_then(|m| m.get(member).cloned())
+                .ok_or(format!("`{name}` has no member `{member}`"))?;
+            let (reg, cur) = c
+                .regs
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("`{name}` is not a declared aggregate"))?;
+            let want_f = matches!(ft, FType::F32);
+            if want_f && cur != Ty::F32 {
+                let d = c.fresh(Ty::F32, "pun");
+                c.prog.body.push(Instr::MovBits { dst: d.clone(), src: reg });
+                return Ok((d, Ty::F32));
+            }
+            if !want_f && cur == Ty::F32 {
+                let d = c.fresh(Ty::U32, "pun");
+                c.prog.body.push(Instr::MovBits { dst: d.clone(), src: reg });
+                return Ok((d, Ty::U32));
+            }
+            Ok((reg, if want_f { Ty::F32 } else { cur }))
+        }
         Expr::VecComp(name, k) => match c.vec4_locals.get(name).cloned() {
             Some(regs) => Ok((regs[*k].clone(), Ty::F32)),
             None => Err(format!("`{name}` is not a float4 value")),
@@ -2026,6 +2309,52 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let dst = c.fresh(Ty::U32, "shfl");
                 c.prog.body.push(Instr::ShflDown { src, delta, dst: dst.clone() });
                 Ok((dst, Ty::U32))
+            }
+            // `memcpy(&dst, &src, sizeof(T))` on two locals: a bit copy, which is exactly what it means and what
+            // `mov.b32` does. This is how ggml reinterprets bits without a union. Anything else - a pointer target,
+            // a size beyond one register pair - is refused by name rather than approximated.
+            "memcpy" | "__builtin_memcpy" => {
+                if args.len() != 3 {
+                    return Err("memcpy takes (dst, src, size)".into());
+                }
+                let (dst_name, src_name) = match (&args[0], &args[1]) {
+                    (Expr::Unary('&', a), Expr::Unary('&', b)) => match (&**a, &**b) {
+                        (Expr::Var(x), Expr::Var(y)) => (x.clone(), y.clone()),
+                        _ => return Err("memcpy: only `&local` targets are supported".into()),
+                    },
+                    _ => return Err("memcpy: only `memcpy(&a, &b, size)` is supported".into()),
+                };
+                let bytes = match &args[2] {
+                    Expr::Call(n, _) if n == "sizeof" => None,
+                    e => fold_const(e, &std::collections::BTreeMap::new()),
+                };
+                let (dreg, dty) = c
+                    .regs
+                    .get(&dst_name)
+                    .cloned()
+                    .ok_or_else(|| format!("memcpy: `{dst_name}` is not a local"))?;
+                let (sreg, sty) = c
+                    .regs
+                    .get(&src_name)
+                    .cloned()
+                    .ok_or_else(|| format!("memcpy: `{src_name}` is not a local"))?;
+                if let Some(n) = bytes {
+                    if n > 8 {
+                        return Err(format!("memcpy of {n} bytes between locals is wider than one register pair"));
+                    }
+                }
+                if dty == Ty::F32 || sty == Ty::F32 {
+                    // moving between register classes: a bit copy, not a conversion
+                    let d = if dty == Ty::F32 { dreg.clone() } else { c.fresh(Ty::F32, "cpy") };
+                    c.prog.body.push(Instr::MovBits { dst: d.clone(), src: sreg });
+                    let back = if dty == Ty::F32 { d } else { c.fresh(Ty::U32, "cpy") };
+                    if back != dreg {
+                        c.prog.body.push(Instr::MovBits { dst: dreg, src: back });
+                    }
+                } else {
+                    c.prog.body.push(Instr::MovU32 { dst: dreg, src: sreg });
+                }
+                Ok((c.fresh(Ty::U32, "void"), Ty::U32))
             }
             // The float maths every kernel uses. expf/logf are built from the base-2 forms, which is what CUDA
             // does: expf(x) = ex2(x*log2 e), logf(x) = lg2(x)*ln2.
@@ -2221,7 +2550,9 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 }
                 // A comparison used as a VALUE is 0 or 1 in C: `return t->view_src != NULL;`. It lowers through
                 // the same predicate code the branches use, then a select turns the predicate into an integer.
-                '<' | '>' | 'L' | 'G' | 'E' | 'N' => {
+                // 'A'/'O' join this arm: `return a && b;` is 0 or 1 in C, and cmp() already knows how to
+                // build the predicate for them.
+                '<' | '>' | 'L' | 'G' | 'E' | 'N' | 'A' | 'O' => {
                     let (p, inv) = cmp(c, e)?;
                     let one = c.fresh(Ty::U32, "one");
                     c.prog.body.push(Instr::SetImm { dst: one.clone(), imm: 1 });
@@ -2239,6 +2570,23 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
 }
 
 fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
+    // `a && b` and `a || b`: combine the two predicates with one instruction each. The operands are already
+    // predicates, so no zero-test is needed, unlike a plain value.
+    if let Expr::Bin(op @ ('A' | 'O'), a, b) = e {
+        let (pa, ia) = cmp(c, a)?;
+        let (pb, ib) = cmp(c, b)?;
+        let pa = if ia { let n = c.fresh_pred(); c.prog.body.push(Instr::NotPred { src: pa, dst: n.clone() }); n } else { pa };
+        let pb = if ib { let n = c.fresh_pred(); c.prog.body.push(Instr::NotPred { src: pb, dst: n.clone() }); n } else { pb };
+        let p = c.fresh_pred();
+        let p = if *op == 'A' {
+            c.prog.body.push(Instr::AndPred { a: pa, b: pb, p: p.clone() });
+            p
+        } else {
+            c.prog.body.push(Instr::OrPred { a: pa, b: pb, p: p.clone() });
+            p
+        };
+        return Ok((p, false));
+    }
     // `!x` in a condition: the predicate of `x` with its sense inverted. The second return value is the "already
     // inverted" flag the branch emitters understand, so negation costs no extra instruction.
     if let Expr::Unary('!', x) = e {
@@ -2523,9 +2871,28 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
     ] {
         defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
     }
+    // `<stdint.h>` is a system header this frontend drops, and its constant macros are used directly in llama.cpp
+    // code (`w & UINT32_C(0x80000000)`). Each is the identity on its argument, which is exactly what it means.
+    for n in ["INT8_C", "INT16_C", "INT32_C", "INT64_C", "UINT8_C", "UINT16_C", "UINT32_C", "UINT64_C"] {
+        defines.insert(n.to_string(), Macro { params: Some(vec!["x".to_string()]), body: "x".to_string() });
+    }
+    for (n, v) in [
+        ("INT8_MAX", "127i64"), ("INT8_MIN", "(-128)"),
+        ("INT16_MAX", "32767"), ("INT16_MIN", "(-32768)"),
+        ("INT32_MAX", "2147483647"), ("INT32_MIN", "(-2147483647 - 1)"),
+        ("UINT32_MAX", "4294967295"), ("UINT16_MAX", "65535"), ("UINT8_MAX", "255"),
+        ("SIZE_MAX", "18446744073709551615"),
+    ] {
+        defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
+    }
     let pre = preprocess(src, dirs, base, 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
     let (expanded, template_notes) = expand_templates_notes(&pre).map_err(|e| snippet(&pre, &e.to_string()))?;
     report.extend(template_notes);
+    // OC_CU_DUMP=<path> writes the preprocessed text, which is the text every byte offset in an error refers to.
+    // Without it a position in a 100 kB expansion cannot be traced to the line that caused it.
+    if let Some(path) = std::env::var_os("OC_CU_DUMP") {
+        let _ = std::fs::write(&path, &expanded);
+    }
     let (helpers, kernel, table) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
     let mut prog = lower(&kernel, &helpers, &table)?;
     prog.notes = report;
@@ -3065,6 +3432,84 @@ fn pp_eval_int(s: &str) -> Option<i64> {
 }
 
 /// Run the preprocessor. `dirs` are the `-I` directories; `base` is the directory of the source itself.
+/// Is this file NVIDIA's own code? Two kinds of evidence, and a FILE NAME IS NOT ONE OF THEM: llama.cpp ships its
+/// own `ggml-cuda/vendors/cuda.h`, which is llama.cpp code that merely includes a vendor header. Refusing that by
+/// name would be the frontend refusing its own project.
+///
+///   1. the path is inside a vendor installation (`/usr/local/cuda`, `/opt/cuda`, an `nvidia` directory), or
+///   2. the file says so itself: NVIDIA's copyright line, or the vendor's private macro prefix.
+fn vendor_dir(p: &std::path::Path) -> Option<String> {
+    let lower = p.to_string_lossy().to_lowercase();
+    for dir in ["/usr/local/cuda", "/opt/cuda", "/usr/include/nvidia", "/usr/local/nvidia", "cuda/targets"] {
+        if lower.contains(dir) {
+            return Some(format!("it lives under `{dir}`"));
+        }
+    }
+    None
+}
+
+/// The vendor's own ownership marks. Every NVIDIA header this could reach begins with one of these.
+fn nvidia_source(text: &str) -> Option<String> {
+    let head: String = text.chars().take(4096).collect::<String>().to_lowercase();
+    for mark in [
+        "nvidia corporation",
+        "(c) nvidia",
+        "copyright 1993-20",
+        "copyright (c) 20",
+    ] {
+        if mark.starts_with("copyright") {
+            // the generic form only counts when the same header also names NVIDIA
+            if head.contains(mark) && head.contains("nvidia") {
+                return Some("it carries NVIDIA's copyright line".into());
+            }
+        } else if head.contains(mark) {
+            return Some(format!("it carries the marker `{mark}`"));
+        }
+    }
+    if head.contains("#error this file is for cuda") || head.contains("__nv_") {
+        return Some("it is NVIDIA's CUDA C++ surface (`__nv_` macros)".into());
+    }
+    None
+}
+
+/// Cut a preprocessor directive at its comment, respecting string and character literals.
+fn strip_directive_comment(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                out.push(c as char);
+                if c == b'\\' && i + 1 < b.len() {
+                    out.push(b[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                    out.push(c as char);
+                } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    break;
+                } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    break;
+                } else {
+                    out.push(c as char);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn preprocess(
     src: &str,
     dirs: &[String],
@@ -3134,6 +3579,22 @@ fn preprocess_inner(
                     }
                     match found {
                         Some(p) => {
+                            // NOT A SINGLE PIECE OF NVIDIA CODE OR HEADER. A quoted include can only resolve
+                            // against the source's own directory and the -I list, but nothing stopped that list
+                            // from naming the vendor tree (`-I/usr/local/cuda/include`), which would read
+                            // `cuda_fp16.h` and friends into this frontend and make it a derivative of them.
+                            // So the resolution is checked BEFORE the file is opened, and a vendor header is a
+                            // refusal with a name, not a note.
+                            if let Some(why) = vendor_dir(&p) {
+                                return Err(CuError {
+                                    pos: 0,
+                                    msg: format!(
+                                        "refused include {}: {why}. This frontend reads no NVIDIA code or headers; \
+                                         write the construct from the specification instead.",
+                                        p.display()
+                                    ),
+                                });
+                            }
                             // `#pragma once` is honoured by skipping a file already included. Without this the
                             // include graph of a real project recurses until the depth guard stops it - 3 of 40
                             // files died that way, and the guard was reporting our own missing feature.
@@ -3143,6 +3604,18 @@ fn preprocess_inner(
                             }
                             let text = std::fs::read_to_string(&p)
                                 .map_err(|e| CuError { pos: 0, msg: format!("reading {}: {e}", p.display()) })?;
+                            // Identity, not file name: a header NVIDIA wrote is refused even if it sits beside the
+                            // project, and llama.cpp's own `vendors/cuda.h` is not refused for its name.
+                            if let Some(why) = nvidia_source(&text) {
+                                return Err(CuError {
+                                    pos: 0,
+                                    msg: format!(
+                                        "refused include {}: {why}. This frontend reads no NVIDIA code or headers; \
+                                         write the construct from the specification instead.",
+                                        p.display()
+                                    ),
+                                });
+                            }
                             if text.lines().take(12).any(|l| l.trim() == "#pragma once") {
                                 once.insert(key.to_string_lossy().to_string());
                             }
@@ -3155,6 +3628,11 @@ fn preprocess_inner(
             }
             "define" => {
                 if !active(&cond) { continue; }
+                // A macro body ends at a comment. `#define BITSET_SHR 5 // log2(...)` is a body of `5`; keeping the
+                // comment made the expansion comment out the rest of the line that used it, so the statement lost
+                // its `;` and the file stopped with "expected ';', found '}'" far from the real cause.
+                let rest = strip_directive_comment(rest);
+                let rest = rest.as_str();
                 let r = rest.trim_start();
                 let end = r.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(r.len());
                 let (name, tail) = (r[..end].to_string(), &r[end..]);
@@ -3268,6 +3746,8 @@ struct TypeTable {
     consts: std::collections::BTreeMap<String, i64>,
     /// enum tags: by value an enum is a 32-bit integer, but the NAME has to resolve.
     enums: std::collections::BTreeSet<String>,
+    /// Local aggregates by variable name, with their member types.
+    unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
 }
 
 impl FType {
@@ -3329,7 +3809,11 @@ fn resolve_type(spelling: &str, ptr: usize, t: &TypeTable) -> Option<FType> {
             Some(FType::U32)
         }
         "int64_t" | "uint64_t" | "size_t" | "long" | "unsigned long" | "long long" | "unsigned long long"
-        | "ssize_t" | "double" | "long int" | "unsigned long int" => Some(FType::U64),
+        | "ssize_t" | "double" | "long int" | "unsigned long int"
+        // pointer-sized integers: the alignment idiom `(size_t)(uintptr_t)p >> 4` needs both to resolve, and
+        // `intptr_t` is the same width as a pointer
+        | "uintptr_t" | "intptr_t" | "ptrdiff_t" | "intmax_t" | "uintmax_t" => Some(FType::U64),
+        "int16_t" | "uint16_t" | "short int" | "unsigned short int" => Some(FType::U32),
         _ => None,
     };
     match ptr {
@@ -3547,11 +4031,15 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
         // plain `typedef <base> Alias;`
     }
 
-    // tag name (optional)
+    // Tag name, only when this really is `struct X` / `union X` / `enum X`. Without the gate, `typedef uint16_t
+    // f16_t;` consumed `uint16_t` as the tag and then saw a one-word remainder, so EVERY single-word typedef was
+    // dropped in silence - which is why `ggml_fp16_t` was unknown after including ggml.h.
     let mut tag = String::new();
-    if let Tok::Ident(n) = p.peek().clone() {
-        tag = n.clone();
-        p.i += 1;
+    if kind.is_some() {
+        if let Tok::Ident(n) = p.peek().clone() {
+            tag = n.clone();
+            p.i += 1;
+        }
     }
 
     // ---- enum ----
@@ -3642,15 +4130,23 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
 
             // layout
             let name = if !tag.is_empty() { tag.clone() } else { body_alias.clone().unwrap_or_default() };
+            let is_union = matches!(kind.as_deref(), Some("union"));
             let mut cur = 0usize;
             let mut align = 1usize;
             let mut fields = Vec::new();
             for (fname, ft) in &members {
                 let a = ft.align(t);
                 if a > align { align = a; }
-                cur = align_up(cur, a);
-                fields.push((fname.clone(), ft.clone(), cur));
-                cur += ft.size(t);
+                if is_union {
+                    // Every member of a union starts at offset 0 and the size is the largest member: that is what
+                    // makes `u.u32` and `u.f32` the same four bytes, which is the whole point of the idiom.
+                    fields.push((fname.clone(), ft.clone(), 0));
+                    if ft.size(t) > cur { cur = ft.size(t); }
+                } else {
+                    cur = align_up(cur, a);
+                    fields.push((fname.clone(), ft.clone(), cur));
+                    cur += ft.size(t);
+                }
             }
             let size = align_up(cur, align);
             if !name.is_empty() {

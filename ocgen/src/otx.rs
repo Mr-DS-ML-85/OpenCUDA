@@ -151,6 +151,12 @@ pub enum Instr {
     /// `selp.b32 d, a, b, p` - select, which is how a predicate becomes the 0/1 value C gives a comparison used
     /// as an expression (`return a != b;`).
     SelpU32 { a: String, b: String, p: String, dst: String },
+    /// `and.pred` / `or.pred`: how `a && b` and `a || b` combine two predicates without a branch.
+    AndPred { a: String, b: String, p: String },
+    OrPred { a: String, b: String, p: String },
+    NotPred { src: String, dst: String },
+    /// `mov.b32` - a pure bit copy between register classes. This is how a union member is read as the other type.
+    MovBits { dst: String, src: String },
     SqrtF32 { src: String, dst: String },
     /// Base-2 exponential and logarithm. `expf` and `logf` are built from them, which is what CUDA's own
     /// implementations do: expf(x) = ex2(x*log2(e)), logf(x) = lg2(x)*ln(2).
@@ -430,6 +436,10 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "sqrt.rn.f32" => { need(1)?; Instr::SqrtF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "ex2.approx.f32" => { need(1)?; Instr::Ex2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "lg2.approx.f32" => { need(1)?; Instr::Lg2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "and.pred" => { need(2)?; Instr::AndPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "mov.b32" => { need(1)?; Instr::MovBits { dst: dst(&rhs)?, src: args[0].clone() } }
+            "not.pred" => { need(1)?; Instr::NotPred { src: args[0].clone(), dst: dst(&rhs)? } }
+            "or.pred" => { need(2)?; Instr::OrPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
             "selp.b32" => { need(3)?; Instr::SelpU32 { a: args[0].clone(), b: args[1].clone(), p: args[2].clone(), dst: dst(&rhs)? } }
             "not.b32" => { need(1)?; Instr::NotU32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "xor.b32" => { need(2)?; Instr::XorU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
@@ -764,6 +774,10 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::SqrtF32 { src, dst } => s.push_str(&format!("\tsqrt.rn.f32\t{}, {};\n", r(dst), r(src))),
             Instr::Ex2F32 { src, dst } => s.push_str(&format!("\tex2.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::Lg2F32 { src, dst } => s.push_str(&format!("\tlg2.approx.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::AndPred { a, b, p } => s.push_str(&format!("\tand.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
+            Instr::MovBits { dst, src } => s.push_str(&format!("\tmov.b32\t{}, {};\n", r(dst), r(src))),
+            Instr::NotPred { src, dst } => s.push_str(&format!("\tnot.pred\t{}, {};\n", pr(dst), pr(src))),
+            Instr::OrPred { a, b, p } => s.push_str(&format!("\tor.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
             Instr::SelpU32 { a, b, p, dst } => {
                 s.push_str(&format!("\tselp.b32\t{}, {}, {}, {};\n", r(dst), r(a), r(b), pr(p)));
             }
@@ -1206,6 +1220,10 @@ pub fn to_otx(p: &Program) -> String {
             Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
             Instr::NotU32 { src, dst } => format!("not.b32 {} -> {}", src, dst),
             Instr::SelpU32 { a, b, p, dst } => format!("selp.b32 {}, {}, {} -> {}", a, b, p, dst),
+            Instr::AndPred { a, b, p } => format!("and.pred {}, {} -> {}", a, b, p),
+            Instr::OrPred { a, b, p } => format!("or.pred {}, {} -> {}", a, b, p),
+            Instr::NotPred { src, dst } => format!("not.pred {} -> {}", src, dst),
+            Instr::MovBits { dst, src } => format!("mov.b32 {} <- {}", dst, src),
             Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
             Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),
             Instr::Lg2F32 { src, dst } => format!("lg2.approx.f32 {} -> {}", src, dst),
