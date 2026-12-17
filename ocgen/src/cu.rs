@@ -662,6 +662,25 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
     if kind == FnKind::Kernel && ret.is_some() {
         return err(p.pos(), "a __global__ kernel returns void");
     }
+    // `__launch_bounds__(256)` sits BETWEEN the return type and the function name, so reading the name first took
+    // `__launch_bounds__` as the name and `256` as the first parameter - "expected a parameter type". Skip it here.
+    while let Tok::Ident(w) = p.peek().clone() {
+        if w == "__launch_bounds__" {
+            p.i += 1;
+            if p.peek() == &Tok::Punct('(') {
+                let mut depth = 0;
+                while p.peek() != &Tok::Eof {
+                    match p.peek() {
+                        Tok::Punct('(') => { depth += 1; p.i += 1; }
+                        Tok::Punct(')') => { depth -= 1; p.i += 1; if depth == 0 { break; } }
+                        _ => p.i += 1,
+                    }
+                }
+            }
+            continue;
+        }
+        break;
+    }
     let name = p.expect_ident()?;
     p.expect_punct('(')?;
 
@@ -1050,6 +1069,30 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             ("static", "`static` storage is not in this subset"),
             ("extern", "`extern` declarations are not in this subset"),
         ];
+        // `extern __shared__ float s[];` - DYNAMIC shared memory. The length is chosen at launch, so it is not
+        // needed to address the array: the address is the shared window plus the index, exactly as for a static
+        // array. Declaring it with length 0 marks it dynamic and adds no bytes to the module's shared block.
+        if s == "extern"
+            && p.t.get(p.i + 1).map(|(t, _)| matches!(t, Tok::Ident(w) if w == "__shared__")).unwrap_or(false)
+        {
+            p.i += 2;
+            let base = p.expect_ident()?;
+            let ty = match base.as_str() {
+                "float" => Ty::F32,
+                "int" | "unsigned" | "uint32_t" => Ty::U32,
+                other => return err(p.pos(), format!("unsupported in this subset: `extern __shared__ {other}`")),
+            };
+            let name = p.expect_ident()?;
+            p.expect_punct('[')?;
+            if p.peek() != &Tok::Punct(']') {
+                while p.peek() != &Tok::Punct(']') && p.peek() != &Tok::Eof {
+                    p.i += 1;
+                }
+            }
+            p.expect_punct(']')?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::SharedDecl { name, ty, count: 0 });
+        }
         if s == "__shared__" {
             p.i += 1;
             let base = p.expect_ident()?;                       // float | int | unsigned
@@ -1232,6 +1275,20 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                 return Ok(Stmt::DeclArray(var, ty, n));
             }
             let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+            // `int64_t a = 1, b = 2;` - a declaration list. Each name after a comma is another variable of the same
+            // type; returning only the first silently dropped the rest, which then read as undeclared.
+            if p.peek() == &Tok::Punct(',') {
+                let ty_word = s.clone();
+                let mut out = vec![Stmt::Decl(var.clone(), init.clone())];
+                while p.eat_punct(',') {
+                    let more = p.expect_ident()?;
+                    let mi = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+                    out.push(Stmt::Decl(more, mi));
+                }
+                p.expect_punct(';')?;
+                let _ = ty_word;
+                return Ok(Stmt::Block(out));
+            }
             p.expect_punct(';')?;
             if saw_const {
                 if let Some(e) = &init {
@@ -1364,6 +1421,17 @@ fn parse_local_aggregate(p: &mut P, is_union: bool) -> Result<Option<Stmt>, CuEr
 
 fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
     let l = parse_expr(p)?;
+    // `f(a && b)` with no comparison at all
+    if p.peek() == &Tok::Punct('&') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('&')).unwrap_or(false) {
+        p.i += 2;
+        let rhs = parse_arg(p)?;
+        return Ok(Expr::Bin('A', Box::new(l), Box::new(rhs)));
+    }
+    if p.peek() == &Tok::Punct('|') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('|')).unwrap_or(false) {
+        p.i += 2;
+        let rhs = parse_arg(p)?;
+        return Ok(Expr::Bin('O', Box::new(l), Box::new(rhs)));
+    }
     // ternary, right-associative, lower precedence than any comparison
     if p.peek() == &Tok::Punct('?') {
         p.i += 1;
@@ -1384,7 +1452,23 @@ fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
         _ => return Ok(l),
     };
     let r = parse_expr(p)?;
-    let cmp = Expr::Bin(op, Box::new(l), Box::new(r));
+    let mut cmp = Expr::Bin(op, Box::new(l), Box::new(r));
+    // `f(a < b && c)` - a call argument can contain a logical operator, and `parse_expr` stops at the comparison.
+    loop {
+        if p.peek() == &Tok::Punct('&') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('&')).unwrap_or(false) {
+            p.i += 2;
+            let rhs = parse_arg(p)?;
+            cmp = Expr::Bin('A', Box::new(cmp), Box::new(rhs));
+            continue;
+        }
+        if p.peek() == &Tok::Punct('|') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('|')).unwrap_or(false) {
+            p.i += 2;
+            let rhs = parse_arg(p)?;
+            cmp = Expr::Bin('O', Box::new(cmp), Box::new(rhs));
+            continue;
+        }
+        break;
+    }
     // `a < b ? x : y` - the comparison binds tighter than `?:`, so the ternary takes the whole comparison as its
     // condition. Checking only in the no-comparison path left `(two_w < cutoff ? a : b)` as an unparsed `?`.
     if p.peek() == &Tok::Punct('?') {
@@ -1678,6 +1762,7 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 let mut j = p.i;
                 let mut depth = 0i32;
                 let mut ok = false;
+                let mut arg_words: Vec<String> = Vec::new();
                 while j < p.t.len() {
                     match &p.t[j].0 {
                         Tok::Punct('<') => { depth += 1; j += 1; }
@@ -1695,11 +1780,23 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                             }
                         }
                         Tok::Punct(';') | Tok::Eof => break,
+                        Tok::Punct(',') if depth == 1 => j += 1,   // only the FIRST argument matters here
+                        Tok::Ident(w) if depth == 1 => { arg_words.push(w.clone()); j += 1; }
                         _ => j += 1,
                     }
                 }
                 if ok {
                     p.i = j;
+                }
+                // `ggml_cuda_cast<float>(x)` names its destination type in the template argument. Keeping it makes
+                // the call a real cast; dropping it would erase a conversion, which is silent wrongness.
+                if ok && s == "ggml_cuda_cast" && p.peek() == &Tok::Punct('(') {
+                    p.i += 1;
+                    let inner = parse_arg(p)?;
+                    p.expect_punct(')')?;
+                    let spelling = arg_words.join(" ");
+                    let ft = resolve_type(&spelling, 0, &p.types.clone()).unwrap_or(FType::U32);
+                    return Ok(Expr::Cast(Box::new(inner), ft));
                 }
             }
             // `X::name(...)` and `X<T,...>::name(...)`: a qualified name. Our helpers are inlined with their types
