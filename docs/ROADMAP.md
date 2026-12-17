@@ -232,6 +232,17 @@ guess. It established three encodings on the way — `0x7919` is a conditional b
 well. On the kernel walked, the guard chain is instructions 1, 13, 15, 34 and instruction 36 is itself a branch, so
 instructions 0–36 are the whole fast path and it does no work. Getting further needs a kernel whose guards test
 pointers and sizes we can satisfy, rather than descriptor fields we cannot.
+
+**Population measurement of the control-transfer families** (181 656 instructions, all cubins): `0x09` (2 216×) and
+`0x89` (1 603×) carry a non-zero third word in **100 %** of occurrences and have only **18** and **16 distinct
+targets**, while `0x79` (14 249×) has 78 — the shape of unconditional versus conditional branches to small join
+sets. `0x7918` padding accounts for **1 180** of the `0x79` occurrences, and branches sit uniformly through a
+section (median 52 %), so they are loops and joins, not epilogues.
+
+**Negative with its mechanism:** our own module cannot yet test a *conditional* branch. Built as
+`[branch][0xFF…][terminator]` and swept over eight offsets, every run answered `715`: no offset skipped the bad
+word, because at kernel entry no predicate exists to make a predicated branch fire. The prerequisite is a compare
+instruction, not a cleverer test.
 Gate: `tests/sass80_encode_test.sh` — a 2-instruction kernel (`MOV`-equivalent + `EXIT`) that writes a known
 value to a buffer, run on the 4060, read back correct, encoded entirely by us.
 

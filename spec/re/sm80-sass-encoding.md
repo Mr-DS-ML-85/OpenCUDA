@@ -297,3 +297,40 @@ which is a different piece of work from neutralising a branch.
 
 Recorded as a negative with its mechanism, because it narrows the next step: the next observation kernel must be
 one whose guards test *pointers and sizes we can satisfy*, not descriptor magic.
+
+## The control-transfer families, measured over 181 656 instructions
+
+A population count over every `.text` section in all extracted cubins, looking at the four opcodes that behaved
+like control transfers in the behaviour probe. "Third word" is bits 64–95, the field that carries an offset.
+
+| opcode | occurrences | share | third word zero | distinct non-zero values | reading |
+|---|---:|---:|---:|---:|---|
+| `0x09` | 2 216 | 1.22 % | **0 of 2 216** | **18** | always carries a target; very few distinct targets |
+| `0x79` | 14 249 | 7.84 % | 1 180 (the padding word) | 78 | carries a target except when it is `0x7918` padding |
+| `0x89` | 1 603 | 0.88 % | 0 of 1 603 | **16** | always carries a target; few distinct targets |
+| `0xb9` | 494 | 0.27 % | 3 of 494 | 10 | same shape, rare |
+
+Three findings, and each one corrects something this project had written down:
+
+1. **The offset field is the third word for the whole family**, not a quirk of `0x7919`. `0x09`, `0x79`, `0x89`
+   and `0xb9` all carry a 32-bit value there, and for `0x09`/`0x89` it is non-zero in **100 %** of occurrences.
+2. **`0x7918` is padding and it is not rare**: 1 180 occurrences have a zero third word and the same control word,
+   which is the word that safely replaces a guard (measured earlier). Padding is a large fraction of what a naive
+   opcode census would call "a branch".
+3. **A branch is not an end-of-kernel construct.** The positions are spread across the section (median at 52 % of
+   the way through, only 9–13 % of them in the last tenth), so these are loops and joins, not epilogues. My earlier
+   reading of `0x094d` as "the branch to the epilogue" was wrong, and the population is what shows it.
+
+The distinct-target counts are the interesting number: **18 targets for 2 216 `0x09` branches** is what an
+unconditional branch to a small set of join points looks like, while **78 targets for 13 069 real `0x79` branches**
+is what a conditional branch looks like. That is a hypothesis with a shape, not a proof, and it is testable: an
+unconditional branch should be skippable in a module of ours regardless of predicate state, while a conditional one
+should not be.
+
+### A negative with its mechanism: our own module cannot test a conditional branch yet
+
+Built as `[branch with offset O] [0xFF…FF] [terminator]` and swept `O` over 0, 1, 2, 4, 16, 32, 0x100, 0x2100 for
+both `0x7919` and `0x094d`: **every run answered `715`**, meaning no offset skipped the bad word. The branch was
+never taken. At kernel entry no predicate has been established, so a predicated branch cannot be exercised this way
+— the test needs a preceding instruction that sets the predicate, which means encoding a compare first. Recorded
+because it names the prerequisite rather than leaving "it did not work" as the result.

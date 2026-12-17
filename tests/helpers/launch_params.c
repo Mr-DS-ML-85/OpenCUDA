@@ -76,7 +76,15 @@ int main(int argc, char** argv) {
     static unsigned long long params[128];
     void* args[1] = { params };
     unsigned bs = 32, shm = 0, bufbytes = 0;
-    int nullargs = 0, argidx = 0, ptrfill = 1;
+    /* explicit per-slot overrides are applied after the buffer fill, just before the launch */
+    int nullargs = 0, ptrfill = 1;
+    /* Per-slot overrides, applied after the buffer fill and just before the launch. A kernel whose parameter is a
+     * LENGTH must not receive a device address there: filling every slot with the buffer (the default with --buf)
+     * makes it loop over an enormous range and fault - which is what happened before this existed. */
+    static int argset[128];
+    static unsigned long long argsval[128];
+    static char argsref[128][8];        /* "@buf" / "@buf2" / "" - resolved once the buffers exist */
+    unsigned buf2bytes = 0;
     unsigned long long argpos = 0, argval = 0;
     /* Flags. The positional form (threads, shared, params-flag) still works, because every earlier measurement
      * was taken with it and a harness that silently changes meaning invalidates its own history. */
@@ -85,7 +93,23 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[a], "--threads") && a + 1 < argc) { bs = (unsigned)atoi(argv[++a]); }
         else if (!strcmp(argv[a], "--nullargs")) { nullargs = 1; }
         else if (!strcmp(argv[a], "--fill") && a + 1 < argc) { ptrfill = strcmp(argv[++a], "cd") != 0; }
-        else if (!strcmp(argv[a], "--arg") && a + 1 < argc) { argpos = argidx++; argval = strtoull(argv[++a], NULL, 0); }
+        else if (!strcmp(argv[a], "--buf2") && a + 1 < argc) { buf2bytes = (unsigned)strtoul(argv[++a], NULL, 0); }
+        else if (!strcmp(argv[a], "--arg") && a + 1 < argc) {
+            /* --arg N=VALUE sets ONE parameter slot. A kernel whose parameter is a LENGTH needs a small number,
+             * not a device address: filling every slot with the buffer (the default with --buf) makes it loop
+             * over an enormous range and fault, which is exactly what happened before this existed. */
+            char* spec = argv[++a];
+            char* eq = strchr(spec, '=');
+            if (eq) {
+                *eq = 0;
+                int ix = atoi(spec);
+                if (ix >= 0 && ix < 128) {
+                    argset[ix] = 1;
+                    if (eq[1] == '@') { snprintf(argsref[ix], sizeof argsref[ix], "%s", eq + 1); }
+                    else { argsval[ix] = strtoull(eq + 1, NULL, 0); }
+                }
+            }
+        }
         else if (a == 3) bs = (unsigned)atoi(argv[a]);
         else if (a == 4) shm = (unsigned)atoi(argv[a]);
         else if (a == 5 && atoi(argv[a]) == 0) nullargs = 1;
@@ -96,6 +120,7 @@ int main(int argc, char** argv) {
      * distinguish an add from a load from a no-op. With it, "what did this instruction do to memory" becomes a
      * measurement. The pattern is 0xCD per byte on purpose: it is not a plausible result of anything. */
     void* dbuf = NULL;
+    void* buf2 = NULL;
     unsigned char* fill = NULL;
     { typedef int (*fn_alloc)(void**, size_t); typedef int (*fn_cpy)(void*, const void*, size_t);
       fn_alloc cuMemAlloc = (fn_alloc)dlsym(h, "cuMemAlloc_v2");
@@ -121,7 +146,22 @@ int main(int argc, char** argv) {
            * pointers (SparseTensorsParams and friends), so filling slot 0 alone leaves the others null and the
            * kernel faults on the first field it touches - which is what the first version measured. */
           for (int i = 0; i < 32; i++) params[i] = (unsigned long long)(size_t)dbuf;
-          if (argidx) params[argpos < 32 ? (int)argpos : 0] = argval;   // an explicit override, if asked for
+          if (buf2bytes) {
+              void* dbuf2 = NULL;
+              rc = cuMemAlloc(&dbuf2, buf2bytes);
+              if (rc) { printf("cuMemAlloc buf2 %d %s\n", rc, en(rc)); return 2; }
+              unsigned* small = calloc(buf2bytes / 4 + 1, sizeof(unsigned));
+              for (unsigned k = 0; k < buf2bytes / 4; k++) small[k] = k % 64;   /* small indices, in range */
+              cuMemcpyHtoD(dbuf2, small, buf2bytes);
+              free(small);
+              buf2 = dbuf2;
+              printf("input buffer    %u-byte device buffer at %p, filled with small indices 0..63\n", buf2bytes, dbuf2);
+          }
+          for (int i = 0; i < 128; i++) {
+              if (!argset[i] || !argsref[i][0]) continue;
+              if (!strcmp(argsref[i], "@buf"))  argsval[i] = (unsigned long long)(size_t)dbuf;
+              if (!strcmp(argsref[i], "@buf2")) argsval[i] = (unsigned long long)(size_t)buf2;
+          }
           printf("write channel   %u-byte device buffer at %p, filled %s\n", bufbytes, dbuf,
                  ptrfill ? "with its own address (so pointer fields point back at valid memory)" : "0xCD");
       }
@@ -130,6 +170,7 @@ int main(int argc, char** argv) {
     { typedef int (*fn_setattr)(void*, int, int);
       fn_setattr cuFuncSetAttribute = (fn_setattr)dlsym(h, "cuFuncSetAttribute");
       if (cuFuncSetAttribute && shm > 48*1024) cuFuncSetAttribute(fn, 8, (int)shm); }
+    for (int i = 0; i < 32; i++) if (argset[i]) params[i] = argsval[i];
     rc = cuLaunchKernel(fn, 1,1,1, bs,1,1, shm, NULL, args, NULL);
     printf("block size      %u   dynamic shared %u\n", bs, shm);
     printf("launch          %3d %s\n", rc, en(rc)); if (rc) return 1;
