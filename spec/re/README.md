@@ -23,6 +23,7 @@ The same rule applies to artefacts we reverse: one document per format, method f
 | SGEMM kernel inventory | [`libcublas-gemm-kernels.md`](libcublas-gemm-kernels.md) | the 482 sm_80 cubins, per-kernel resource tables, and the 12 544-byte shared-memory budget our tile reproduces |
 | open kernel driver | [`nvdriver-integration.md`](nvdriver-integration.md) | the USERD doorbell at `+0x8c`, the `MemWrite` seam, and the 553-line patch |
 | `.cu` subset ocgen accepts | [`ocgen-cu-subset.md`](ocgen-cu-subset.md) | 30 constructs: 17 accepted and proven to lower as declared, 13 refused by name; float literals added |
+| `local-memory-state-space.md` | The local state space on driver 620: `cvta.local` faults, `mov.u64` works, and a `.local` declaration must precede the body's instructions. |
 | nvrtc option surface | [`nvrtc-option-surface.md`](nvrtc-option-surface.md) | every option either changes the PTX or is refused by name — the log used to say sm_35 while the PTX said sm_80 |
 | bandwidth report method | [`bandwidth-report-method.md`](bandwidth-report-method.md) | device clock + paired measurement: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound (91 % of peak) |
 | one kernel on three ISAs | [`crossarch-isen.md`](crossarch-isen.md) | 27 kernels built for sm_70/75/80 from identical source: 63 of 76 opcodes (83 %) are shared, and the per-ISA deltas are listed |

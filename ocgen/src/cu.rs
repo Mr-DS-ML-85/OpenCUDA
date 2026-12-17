@@ -55,6 +55,37 @@ enum Tok {
 }
 
 fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
+    // `__restrict__` (and its spellings) is a promise to the optimiser, not a value: it may appear before or after
+    // the `*` in `float * __restrict__ dst`, so dropping it at the token level is both safe and uniform.
+    let src = {
+        let mut out = String::with_capacity(src.len());
+        let b: Vec<char> = src.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            let word: String = b[i..(i + 12).min(b.len())].iter().collect();
+            let mut hit = 0;
+            for w in ["__restrict__", "__restrict", "restrict"] {
+                if word.starts_with(w) && !b.get(i + w.len()).map(|c| c.is_alphanumeric() || *c == '_').unwrap_or(true) {
+                    hit = w.len();
+                    break;
+                }
+            }
+            if hit > 0 {
+                out.push(' ');
+                i += hit;
+            } else if b[i] == '#' {
+                // A `#` that survived preprocessing is a stringification artifact (`#__CUDA_ARCH_LIST__`); it is not
+                // a value and not a directive, so it is dropped.
+                out.push(' ');
+                i += 1;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        out
+    };
+    let src = &src;
     let b: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
@@ -127,7 +158,11 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
             // `1.5f` lexed as Num(1), Punct('.'), Ident("5f") and the parser reported "expected ';'" at the dot -
             // a confusing error for a construct nvcc accepts, found by tests/onvrtc_options_test.c failing.
             let mut is_float = false;
-            if i < b.len() && b[i] == '.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            // `1.` is a float literal in C: the digits after the dot are optional (`1. / (kh*kw)` is ordinary
+            // CUDA). The old test required a digit after the dot, so the dot lexed as member access.
+            let dot_followed_by_digit_or_end =
+                i < b.len() && b[i] == '.' && !(i + 1 < b.len() && (b[i + 1] == '.' || b[i + 1].is_ascii_alphabetic() && b[i + 1] != 'e' && b[i + 1] != 'E' && b[i + 1] != 'f' && b[i + 1] != 'F'));
+            if dot_followed_by_digit_or_end {
                 is_float = true;
                 i += 1;
                 while i < b.len() && b[i].is_ascii_digit() {
@@ -277,6 +312,9 @@ struct P {
     /// Types known at this point in the unit, so a cast can be resolved while parsing an expression. Kept in step
     /// with the unit's table by the parser loop.
     types: TypeTable,
+    /// Notes collected while parsing (a dropped host-side launch, for example). They are moved into the program's
+    /// notes so every skip is visible in the program log.
+    notes: Vec<String>,
 }
 
 impl P {
@@ -391,7 +429,7 @@ fn seed_vector_types(t: &mut TypeTable) {
 }
 
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
-    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default() };
+    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default(), notes: Vec::new() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut kernels: Vec<Fn> = Vec::new();
@@ -490,6 +528,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
                                 t: p.t[k + 1..sj].to_vec(),
                                 i: 0,
                                 types: p.types.clone(),
+                                notes: Vec::new(),
                             };
                             sub.t.push((Tok::Eof, sub.t.last().map(|(_, o)| *o).unwrap_or(0)));
                             if let Ok(e) = parse_expr(&mut sub) {
@@ -516,18 +555,46 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
         // Is this declaration a kernel? A helper this frontend cannot parse (C++ template parameter types such as
         // `std::initializer_list<enum ggml_op>`) can be SKIPPED AND RECORDED as long as no kernel calls it - the
         // call site will refuse by name if one does. A kernel is different: it is the thing being compiled.
-        let is_kernel_decl = {
+        let (is_kernel_decl, is_device_decl) = {
             let mut k = p.i;
-            let mut found = false;
+            let mut kernel = false;
+            let mut device = false;
             while k < p.t.len() {
                 match &p.t[k].0 {
-                    Tok::Ident(w) if w == "__global__" => { found = true; break; }
+                    Tok::Ident(w) if w == "__global__" => { kernel = true; device = true; break; }
+                    Tok::Ident(w) if w == "__device__" => { device = true; break; }
                     Tok::Punct('(') | Tok::Punct(';') | Tok::Eof => break,
                     _ => k += 1,
                 }
             }
-            found
+            (kernel, device)
         };
+        // A HOST function is not part of the device compilation unit at all: nvcc hands it to the host compiler and
+        // its body never reaches the device frontend. Parsing it here made every host-side construct (cuda calls,
+        // std::, variable-length host arrays) a device error. The whole definition is skipped and recorded.
+        if !is_device_decl {
+            let mut j = p.i;
+            while j < p.t.len() && p.t[j].0 != Tok::Punct('{') && p.t[j].0 != Tok::Punct(';') && p.t[j].0 != Tok::Eof {
+                j += 1;
+            }
+            if j < p.t.len() && p.t[j].0 == Tok::Punct('{') {
+                p.i = j;
+                let mut d = 0i32;
+                while p.peek() != &Tok::Eof {
+                    match p.peek() {
+                        Tok::Punct('{') => { d += 1; p.i += 1; }
+                        Tok::Punct('}') => { d -= 1; p.i += 1; if d <= 0 { break; } }
+                        _ => p.i += 1,
+                    }
+                }
+                skipped.push("host function (device code only)".to_string());
+                continue;
+            } else {
+                p.i = j + 1;
+                skipped.push("host declaration".to_string());
+                continue;
+            }
+        }
         let f = match parse_fn(&mut p, &table).map_err(|e| {
             let from = fn_start.saturating_sub(1);
             let text: String = src[from..].chars().take(110).collect();
@@ -855,7 +922,58 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
     Ok(Some(Fn { kind, ret, name, params, elem, vec4, ftypes, body }))
 }
 
+/// A **host-side kernel launch** is not a statement we lower: `k<T><<<grid, block, shared, stream>>>(args);`.
+/// `<<<` is never valid C++, so three consecutive `<` tokens identify it unambiguously and the whole statement is
+/// dropped **and recorded** - the kernel it launches is compiled separately, from its own declaration.
+fn skip_launch(p: &mut P) -> Option<usize> {
+    let mut j = p.i;
+    let mut n = 0;
+    while n < 64 {
+        match p.t.get(j).map(|(t, _)| t)? {
+            Tok::Punct('<') => {
+                if matches!(p.t.get(j + 1).map(|(t, _)| t), Some(Tok::Punct('<')))
+                    && matches!(p.t.get(j + 2).map(|(t, _)| t), Some(Tok::Punct('<')))
+                {
+                    // from here, skip to the statement's `;` at paren depth 0
+                    j += 3;
+                    let mut depth = 0i32;
+                    while let Some((t, _)) = p.t.get(j) {
+                        match t {
+                            Tok::Punct('(') | Tok::Punct('[') | Tok::Punct('{') => depth += 1,
+                            Tok::Punct(')') | Tok::Punct(']') | Tok::Punct('}') => depth -= 1,
+                            Tok::Punct(';') if depth == 0 => return Some(j + 1),
+                            Tok::Eof => return None,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    return None;
+                }
+            }
+            Tok::Punct(';') | Tok::Punct('{') | Tok::Punct('}') | Tok::Eof => return None,
+            _ => {}
+        }
+        j += 1;
+        n += 1;
+    }
+    None
+}
+
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
+    // A kernel launch in host code: dropped and recorded (the kernel itself is lowered from its declaration).
+    if let Some(after) = skip_launch(p) {
+        let end = after;
+        p.i = end;
+        p.types.notes.push("host-side kernel launch `<<<...>>>` dropped (that kernel is lowered from its declaration)".into());
+        return Ok(Stmt::Block(Vec::new()));
+    }
+    // `if constexpr` is `if` with a compile-time condition. `std::is_same_v<A,B>` becomes a constant below, so
+    // this is an ordinary branch once the template arguments have been substituted.
+    if p.peek() == &Tok::Ident("if".to_string())
+        && matches!(p.t.get(p.i + 1).map(|(t, _)| t), Some(Tok::Ident(w)) if w == "constexpr")
+    {
+        p.i += 1; // skip `constexpr`; the `if` itself is parsed next
+    }
     // Leading storage/qualifier words: `const uint32_t w = ...;`, `static const float k = ...;`. They change
     // nothing about the value, and leaving them in place made the declaration look like an assignment to a
     // variable called `const` ("expected '=', found Ident "uint32_t"").
@@ -995,6 +1113,16 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                     p.i += 1;
                     alt = Some(Box::new(parse_stmt(p)?));
                 }
+            }
+            // A condition that folds to a constant decides the branch HERE, before its body reaches codegen. The
+            // conversion helpers in the CUDA headers are full of `else if(0 && 0) { return __bfloat1622float2(x); }`
+            // - real C that nvcc discards because the condition is false.
+            if let Some(v) = fold_const(&cond, &p.types.consts) {
+                return Ok(match (v != 0, alt) {
+                    (true, _) => *body,
+                    (false, Some(a)) => *a,
+                    (false, None) => Stmt::Block(Vec::new()),
+                });
             }
             return Ok(Stmt::If(cond, body, alt));
         }
@@ -1197,6 +1325,50 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         // `ggml_bf16_t h;` - a local whose type is a small aggregate. One register holds it and the aggregate's
         // members let `h.bits` read it, exactly as for a union declaration.
+        // `const int head_size = 64;` / `constexpr int num_unroll = 4;` - a local constant. Recording it lets
+        // `float state[head_size]` fold, which is how the reference compiler sizes those arrays.
+        if saw_const
+            && matches!(s.as_str(), "int" | "unsigned" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "size_t" | "short" | "char")
+        {
+            let save = p.i;
+            p.i += 1;
+            let mut stars = 0;
+            while p.peek() == &Tok::Punct('*') { stars += 1; p.i += 1; }
+            if stars == 0 {
+                if let Tok::Ident(name) = p.peek().clone() {
+                    if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) {
+                        let mut j = p.i + 2;
+                        let start = j;
+                        let mut depth = 0i32;
+                        while let Some((t, _)) = p.t.get(j) {
+                            match t {
+                                Tok::Punct('(') | Tok::Punct('[') => depth += 1,
+                                Tok::Punct(')') | Tok::Punct(']') => depth -= 1,
+                                Tok::Punct(';') if depth == 0 => break,
+                                Tok::Eof => break,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        // the text after `=` up to the `;`, folded with what is already known
+                        let text: String = p.t[start..j]
+                            .iter()
+                            .map(|(t, _)| match t {
+                                Tok::Num(n) => n.to_string(),
+                                Tok::Ident(w) => w.clone(),
+                                Tok::Punct(c) => c.to_string(),
+                                _ => String::new(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if let Ok(v) = fold_simple(&text, &p.types.consts) {
+                            p.types.consts.insert(name, v);
+                        }
+                    }
+                }
+            }
+            p.i = save;
+        }
         if let Some(FType::Struct(sn)) = resolve_type(&s, 0, &p.types.clone()) {
             if let Some(def) = p.types.structs.get(&sn).cloned() {
                 if def.size <= 4096 {
@@ -1273,9 +1445,20 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             // `int idxs[32];` - a local array
             if p.peek() == &Tok::Punct('[') {
                 p.i += 1;
-                let n = match parse_expr(p)? {
-                    Expr::Num(v) if v > 0 && v <= 1024 => v as u32,
-                    _ => return err(p.pos(), "a local array needs a positive literal length"),
+                // The length is a CONSTANT EXPRESSION, not a literal: `float temp[num_unroll]` where
+                // `constexpr int num_unroll = 4;`, `float comb[DSV4_HC*DSV4_HC]`, `float fill[16/4]`. Folding it
+                // through the constant table is what makes those declarations ordinary, exactly as in the
+                // reference compiler.
+                let len = parse_expr(p)?;
+                let folded = fold_const(&len, &p.types.consts);
+                let n = match folded {
+                    Some(v) if v > 0 && v <= 65536 => v as u32,
+                    _ => {
+                        return err(
+                            p.pos(),
+                            "a local array's length must fold to a constant (a value again unknown here is a value the reference compiler also cannot size)",
+                        )
+                    }
                 };
                 p.expect_punct(']')?;
                 p.expect_punct(';')?;
@@ -1713,6 +1896,14 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             Ok(Expr::Unary('&', Box::new(parse_atom(p)?)))
         }
+        Tok::Punct('*') => {
+            // DEREFERENCE: `*src_ptr`, `*(const int32_t *)p`, `*y = 1.0f`. Not a product - a product's left operand
+            // has already been read by the time this tier is reached. Lowered as index 0 of the pointer, which is
+            // the same load `p[0]` performs.
+            p.i += 1;
+            let base = parse_atom(p)?;
+            Ok(suffix(p, Expr::Elem(Box::new(base), Box::new(Expr::Num(0)))))
+        }
         Tok::Punct('~') => {
             // Bitwise NOT: parsed here, lowered in expr().
             p.i += 1;
@@ -1856,9 +2047,29 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                             p.expect_punct(')')?;
                             return Ok(Expr::Call(m, args));
                         }
+                        // `std::is_same_v<A,B>` - a constant once the arguments are substituted. The cursor is on
+                        // the '<' here, because the qualifier and the name have already been consumed.
+                        if m.ends_with("is_same_v") {
+                            if let Some(v) = fold_is_same_at(p)? {
+                                return Ok(v);
+                            }
+                        }
                         // `enum class M { V }; ... M::V` - a qualified constant: resolve by its last name.
                         return Ok(Expr::Var(m));
                     }
+                }
+            }
+            if let Some(v) = fold_is_same_v(p)? {
+                return Ok(v);
+            }
+            // C++ FUNCTIONAL CAST: `size_t(x)`, `int64_t(y)`, `float(z)`. The name is a type, so this is a cast and
+            // not a call - it used to be reported as "the intrinsic `size_t`", which names nothing useful.
+            if p.peek() == &Tok::Punct('(') {
+                if let Some(ft) = resolve_type(&s, 0, &p.types.clone()) {
+                    p.i += 1;
+                    let inner = parse_arg(p)?;
+                    p.expect_punct(')')?;
+                    return Ok(Expr::Cast(Box::new(inner), ft));
                 }
             }
             // `name(args)` is an intrinsic call. Checked here, before the builtin and index branches, and after
@@ -1957,6 +2168,8 @@ struct Ctx {
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
     /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
     local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
+    /// Local arrays that live in the LOCAL state space (one frame each), with their element type and length.
+    local_mem: std::collections::BTreeMap<String, (Ty, u32)>,
     /// Aggregate variables materialised as one register per member (see the note where it is filled).
     agg_regs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// The last aggregate VALUE produced by an expression: the name of a temporary whose members are in
@@ -2038,7 +2251,9 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
         "atomicAdd", "atomicExch", "atomicMax", "atomicMin", "atomicCAS",
         "__dp4a", "__shfl_down_sync", "__shfl_down", "__ballot_sync", "__syncthreads",
         "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync", "ggml_cuda_shfl_xor", "ggml_cuda_shfl_down",
-        "__umulhi", "__mulhi", "make_uint2", "make_int2", "make_float2",
+        "__umulhi", "__mulhi", "make_uint2", "make_int2", "make_float2", "sizeof",
+        "sinf", "cosf", "tanhf", "exp2f", "log2f", "max", "min", "powf", "__ldg",
+        "__int_as_float", "__float_as_int", "__int_as_uint", "__uint_as_int", "__uint_as_float", "__float_as_uint",
     ];
     INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
@@ -2049,6 +2264,80 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
 /// two copies share a register. Parameters are bound to the already-evaluated argument registers. `return` becomes
 /// "move into the result register and branch to this call's end label", which is why the frame is a stack: a helper
 /// may call another helper.
+/// Is this expression a float at this point? Used to choose between max.s32 and max.f32, which are different
+/// instructions. A register's type is the only evidence we have, so a var or a float literal is a float and
+/// everything else is assumed to be an integer.
+fn is_float_expr(e: &Expr, c: &Ctx) -> bool {
+    match e {
+        Expr::FNum(_) => true,
+        Expr::Var(n) => c.regs.get(n).map(|(_, t)| *t == Ty::F32).unwrap_or(false),
+        Expr::Call(n, a) => {
+            matches!(n.as_str(), "sqrtf" | "fabsf" | "expf" | "logf" | "floorf" | "ceilf" | "truncf" | "rintf"
+                | "fminf" | "fmaxf" | "sinf" | "cosf" | "tanhf")
+                || a.first().map(|x| is_float_expr(x, c)).unwrap_or(false)
+        }
+        Expr::Cast(x, ft) => matches!(ft, FType::F32),
+        Expr::Bin(op, a, b) => match op {
+            '+' | '-' | '*' | '/' => is_float_expr(a, c) || is_float_expr(b, c),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `std::is_same_v<A,B>` (or a bare `is_same_v<A,B>`) is a compile-time constant. By the time we see it the
+/// template arguments have already been substituted, so comparing the two spellings token by token is the answer -
+/// and it is the same comparison `if constexpr` wants. Returns None when the cursor is not on such a name.
+fn fold_is_same_v(p: &mut P) -> Result<Option<Expr>, CuError> {
+    let name = match p.t.get(p.i) {
+        Some((Tok::Ident(w), _)) => w.clone(),
+        _ => return Ok(None),
+    };
+    if !name.ends_with("is_same_v") || p.t.get(p.i + 1).map(|(t, _)| t) != Some(&Tok::Punct('<')) {
+        return Ok(None);
+    }
+    p.i += 1; // past the name, onto '<'
+    fold_is_same_at(p)
+}
+
+/// Fold `is_same_v<A,B>` with the cursor ON the `<`. The `::` path has already consumed the qualifier and the name,
+/// so it calls this directly.
+fn fold_is_same_at(p: &mut P) -> Result<Option<Expr>, CuError> {
+    if p.peek() != &Tok::Punct('<') {
+        return Ok(None);
+    }
+    let mut j = p.i + 1;
+    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+    let mut depth = 0i32;
+    while let Some((t, _)) = p.t.get(j) {
+        match t {
+            Tok::Punct('<') => { depth += 1; parts.last_mut().unwrap().push("<".into()) }
+            Tok::Punct('>') if depth == 0 => break,
+            Tok::Punct('>') => { depth -= 1; parts.last_mut().unwrap().push(">".into()) }
+            Tok::Punct(',') if depth == 0 => parts.push(Vec::new()),
+            other => parts.last_mut().unwrap().push(format!("{other:?}")),
+        }
+        j += 1;
+    }
+    if parts.len() != 2 || p.t.get(j).map(|(t, _)| t) != Some(&Tok::Punct('>')) {
+        return Ok(None);
+    }
+    // consume `<A,B>` and, if present, a trailing `::value`
+    p.i = j + 1;
+    if p.peek() == &Tok::Punct(':') {
+        while p.peek() == &Tok::Punct(':') {
+            p.i += 1;
+        }
+        if let Tok::Ident(w) = p.peek().clone() {
+            if w == "value" {
+                p.i += 1;
+            }
+        }
+    }
+    let same = parts[0] == parts[1];
+    Ok(Some(Expr::Num(if same { 1 } else { 0 })))
+}
+
 fn inline_call(
     c: &mut Ctx,
     f: Fn,
@@ -2246,6 +2535,9 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         p.notes.push("this translation unit declares no kernel (host-only); the module is empty".into());
         return Ok(p);
     }
+    let mut p = Program::default();
+    p.notes.extend(table.notes.iter().cloned());
+    let mut p = p;
     // Materialise every by-value aggregate parameter into one register per member. `ld.param` reads the member at
     // its own offset, so this is the same bytes, just in registers - which is what an inlined call needs.
     let mut preload: Vec<(String, Ty)> = Vec::new();
@@ -2266,6 +2558,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         agg_regs: std::collections::BTreeMap::new(),
         last_agg: None,
         local_arrays: std::collections::BTreeMap::new(),
+        local_mem: std::collections::BTreeMap::new(),
         prog: Program {
             more: Vec::new(),
             arch: "sm_80".into(),
@@ -2330,18 +2623,16 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
         // Every member is at offset 0 (a union) or in one register (a small struct), which is what the punning
         // helpers in llama.cpp need; anything wider would need local memory and is refused by its own name later.
         Stmt::DeclArray(name, ty, n) => {
-            if *n > 64 {
-                return Err(format!("local array `{name}[{n}]` is larger than 64 registers"));
-            }
-            let mut regs = Vec::with_capacity(*n as usize);
-            for _ in 0..*n {
-                let r = c.fresh(*ty, name);
-                if *ty != Ty::F32 {
-                    c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
-                }
-                regs.push(r);
-            }
-            c.local_arrays.insert(name.clone(), (regs, *ty));
+            // A local array lives in the LOCAL state space, not in registers: only a constant index fits in a
+            // register file, and `for (int i = ...) sum += temp[i];` is the whole point of these arrays. PTX gives
+            // us a frame per array and `ld.local`/`st.local` for any index.
+            let esz = match ty {
+                Ty::U64 => 8u32,
+                _ => 4,
+            };
+            let bytes = (*n).saturating_mul(esz);
+            c.prog.body.push(Instr::LocalFrame { name: name.clone(), bytes });
+            c.local_mem.insert(name.clone(), (*ty, *n));
             Ok(())
         }
         Stmt::AggInit(name, init) => {
@@ -2540,18 +2831,12 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             let (val, vt) = expr(c, rhs)?;
             // `idxs[i] = n;` - a write into a register-file local array, constant index only.
             if let Expr::Index(name, idx) = lhs {
-                if let Some((regs, ty)) = c.local_arrays.get(name).cloned() {
-                    let k = fold_const(idx, &std::collections::BTreeMap::new()).ok_or_else(|| {
-                        format!("`{name}[...]` needs a constant index: the ISA has no local memory")
-                    })?;
-                    if k < 0 || k as usize >= regs.len() {
-                        return Err(format!("`{name}[{k}]` is outside the declared length {}", regs.len()));
-                    }
-                    let dst = regs[k as usize].clone();
-                    match ty {
-                        Ty::F32 => c.prog.body.push(Instr::MovF32 { dst, src: val }),
-                        _ => c.prog.body.push(Instr::MovU32 { dst, src: val }),
-                    }
+                if let Some((ty, _)) = c.local_mem.get(name).cloned() {
+                    let esz = if ty == Ty::U64 { 8 } else { 4 };
+                    let base = c.fresh(Ty::U64, "lbase");
+                    c.prog.body.push(Instr::LocalAddr { dst: base.clone(), name: name.clone() });
+                    let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+                    c.prog.body.push(Instr::StLocal { ptr, val, f32: ty == Ty::F32 });
                     return Ok(());
                 }
             }
@@ -3254,6 +3539,114 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 c.prog.body.push(Instr::MulHiU32 { a, b, dst: d.clone() });
                 Ok((d, Ty::U32))
             }
+            // `sizeof` is a compile-time constant. `sizeof(x)` for a variable takes the variable's width; for a
+            // type name it is the type's width. Both are folded here rather than reported as intrinsics.
+            "sizeof" => {
+                let mut bytes = 4u32;
+                if let Some(a) = args.first() {
+                    bytes = match a {
+                        Expr::Var(n) => {
+                            if let Some((_, t)) = c.regs.get(n).cloned() {
+                                match t {
+                                    Ty::U64 | Ty::Bytes(8) => 8,
+                                    Ty::Bytes(k) => k,
+                                    _ => 4,
+                                }
+                            } else {
+                                4
+                            }
+                        }
+                        _ => 4,
+                    };
+                }
+                // a type name arrives as a Var with no register; resolve it through the table
+                if let Some(Expr::Var(n)) = args.first() {
+                    if !c.regs.contains_key(n) {
+                        if let Some(ft) = resolve_type(n, 0, &c.table) {
+                            bytes = match ft {
+                                FType::U8 => 1,
+                                FType::U32 | FType::S32 | FType::F32 => 4,
+                                FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
+                                FType::Struct(sn) => c.table.structs.get(&sn).map(|d| d.size as u32).unwrap_or(4),
+                                FType::Arr(b, k) => b.size(&c.table) as u32 * k as u32,
+                            };
+                        }
+                    }
+                }
+                let d = c.fresh(Ty::U32, "sizeof");
+                c.prog.body.push(Instr::SetImm { dst: d.clone(), imm: bytes });
+                Ok((d, Ty::U32))
+            }
+            // Bit reinterpretation between int and float: the same 32 bits, so the same register (`mov.b32`).
+            "__int_as_float" | "__float_as_int" | "__int_as_uint" | "__uint_as_int" | "__uint_as_float"
+            | "__float_as_uint" => {
+                let (x, xt) = expr(c, &args[0])?;
+                let want_f = matches!(name.as_str(), "__int_as_float" | "__uint_as_float");
+                let d = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, "pun");
+                if (xt == Ty::F32) != want_f {
+                    c.prog.body.push(Instr::MovBits { dst: d.clone(), src: x });
+                } else {
+                    c.prog.body.push(Instr::MovU32 { dst: d.clone(), src: x });
+                }
+                Ok((d, if want_f { Ty::F32 } else { Ty::U32 }))
+            }
+            // `powf(a,b)` is `ex2(b * lg2(a))` - the definition, in two instructions.
+            "powf" => {
+                let (a, _) = expr(c, &args[0])?;
+                let (b, _) = expr(c, &args[1])?;
+                let lg = c.fresh(Ty::F32, "lg");
+                c.prog.body.push(Instr::Lg2F32 { src: a, dst: lg.clone() });
+                let t = c.fresh(Ty::F32, "pw");
+                c.prog.body.push(Instr::MulF32 { a: lg, b, dst: t.clone() });
+                let d = c.fresh(Ty::F32, "pw");
+                c.prog.body.push(Instr::Ex2F32 { src: t, dst: d.clone() });
+                Ok((d, Ty::F32))
+            }
+            // `__ldg(p)` is an ordinary load with a read-only cache hint. The hint is not part of the answer, so the
+            // instruction is the load itself - which is exactly what it means.
+            "__ldg" => {
+                // `__ldg(&p[i])` reads the address' contents with a read-only hint; the hint is not part of the
+                // answer, so the value is the value AT that address.
+                let a = args[0].clone();
+                match a {
+                    Expr::Unary('&', inner) => expr(c, &inner),
+                    _ => Err("`__ldg` of a computed pointer: only `__ldg(&x)` is accepted".into()),
+                }
+            }
+            // Trigonometric and exponential helpers that map to one PTX instruction each.
+            "sinf" | "cosf" => {
+                let (x, _) = expr(c, &args[0])?;
+                let d = c.fresh(Ty::F32, "trig");
+                if name == "sinf" {
+                    c.prog.body.push(Instr::SinF32 { src: x, dst: d.clone() });
+                } else {
+                    c.prog.body.push(Instr::CosF32 { src: x, dst: d.clone() });
+                }
+                Ok((d, Ty::F32))
+            }
+            // tanh(x) = (e^2x - 1)/(e^2x + 1), built from ex2 - the same shape as CUDA's own fast path.
+            "tanhf" => {
+                let (x, _) = expr(c, &args[0])?;
+                let two = c.fresh(Ty::F32, "two");
+                c.prog.body.push(Instr::SetFImm { dst: two.clone(), bits: 2.0f32.to_bits() });
+                let x2 = c.fresh(Ty::F32, "x2");
+                c.prog.body.push(Instr::MulF32 { a: x, b: two, dst: x2.clone() });
+                let k = c.fresh(Ty::F32, "log2e");
+                c.prog.body.push(Instr::SetFImm { dst: k.clone(), bits: 1.4426950408889634f32.to_bits() });
+                let sc = c.fresh(Ty::F32, "sc");
+                c.prog.body.push(Instr::MulF32 { a: x2, b: k, dst: sc.clone() });
+                let e = c.fresh(Ty::F32, "e");
+                c.prog.body.push(Instr::Ex2F32 { src: sc, dst: e.clone() });
+                let one = c.fresh(Ty::F32, "one");
+                c.prog.body.push(Instr::SetFImm { dst: one.clone(), bits: 1.0f32.to_bits() });
+                let num = c.fresh(Ty::F32, "num");
+                c.prog.body.push(Instr::SubF32 { a: e.clone(), b: one.clone(), dst: num.clone() });
+                let den = c.fresh(Ty::F32, "den");
+                c.prog.body.push(Instr::AddF32 { a: e, b: one, dst: den.clone() });
+                let d = c.fresh(Ty::F32, "tanh");
+                c.prog.body.push(Instr::DivF32 { a: num, b: den, dst: d.clone() });
+                Ok((d, Ty::F32))
+            }
             // The two-member vector constructors. `uint2`/`float2` are 8 bytes and travel in one 64-bit register,
             // so the constructor is a join - exact, not an approximation.
             "make_uint2" | "make_int2" | "make_float2" => {
@@ -3321,6 +3714,29 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             }
             // The float maths every kernel uses. expf/logf are built from the base-2 forms, which is what CUDA
             // does: expf(x) = ex2(x*log2 e), logf(x) = lg2(x)*ln2.
+            // `max(a,b)` / `min(a,b)` on integers: one instruction each.
+            "max" | "min" if args.len() == 2 && !is_float_expr(&args[0], c) => {
+                let (x, _) = expr(c, &args[0])?;
+                let (y, _) = expr(c, &args[1])?;
+                let d = c.fresh(Ty::U32, "mm");
+                if name == "max" {
+                    c.prog.body.push(Instr::MaxS32 { a: x, b: y, dst: d.clone() });
+                } else {
+                    c.prog.body.push(Instr::MinS32 { a: x, b: y, dst: d.clone() });
+                }
+                Ok((d, Ty::U32))
+            }
+            "max" | "min" if args.len() == 2 => {
+                let (x, _) = expr(c, &args[0])?;
+                let (y, _) = expr(c, &args[1])?;
+                let d = c.fresh(Ty::F32, "mm");
+                if name == "max" {
+                    c.prog.body.push(Instr::MaxF32 { a: x, b: y, dst: d.clone() });
+                } else {
+                    c.prog.body.push(Instr::MinF32 { a: x, b: y, dst: d.clone() });
+                }
+                Ok((d, Ty::F32))
+            }
             "floorf" | "ceilf" | "truncf" | "rintf" | "fminf" | "fmaxf" => {
                 let (x, _) = expr(c, &args[0])?;
                 let d = c.fresh(Ty::F32, "m");
@@ -3418,14 +3834,15 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             Ok((dst, Ty::U32))
         }
         Expr::Index(name, idx) => {
-            // A local array lives in registers, so the index must fold to a constant at compile time.
-            if let Some((regs, ty)) = c.local_arrays.get(name).cloned() {
-                let k = fold_const(idx, &std::collections::BTreeMap::new())
-                    .ok_or_else(|| format!("`{name}[...]` needs a constant index: the ISA has no local memory"))?;
-                if k < 0 || k as usize >= regs.len() {
-                    return Err(format!("`{name}[{k}]` is outside the declared length {}", regs.len()));
-                }
-                return Ok((regs[k as usize].clone(), ty));
+            // A local array: `ld.local`, so the index can be anything - a loop counter included.
+            if let Some((ty, _)) = c.local_mem.get(name).cloned() {
+                let esz = if ty == Ty::U64 { 8 } else { 4 };
+                let base = c.fresh(Ty::U64, "lbase");
+                c.prog.body.push(Instr::LocalAddr { dst: base.clone(), name: name.clone() });
+                let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+                let r = c.fresh(ty, "lv");
+                c.prog.body.push(Instr::LdLocal { ptr, dst: r.clone(), f32: ty == Ty::F32 });
+                return Ok((r, ty));
             }
             // A `__shared__` array is not a variable in the register file: it has no base pointer in c.regs, and
             // its address comes from the shared window instead. Checking here is what keeps the two state spaces
@@ -3665,6 +4082,232 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
 /// The reason this is textual rather than a real instantiation: this frontend has no type variables - `Ty` is
 /// resolved while parsing - so there is nothing for a type parameter to bind to. Saying that plainly is better than
 /// pretending to a generality the parser cannot represent.
+/// `std::is_same_v<A,B>` / `is_same_v<A,B>` / `is_same<A,B>::value` are compile-time constants, and by the time
+/// the templates have been substituted both halves are concrete type spellings. Folding them **here, at the text
+/// level**, keeps the answer out of the expression parser: `if constexpr` then becomes an ordinary `if` over 1 or 0.
+/// Fold `sizeof(T)` for the scalar types whose width is fixed by the language. This happens before parsing, so a
+/// `constexpr int nint = 2048/sizeof(int) + 32;` becomes a constant and `half2 vals[nint]` gets a literal length -
+/// which is what the array path needs.
+/// Every `name<args><<<` in the unit: a **launch** of a template kernel, which is its instantiation. nvcc emits a
+/// template kernel only for the instantiations it sees in the unit; when there are none it emits nothing at all,
+/// and this frontend now does the same instead of inventing an empty parameter value of 0.
+fn collect_instantiations(src: &[char]) -> std::collections::BTreeMap<String, Vec<Vec<String>>> {
+    let mut m: std::collections::BTreeMap<String, Vec<Vec<String>>> = Default::default();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i].is_alphabetic() || src[i] == '_' {
+            let start = i;
+            while i < src.len() && (src[i].is_alphanumeric() || src[i] == '_') {
+                i += 1;
+            }
+            let name: String = src[start..i].iter().collect();
+            let mut j = i;
+            while j < src.len() && src[j].is_whitespace() {
+                j += 1;
+            }
+            if j < src.len() && src[j] == '<' {
+                // find the matching '>' and require `<<<` after it
+                let mut depth = 1;
+                let mut k = j + 1;
+                let mut args: Vec<Vec<String>> = vec![Vec::new()];
+                while k < src.len() && depth > 0 {
+                    match src[k] {
+                        '<' => { depth += 1; args.last_mut().unwrap().push("<".into()) }
+                        '>' => {
+                            depth -= 1;
+                            if depth == 0 { break; }
+                            args.last_mut().unwrap().push(">".into())
+                        }
+                        ',' if depth == 1 => args.push(Vec::new()),
+                        c => args.last_mut().unwrap().push(c.to_string()),
+                    }
+                    k += 1;
+                }
+                let mut t = k + 1;
+                while t < src.len() && src[t].is_whitespace() {
+                    t += 1;
+                }
+                if depth == 0 && t + 2 < src.len() && src[t] == '<' && src[t + 1] == '<' && src[t + 2] == '<' {
+                    let norm = |v: &Vec<String>| v.join("").trim().to_string();
+                    m.entry(name).or_default().push(args.iter().map(norm).collect());
+                }
+                i = k + 1;
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    m
+}
+
+fn fold_sizeof_text(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let rest: String = b[i..(i + 7).min(b.len())].iter().collect();
+        let prev_ok = i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_');
+        if prev_ok && rest.starts_with("sizeof") {
+            let mut j = i + 6;
+            while j < b.len() && b[j].is_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == '(' {
+                let start = j + 1;
+                let mut depth = 1;
+                let mut k = start;
+                while k < b.len() && depth > 0 {
+                    match b[k] {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let inner: String = b[start..k].iter().collect();
+                    let t = inner.trim();
+                    let w = match t {
+                        "char" | "int8_t" | "uint8_t" | "bool" | "signed char" | "unsigned char" => Some(1),
+                        "short" | "int16_t" | "uint16_t" | "half" | "__half" => Some(2),
+                        "int" | "unsigned" | "float" | "int32_t" | "uint32_t" | "unsigned int" => Some(4),
+                        "int64_t" | "uint64_t" | "size_t" | "long" | "long long" | "double" | "uintptr_t"
+                        | "intptr_t" | "ptrdiff_t" => Some(8),
+                        "uint2" | "int2" | "float2" | "half2" => Some(8),
+                        "uint3" | "int3" | "float3" | "dim3" => Some(12),
+                        "uint4" | "int4" | "float4" => Some(16),
+                        _ => None,
+                    };
+                    if let Some(w) = w {
+                        out.push_str(&w.to_string());
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Fold a small infix expression over known constants: `64`, `16/4`, `4*4`, `1024/32`. This is what a local
+/// array's length is written as. Anything else returns an error, and the caller refuses the declaration by name.
+fn fold_simple(text: &str, consts: &std::collections::BTreeMap<String, i64>) -> Result<i64, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("empty".into());
+    }
+    // split at the LAST top-level binary operator, so `a*b/c` folds right to left
+    let chars: Vec<char> = t.chars().collect();
+    let mut depth = 0i32;
+    let mut cut = None;
+    for i in (0..chars.len()).rev() {
+        match chars[i] {
+            ')' | ']' => depth += 1,
+            '(' | '[' => depth -= 1,
+            '+' | '-' | '*' | '/' if depth == 0 && i > 0 => {
+                // skip integer suffixes and a leading sign
+                cut = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(i) = cut {
+        let l = fold_simple(&chars[..i].iter().collect::<String>(), consts)?;
+        let r = fold_simple(&chars[i + 1..].iter().collect::<String>(), consts)?;
+        return match chars[i] {
+            '+' => Ok(l + r),
+            '-' => Ok(l - r),
+            '*' => Ok(l * r),
+            '/' if r != 0 => Ok(l / r),
+            _ => Err("division by zero".into()),
+        };
+    }
+    let t = t.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    if let Ok(v) = t.parse::<i64>() {
+        return Ok(v);
+    }
+    consts.get(t).copied().ok_or_else(|| format!("`{t}` is not a constant here"))
+}
+
+fn fold_is_same_text(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let rest: String = b[i..(i + 10).min(b.len())].iter().collect();
+        if rest.starts_with("is_same_v") || rest.starts_with("is_same<") {
+            let n = if rest.starts_with("is_same_v") { 9 } else { 7 };
+            let mut j = i + n;
+            while j < b.len() && b[j].is_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == '<' {
+                let start = j + 1;
+                let mut depth = 1;
+                let mut k = start;
+                while k < b.len() && depth > 0 {
+                    match b[k] {
+                        '<' => depth += 1,
+                        '>' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let inner: String = b[start..k].iter().collect();
+                    // split at the top-level comma
+                    let mut d = 0;
+                    let mut comma = None;
+                    for (off, ch) in inner.char_indices() {
+                        match ch {
+                            '<' => d += 1,
+                            '>' => d -= 1,
+                            ',' if d == 0 => {
+                                comma = Some(off);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(c) = comma {
+                        let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let a = norm(&inner[..c]);
+                        let bb = norm(&inner[c + 1..]);
+                        let mut k2 = k + 1;
+                        // a trailing `::value`
+                        let tail: String = b[k2..(k2 + 8).min(b.len())].iter().collect();
+                        if tail.starts_with("::value") {
+                            k2 += 7;
+                        }
+                        // a `std::` qualifier lives in the OUTPUT, so it has to go with the name it qualified
+                        let trimmed = out.trim_end().len();
+                        if out[..trimmed].ends_with("std::") {
+                            out.truncate(trimmed - 5);
+                        }
+                        out.push_str(if a == bb { "1" } else { "0" });
+                        i = k2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
 fn expand_templates(src: &str) -> Result<String, CuError> {
     expand_templates_notes(src).map(|(s, _)| s)
 }
@@ -3675,6 +4318,7 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
     let mut i = 0;
     let mut subst: Vec<String> = Vec::new();
     let mut need: Vec<String> = Vec::new();
+    let instantiations = collect_instantiations(&bytes);
     let mut out_notes: Vec<String> = Vec::new();
     while i < bytes.len() {
         let at_word = |i: usize| -> String {
@@ -3832,6 +4476,56 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     m
                 };
                 let span: String = bytes[close + 1..(body_end + 1).min(bytes.len())].iter().collect();
+                // The name this template declares: the identifier before the first `(`.
+                let decl_name = {
+                    let p1 = span.find('(');
+                    let head = match p1 {
+                        Some(x) => &span[..x],
+                        None => &span[..],
+                    };
+                    let mut name = String::new();
+                    for ch in head.chars().rev() {
+                        if ch.is_alphanumeric() || ch == '_' {
+                            name.insert(0, ch);
+                        } else if !name.is_empty() {
+                            break;
+                        }
+                    }
+                    name
+                };
+                // A template FUNCTION with value parameters that this unit never instantiates produces no code -
+                // exactly as nvcc emits nothing for it. Inventing 0 would compile the file and run a kernel that
+                // does nothing (a zero-length array), which is silently wrong; dropping it is what the reference
+                // compiler does and is recorded in the program log.
+                if !decl_name.is_empty() && !unresolved.is_empty() && !instantiations.contains_key(&decl_name) {
+                    out_notes.push(format!(
+                        "template `{decl_name}` has no instantiation in this unit, so no code is emitted for it (nvcc does the same)"
+                    ));
+                    if body_end + 1 < bytes.len() && bytes[body_end] == '}' {
+                        out.push('\n');
+                        i = (body_end + 1).min(bytes.len());
+                        continue;
+                    }
+                }
+                // Bind the value parameters from the launch site, which is this unit's instantiation.
+                if let Some(list) = instantiations.get(&decl_name) {
+                    if let Some(first) = list.first() {
+                        let mut vi = 0usize;
+                        for (idx, (n, v)) in local.iter_mut().enumerate() {
+                            if v == "0" {
+                                if let Some(a) = first.get(idx) {
+                                    if a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty() {
+                                        *v = a.clone();
+                                        let _ = vi;
+                                        vi += 1;
+                                        out_notes.push(format!("template parameter `{n}` bound to {a} from the launch site"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let span: String = span;
                 let mut rewritten = span.clone();
                 for (n, v) in &local {
                     // NEVER rewrite a CALL TARGET. A non-type template parameter is bound to 0 because we do not
@@ -3885,6 +4579,10 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
         }
         out = res;
     }
+    // The type-level folds, applied to the fully substituted text: `std::is_same_v<A,B>` becomes 1 or 0, and
+    // `if constexpr` becomes `if` (the condition is a constant by then, so the branch is decided the same way).
+    let out = fold_is_same_text(&out).replace("if constexpr", "if");
+    let out = fold_sizeof_text(&out);
     // Non-type parameters that had no -D value are bound to the literal 0, as noted where they are collected.
     let notes = out_notes;
     Ok((out, notes))
@@ -3897,7 +4595,7 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     let mut report = Vec::new();
     let pre = preprocess(src, &[], "", 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
     let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
-    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default() };
+    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default(), notes: Vec::new() };
     let mut table = TypeTable::default();
     // The built-in vector types are ours, not the file's: the layout report is a comparison with the compiler for
     // the structs THIS FILE declares, so listing `uint3` here would be reporting our own prelude as a finding.
@@ -3995,6 +4693,12 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
         ("INT32_MAX", "2147483647"), ("INT32_MIN", "(-2147483647 - 1)"),
         ("UINT32_MAX", "4294967295"), ("UINT16_MAX", "65535"), ("UINT8_MAX", "255"),
         ("SIZE_MAX", "18446744073709551615"),
+        // `nullptr` is a null pointer constant, and the __FUNCTION__ family are string literals. Neither names a
+        // value we can compute, but both are constants: 0 and "" (the empty string is recorded in Program::notes).
+        ("nullptr", "0"),
+        ("__FUNCTION__", "0"),
+        ("__PRETTY_FUNCTION__", "0"),
+        ("__func__", "0"),
     ] {
         defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
     }
@@ -4898,6 +5602,9 @@ struct TypeTable {
     ptr_structs: std::collections::BTreeMap<String, String>,
     /// Byte offsets of the members of a by-value aggregate parameter, so `v.y` reads param+4.
     agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
+    /// Things the parser dropped on purpose (a host-side kernel launch, for example). They travel with the table
+    /// into `lower` so they appear in the program log - a skip is recorded, never silent.
+    notes: Vec<String>,
 }
 
 impl FType {
@@ -5122,6 +5829,7 @@ fn expr_to_i64(toks: &[Tok], consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i
                 t: toks.iter().cloned().map(|t| (t, 0)).chain(std::iter::once((Tok::Eof, 0))).collect(),
                 i: 0,
                 types: TypeTable::default(),
+                notes: Vec::new(),
             };
             let e = parse_expr(&mut p).ok()?;
             consts_lookup(&e)
@@ -5135,7 +5843,12 @@ fn fold_const(e: &Expr, consts: &std::collections::BTreeMap<String, i64>) -> Opt
         Expr::Num(n) => Some(*n),
         Expr::Var(v) => consts.get(v).copied(),
         Expr::Arrow(..) | Expr::Elem(..) | Expr::Str(_) | Expr::Tern(..) | Expr::Cast(..) => None,
-        Expr::Unary(_, x) => fold_const(x, consts).map(|v| !v),
+        // The operator matters: `!x` is logical, `~x` is bitwise, and folding both as logical not made `~0` 1.
+        Expr::Unary(op, x) => fold_const(x, consts).map(|v| match op {
+            '!' => (v == 0) as i64,
+            '~' => !v,
+            _ => v,
+        }),
         Expr::Bin(o, a, b) => {
             let x = fold_const(a, consts)?;
             let y = fold_const(b, consts)?;
@@ -5150,6 +5863,16 @@ fn fold_const(e: &Expr, consts: &std::collections::BTreeMap<String, i64>) -> Opt
                 '&' => x & y,
                 '|' => x | y,
                 '^' => x ^ y,
+                // comparisons and the logical operators, which is what `if (0 && 0)` and
+                // `if (GGML_CUDA_CC_IS_NVIDIA(...))` conditions are written with
+                '<' => (x < y) as i64,
+                '>' => (x > y) as i64,
+                'L' => (x <= y) as i64,
+                'G' => (x >= y) as i64,
+                'E' => (x == y) as i64,
+                'N' => (x != y) as i64,
+                'A' => ((x != 0) && (y != 0)) as i64,
+                'O' => ((x != 0) || (y != 0)) as i64,
                 _ => return None,
             })
         }

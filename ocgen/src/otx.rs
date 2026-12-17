@@ -92,6 +92,15 @@ pub enum Instr {
     ZeroF32 { dst: String },
     TidY { dst: String },                          // threadIdx.y
     ShAddr { dst: String, name: String },          // address of a .shared array
+    /// A frame in the LOCAL state space: `float temp[num_unroll];` with a runtime index. One declaration per
+    /// array, at the top of the entry.
+    LocalFrame { name: String, bytes: u32 },
+    /// `cvta.local.u64` - the 64-bit address of a local frame.
+    LocalAddr { dst: String, name: String },
+    /// `ld.local.f32` / `ld.local.u32`
+    LdLocal { ptr: String, dst: String, f32: bool },
+    /// `st.local.f32` / `st.local.u32`
+    StLocal { ptr: String, val: String, f32: bool },
     LdShared { ptr: String, dst: String },
     LdShared4 { ptr: String, dst: [String; 4] },   // 128-bit shared load
     LdGlobal4 { ptr: String, dst: [String; 4] },   // 128-bit global load
@@ -140,6 +149,9 @@ pub enum Instr {
     ShflXorV { src: String, delta: String, dst: String },   // butterfly: every lane sees the whole-warp result
     AbsF32 { src: String, dst: String },
     MaxF32 { a: String, b: String, dst: String },
+    /// `max.s32` - the signed integer form, which is a different instruction.
+    MaxS32 { a: String, b: String, dst: String },
+    MinS32 { a: String, b: String, dst: String },
     MinF32 { a: String, b: String, dst: String },
     MulHiU32 { a: String, b: String, dst: String },
     CvtRniS32 { src: String, dst: String },             // f32 -> s32, round to nearest (lrintf)
@@ -180,6 +192,10 @@ pub enum Instr {
     /// `cvt.<mode>.f32.f32` - round toward -inf, +inf, zero or nearest, which is floorf/ceilf/truncf/rintf.
     CvtRoundF32 { mode: String, src: String, dst: String },
     SqrtF32 { src: String, dst: String },
+    /// `sin.approx.f32` - one instruction, valid on every target we emit for (sm_35 and sm_80).
+    SinF32 { src: String, dst: String },
+    /// `cos.approx.f32`
+    CosF32 { src: String, dst: String },
     /// Base-2 exponential and logarithm. `expf` and `logf` are built from them, which is what CUDA's own
     /// implementations do: expf(x) = ex2(x*log2(e)), logf(x) = lg2(x)*ln(2).
     Ex2F32 { src: String, dst: String },
@@ -470,6 +486,8 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 Instr::CvtRoundF32 { mode, src: args[0].clone(), dst: dst(&rhs)? }
             }
             "sqrt.rn.f32" => { need(1)?; Instr::SqrtF32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "sin.approx.f32" => { need(1)?; Instr::SinF32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "cos.approx.f32" => { need(1)?; Instr::CosF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "ex2.approx.f32" => { need(1)?; Instr::Ex2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "lg2.approx.f32" => { need(1)?; Instr::Lg2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "and.pred" => { need(2)?; Instr::AndPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
@@ -512,6 +530,8 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "mul.hi.u32" => { need(2)?; Instr::MulHiU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "min.f32" => { need(2)?; Instr::MinF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "max.s32" => { need(2)?; Instr::MaxS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "min.s32" => { need(2)?; Instr::MinS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "div.u32" => { need(2)?; Instr::DivU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "div.s32" => { need(2)?; Instr::DivS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
@@ -708,6 +728,14 @@ fn to_ptx_one(p: &Program) -> String {
     for sh in &p.shared {
         s.push_str(&format!("\t.shared .align 16 .b8 {}[{}];\n", sh.name, sh.bytes));
     }
+    // A local frame is declared INSIDE the entry body, with the other declarations: module scope made `cvta.local`
+    // produce an address the runtime rejected (CUDA error 700, illegal address). Function scope is the form the
+    // driver accepts.
+    for ins in &p.body {
+        if let Instr::LocalFrame { name, bytes } = ins {
+            s.push_str(&format!("\t.local .align 4 .b8 {}[{}];\n", name, bytes));
+        }
+    }
 
     // register declarations
     let mut decl: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -849,6 +877,8 @@ fn to_ptx_one(p: &Program) -> String {
             Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
             Instr::NotU32 { src, dst } => s.push_str(&format!("\tnot.b32\t{}, {};\n", r(dst), r(src))),
             Instr::SqrtF32 { src, dst } => s.push_str(&format!("\tsqrt.rn.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::SinF32 { src, dst } => s.push_str(&format!("\tsin.approx.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::CosF32 { src, dst } => s.push_str(&format!("\tcos.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::Ex2F32 { src, dst } => s.push_str(&format!("\tex2.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::Lg2F32 { src, dst } => s.push_str(&format!("\tlg2.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::AndPred { a, b, p } => s.push_str(&format!("\tand.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
@@ -942,6 +972,23 @@ fn to_ptx_one(p: &Program) -> String {
             Instr::LdGlobalU32 { ptr, dst } => {
                 s.push_str(&format!("\tld.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
             }
+            // already emitted with the declarations at the top of the body
+            Instr::LocalFrame { .. } => {}
+            Instr::LocalAddr { dst, name } => {
+                // `cvta.local.u64` assembled and then faulted at runtime (CUDA error 700, illegal address) on driver
+                // 620.73.04. `mov.u64 %rd, symbol` yields an address the runtime accepts and that `ld.local` /
+                // `st.local` read and write correctly - measured, not assumed: a hand-written PTX module storing 5
+                // and loading it back returns 5 with `mov.u64` and faults with `cvta.local`.
+                s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), name));
+            }
+            Instr::LdLocal { ptr, dst, f32 } => {
+                let k = if *f32 { "f32" } else { "u32" };
+                s.push_str(&format!("\tld.local.{}\t{}, [{}];\n", k, r(dst), r(ptr)));
+            }
+            Instr::StLocal { ptr, val, f32 } => {
+                let k = if *f32 { "f32" } else { "u32" };
+                s.push_str(&format!("\tst.local.{}\t[{}], {};\n", k, r(ptr), r(val)));
+            }
             Instr::CvtF32U32 { src, dst } => {
                 s.push_str(&format!("\tcvt.rn.f32.u32\t{}, {};\n", r(dst), r(src)));
             }
@@ -974,6 +1021,12 @@ fn to_ptx_one(p: &Program) -> String {
             }
             Instr::MinF32 { a, b, dst } => {
                 s.push_str(&format!("\tmin.f32\t{}, {}, {};\n", r(dst), r(a), r(b)))
+            }
+            Instr::MaxS32 { a, b, dst } => {
+                s.push_str(&format!("\tmax.s32\t{}, {}, {};\n", r(dst), r(a), r(b)))
+            }
+            Instr::MinS32 { a, b, dst } => {
+                s.push_str(&format!("\tmin.s32\t{}, {}, {};\n", r(dst), r(a), r(b)))
             }
             Instr::MaxF32 { a, b, dst } => {
                 s.push_str(&format!("\tmax.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -1339,6 +1392,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::JoinU64 { dst, lo, hi } => format!("join64 {}, {} -> {}", lo, hi, dst),
             Instr::CvtRoundF32 { mode, src, dst } => format!("cvt.{mode}.f32.f32 {} -> {}", src, dst),
             Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
+            Instr::SinF32 { src, dst } => format!("sin.approx.f32 {} -> {}", src, dst),
+            Instr::CosF32 { src, dst } => format!("cos.approx.f32 {} -> {}", src, dst),
             Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),
             Instr::Lg2F32 { src, dst } => format!("lg2.approx.f32 {} -> {}", src, dst),
             Instr::XorU32 { a, b, dst } => format!("xor.b32 {}, {} -> {}", a, b, dst),
@@ -1365,12 +1420,22 @@ pub fn to_otx(p: &Program) -> String {
             Instr::LdGlobalU64 { ptr, dst } => format!("ld.global.u64 {} -> {}", ptr, dst),
             Instr::StU64 { ptr, val } => format!("st.u64 {}, {}", ptr, val),
             Instr::LdGlobalU32 { ptr, dst } => format!("ld.global.u32 {} -> {}", ptr, dst),
+            Instr::LocalFrame { name, bytes } => format!("local.frame {}[{}]", name, bytes),
+            Instr::LocalAddr { dst, name } => format!("local.addr {} -> {}", name, dst),
+            Instr::LdLocal { ptr, dst, f32 } => {
+                format!("ld.local.{} {} -> {}", if *f32 { "f32" } else { "u32" }, ptr, dst)
+            }
+            Instr::StLocal { ptr, val, f32 } => {
+                format!("st.local.{} {}, {}", if *f32 { "f32" } else { "u32" }, ptr, val)
+            }
             Instr::CvtF32U32 { src, dst } => format!("cvt.f32.u32 {} -> {}", src, dst),
             Instr::CvtF32S32 { src, dst } => format!("cvt.f32.s32 {} -> {}", src, dst),
             Instr::Dp4a { a, b, acc, dst } => format!("dp4a {}, {}, {} -> {}", a, b, acc, dst),
             Instr::ShflDown { src, delta, dst } => format!("shfl.down {}, {} -> {}", src, delta, dst),
             Instr::ShflXor { src, delta, dst } => format!("shfl.xor {}, {} -> {}", src, delta, dst),
             Instr::MaxF32 { a, b, dst } => format!("max.f32 {}, {} -> {}", a, b, dst),
+            Instr::MaxS32 { a, b, dst } => format!("max.s32 {}, {} -> {}", a, b, dst),
+            Instr::MinS32 { a, b, dst } => format!("min.s32 {}, {} -> {}", a, b, dst),
             Instr::MinF32 { a, b, dst } => format!("min.f32 {}, {} -> {}", a, b, dst),
             Instr::MulHiU32 { a, b, dst } => format!("mul.hi.u32 {}, {} -> {}", a, b, dst),
             Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
