@@ -2353,6 +2353,9 @@ struct Ctx {
     /// Variables whose register holds a LOCAL address (`float * c = a_local_array;`). A local address is generic,
     /// so it must be read with `ld.local`, not `ld.global`.
     local_ptr_ty: std::collections::BTreeMap<String, Ty>,
+    /// Every file-scope constant already materialised into a register. Their names are aliased under each inlined
+    /// helper's rename prefix, because a constant is not a local and the rename must not hide it.
+    const_regs: Vec<(String, String)>,
     /// `float4 *` parameters, and `float4` locals (name -> the four f32 registers it occupies).
     vec4_ptrs: std::collections::BTreeSet<String>,
     vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
@@ -2627,6 +2630,11 @@ fn inline_call(
     }
     c.ncall += 1;
     let pfx = format!("__{}_c{}_", f.name, c.ncall);
+    // A file-scope constant used inside this helper arrives with the prefix attached. Alias every materialised
+    // constant under the prefix for the duration of the inlining, so no lookup path can miss it.
+    for (n, r) in c.const_regs.clone() {
+        c.regs.insert(format!("{pfx}{n}"), (r, Ty::U32));
+    }
 
     // evaluate arguments in the CALLER's scope before anything is renamed
     let mut bound: Vec<(String, Ty, Option<String>)> = Vec::new();
@@ -2855,6 +2863,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         shared_ty: Default::default(),
         shared_ptr_ty: Default::default(),
         local_ptr_ty: Default::default(),
+        const_regs: Vec::new(),
         vec4_ptrs: f.vec4.iter().cloned().collect(),
         vec4_locals: Default::default(),
         loops: Vec::new(),
@@ -2886,6 +2895,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         let r = c.fresh(Ty::U32, "const");
         c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: *v as u32 });
         c.regs.insert(n.clone(), (r.clone(), Ty::U32));
+        c.const_regs.push((n.clone(), r.clone()));
         const_pre.push((n.clone(), r));
     }
     // Materialise the members of every by-value aggregate parameter into their own registers: the parameter space
@@ -2933,6 +2943,31 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::AggInit(name, init) => {
+            // `const int4 fill4 = *(const int4 *) fill;` - an aggregate loaded straight from memory. Each member is
+            // a load at its own offset; evaluating the dereference as a value would load only the first word.
+            if let Expr::Elem(inner, _) = &**init {
+                let mut target = inner.as_ref();
+                while let Expr::Cast(x, _) = target {
+                    target = x.as_ref();
+                }
+                if let Some(sn) = match inner.as_ref() {
+                    Expr::Cast(_, FType::PtrStruct(sn) | FType::Struct(sn)) => Some(sn.clone()),
+                    _ => None,
+                } {
+                    if let Some(def) = c.table.structs.get(&sn).cloned() {
+                        let (addr, _) = expr(c, target)?;
+                        let regs = c.agg_regs.get(name).cloned().unwrap_or_default();
+                        for (fname, fft, off) in def.fields.clone() {
+                            if let Some(r) = regs.get(&fname).cloned() {
+                                let a = addr_add_imm(c, &addr, off as i64);
+                                let (v, _) = load_member(c, a, fft)?;
+                                c.prog.body.push(Instr::MovU32 { dst: r.clone(), src: v.clone() });
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let (_, ty) = expr(c, init)?;
             let src = c
                 .last_agg
