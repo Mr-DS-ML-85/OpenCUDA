@@ -453,6 +453,48 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
                 j += 1;
             }
             if let Some(sj) = semicolon {
+                // `static const int WARP_SIZE = 32;` at file scope is a named constant, and kernels use it. Record
+                // it instead of dropping it, so `int x[WARP_SIZE]` and `if (i < WARP_SIZE)` both fold.
+                {
+                    let mut k = p.i;
+                    let mut qual = false;
+                    while k < sj {
+                        match &p.t[k].0 {
+                            Tok::Ident(w) if matches!(w.as_str(), "const" | "constexpr" | "static" | "inline") => {
+                                qual = true;
+                                k += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if qual {
+                        let mut words: Vec<String> = Vec::new();
+                        while k < sj {
+                            match &p.t[k].0 {
+                                Tok::Ident(w) => { words.push(w.clone()); k += 1; }
+                                _ => break,
+                            }
+                        }
+                        // `const TYPE NAME = expr`
+                        if words.len() >= 2
+                            && p.t.get(k).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
+                        {
+                            let name = words.last().cloned().unwrap_or_default();
+                            let mut sub = P {
+                                t: p.t[k + 1..sj].to_vec(),
+                                i: 0,
+                                types: p.types.clone(),
+                            };
+                            sub.t.push((Tok::Eof, sub.t.last().map(|(_, o)| *o).unwrap_or(0)));
+                            if let Ok(e) = parse_expr(&mut sub) {
+                                let consts = p.types.consts.clone();
+                                if let Some(v) = fold_const(&e, &consts) {
+                                    p.types.consts.insert(name, v);
+                                }
+                            }
+                        }
+                    }
+                }
                 if sj < p.t.len() {
                     skipped.push(format!("declaration ending at token {sj}"));
                 }
@@ -1620,7 +1662,12 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                             depth -= 1;
                             j += 1;
                             if depth == 0 {
-                                ok = p.t.get(j).map(|(t, _)| t == &Tok::Punct('(')).unwrap_or(false);
+                                // the arguments are followed by `(` for a call, or by `::` for a qualified name
+                                ok = p
+                                    .t
+                                    .get(j)
+                                    .map(|(t, _)| t == &Tok::Punct('(') || t == &Tok::Punct(':'))
+                                    .unwrap_or(false);
                                 break;
                             }
                         }
@@ -1630,6 +1677,50 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 }
                 if ok {
                     p.i = j;
+                }
+            }
+            // `X::name(...)` and `X<T,...>::name(...)`: a qualified name. Our helpers are inlined with their types
+            // erased, so the qualifier carries nothing we can act on and the LAST name is the function - which is
+            // exactly what `block_reduce<method,T>::reduce(...)` and `ggml_cuda_pool_alloc<T>::alloc(...)` mean.
+            if p.peek() == &Tok::Punct(':') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct(':')).unwrap_or(false) {
+                while p.peek() == &Tok::Punct(':')
+                    && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct(':')).unwrap_or(false)
+                {
+                    p.i += 2;
+                    if let Tok::Ident(m) = p.peek().clone() {
+                        p.i += 1;
+                        // a member may itself carry template arguments: `X::template f<T>(...)`
+                        if p.peek() == &Tok::Punct('<') {
+                            let mut j = p.i;
+                            let mut depth = 0i32;
+                            while j < p.t.len() {
+                                match &p.t[j].0 {
+                                    Tok::Punct('<') => { depth += 1; j += 1; }
+                                    Tok::Punct('>') => { depth -= 1; j += 1; if depth == 0 { break; } }
+                                    Tok::Punct(';') | Tok::Eof => break,
+                                    _ => j += 1,
+                                }
+                            }
+                            if p.t.get(j).map(|(t, _)| t == &Tok::Punct('(')).unwrap_or(false) {
+                                p.i = j;
+                            }
+                        }
+                        if p.peek() == &Tok::Punct('(') {
+                            p.i += 1;
+                            let mut args = Vec::new();
+                            if p.peek() != &Tok::Punct(')') {
+                                loop {
+                                    args.push(parse_arg(p)?);
+                                    if p.eat_punct(',') { continue; }
+                                    break;
+                                }
+                            }
+                            p.expect_punct(')')?;
+                            return Ok(Expr::Call(m, args));
+                        }
+                        // `enum class M { V }; ... M::V` - a qualified constant: resolve by its last name.
+                        return Ok(Expr::Var(m));
+                    }
                 }
             }
             // `name(args)` is an intrinsic call. Checked here, before the builtin and index branches, and after
@@ -1773,6 +1864,16 @@ impl Ctx {
             .get(name)
             .cloned()
             .ok_or_else(|| format!("unknown variable `{name}`"))
+    }
+
+    /// A named constant collected from an `enum` or a `const` local. Expressions reach for these through `Var`,
+    /// and before this an enum constant was only visible to the *folding* pass - so `M::V` in code failed with
+    /// "unknown variable V" even though the table had it.
+    fn const_of(&mut self, name: &str) -> Option<(String, Ty)> {
+        let v = *self.table.consts.get(name)?;
+        let r = self.fresh(Ty::U32, "const");
+        self.prog.body.push(Instr::SetImm { dst: r.clone(), imm: v as u32 });
+        Some((r, Ty::U32))
     }
 }
 
@@ -2879,7 +2980,10 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 None => Err(format!("unsupported in this subset: the intrinsic `{other}`")),
             },
         },
-        Expr::Var(n) => c.var(n),
+        // A name that is not a variable may still be a named constant: an enum value, or a `const int` local that
+        // was folded at declaration. Without this fallback `o[0] = M::V;` said "unknown variable V" although the
+        // constant was in the table the whole time.
+        Expr::Var(n) => c.var(n).or_else(|e| c.const_of(n).ok_or(e)),
         Expr::Builtin(b) => {
             // The components of the thread index, each on its own. `Tidx` is the COMPOSITE
             // `blockIdx.x*blockDim.x + threadIdx.x`, and emitting it for an isolated `blockIdx.x` would compute
@@ -4574,6 +4678,7 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
         Tok::Ident(s) if matches!(s.as_str(), "struct" | "union" | "enum") => Some(s),
         _ => None,
     };
+
     if let Some(k) = &kind {
         if !is_typedef || matches!(k.as_str(), "struct" | "union" | "enum") {
             // `struct X {`, `enum X {`, or `typedef struct { ... }`
@@ -4583,6 +4688,15 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
         }
     } else if is_typedef {
         // plain `typedef <base> Alias;`
+    }
+    // `enum class M { ... }` / `enum struct M { ... }`: the class-key belongs to the enum declaration. Reading it
+    // as the tag meant the constants were never collected, so `M::V` failed with "unknown variable V".
+    if matches!(kind.as_deref(), Some("enum")) {
+        if let Tok::Ident(k) = p.peek().clone() {
+            if k == "class" || k == "struct" {
+                p.i += 1;
+            }
+        }
     }
 
     // Tag name, only when this really is `struct X` / `union X` / `enum X`. Without the gate, `typedef uint16_t

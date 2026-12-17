@@ -94,6 +94,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/helpers/launch_params.c` | the load/resolve/attribute/launch harness; dlopen, no CUDA toolkit |
 | `tests/build_launch_params.sh` | build that harness into build/launch_params |
 | `tests/make_own_cubin.sh` | build a corpus from this tree with otxas, no vendor images needed |
+| `tests/control_field_census.py` | count stall/yield/barrier/reuse fields across every .text word in a corpus |
 | `tests/fetch_vendor_cubins.sh` | vendor images as local RE input in .cache/ (gitignored, never committed) |
 | `tests/no_nvidia_headers_test.sh` | R16: no vendor header is read, no vendor image is a dependency |
 | `tests/write_channel_test.sh` | device memory filled, passed as parameters and read back (the write channel) |

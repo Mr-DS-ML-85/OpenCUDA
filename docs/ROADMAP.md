@@ -87,6 +87,11 @@ because the ✗ rows are exactly where the next agent should spend its first hou
 ---
 
 
+| R17 | **A published RE claim is a hypothesis until it is counted here.** When outside work states a field, a bit position or a mechanism, record it in `spec/re/` with its source and confidence, then falsify it against artifacts we hold — normally one pass over bytes, no vendor tool. State the ceiling: a count that cannot separate two meanings of the same bits is a ceiling, not a measurement of either. | `spec/re/sass-control-word.md` was written from three published sources and immediately produced a local number (2.5 % of cuBLAS instruction words carry bits 122–124) plus the reason it is only an upper bound. Without the rule the number would have become "cuBLAS uses the priority field". |
+
+---
+
+
 ## Mechanisms — what an agent must actually do
 
 These are the tools and methods in this repo. Each row says what it answers and where it lives. Use them in

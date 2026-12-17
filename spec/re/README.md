@@ -27,6 +27,7 @@ The same rule applies to artefacts we reverse: one document per format, method f
 | bandwidth report method | [`bandwidth-report-method.md`](bandwidth-report-method.md) | device clock + paired measurement: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound (91 % of peak) |
 | one kernel on three ISAs | [`crossarch-isen.md`](crossarch-isen.md) | 27 kernels built for sm_70/75/80 from identical source: 63 of 76 opcodes (83 %) are shared, and the per-ISA deltas are listed |
 | sm_80 instruction format | [`sm80-sass-encoding.md`](sm80-sass-encoding.md) | 16-byte stride, control word location, opcode field, `EXIT`, anchors, and the two refuted hypotheses |
+| SASS control word (scheduling) | [`sass-control-word.md`](sass-control-word.md) | the published 23-bit map (stall/yield/barriers/reuse) with corroboration, the 3-bit field nvcc never emits and what it implies for `C2`, and the machine description inside `nvdisasm` — plus the one experiment that needs no vendor tool |
 
 ## Documentation rule for this directory
 
