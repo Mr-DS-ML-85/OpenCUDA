@@ -359,11 +359,16 @@ Now also done and verified on hardware (0 wrong against a CPU reference in each 
 **Multiple functions are now in too**: any number of `__device__` helpers plus one `__global__` kernel, inlined at
 each call site with alpha-renamed locals, helper-calling-helper verified on hardware against a CPU reference.
 
-**Still refused, so the module is not ticked.** The order is now measured by feeding the real sources to
-`libonvrtc` (`tests/llamacpp_compile_probe.py`): **0 of 40 files compile, and every one of them stops at byte 0 on a
-preprocessor `#`** — 19 on `expected identifier, found Punct('#')`, the rest inside templates. So the next layer is
-the **preprocessor** (`#include`, `#define`, `#ifdef`), ahead of `half2` (438 uses), `struct` (178), `switch` (118),
-`extern` (99), `typedef` (83). `goto` is refused and **never used**, so it costs nothing.
+**Also done since**: the **preprocessor** (`#include "local"` with `-I` and `#pragma once`, `#define` object- and
+function-like, `#ifdef`/`#if`/`#elif`/`#else` with a real integer-expression evaluator, `#error`, line
+continuations, the predefined macros nvrtc supplies), **declaration skipping** (function-pointer `typedef`s,
+`extern "C" {}`, prototypes — skipped *and recorded in the program log*), variadic/anonymous template packs,
+`template <>`, unnamed parameters, `float&&`, `noexcept`, `__host__`, `__launch_bounds__`, and C's usual promotion of
+an integer operand in float arithmetic (which had been emitting `mul.f32` with a `%r` operand — invalid PTX).
+
+**Still refused, so the module is not ticked.** `tests/llamacpp_compile_probe.py` now reports the next blocker over
+40 real files as **`type struct`** — user-defined struct types, the 178-use gap the census predicted — then `half2`
+(438), `switch` (118), `typedef` (83), `union` (3). `goto` is refused and **never used**.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 

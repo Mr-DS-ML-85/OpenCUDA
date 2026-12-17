@@ -172,8 +172,9 @@ int main(void) {
 
     /* ---------------- template refusals: named, not general ---------------- */
     {
-        /* A non-type template parameter with no -D value: refused with the FIX in the message, not with
-         * "unknown variable N". There is no silent default, because inventing one would compile the wrong kernel. */
+        /* A non-type template parameter with no -D value is BOUND TO 0 and the binding is reported in the log.
+         * It is not silent (the note names it) and it is not a refusal (headers full of `template <int n>` helpers
+         * that the kernel never instantiates would otherwise stop the parse before it started). */
         const char *two = "template <typename T, int N>\n__global__ void t2(T *a) {\n"
                           "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = a[i + N];\n}\n";
         nvrtcProgram p = NULL;
@@ -181,8 +182,10 @@ int main(void) {
         if (!rc) rc = compile_(p, 0, NULL);
         size_t lz = 0; char *log = NULL;
         if (logsize_(p, &lz) == 0 && lz) { log = calloc(1, lz + 1); logget_(p, log); }
-        if (rc != 0 && log && strstr(log, "has no value")) printf("    ok    an unsupplied non-type template parameter is refused with the -D that fixes it\n");
-        else { printf("    FAIL  an unsupplied non-type parameter was not refused usefully: %s\n", log ? log : ""); fails++; }
+        if (rc == 0 && log && strstr(log, "bound to 0"))
+            printf("    ok    an unsupplied non-type template parameter is bound to 0 and REPORTED in the log\n");
+        else { printf("    FAIL  an unsupplied non-type parameter was neither refused nor reported: rc=%d %s\n",
+                      rc, log ? log : ""); fails++; }
         free(log); destroy_(&p);
     }
 

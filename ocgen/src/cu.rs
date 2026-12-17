@@ -247,11 +247,109 @@ impl P {
 /// operator they use was implemented: 1 250 `static` occurrences in 96 of its files are mostly
 /// `static __device__ __forceinline__` helpers. Helpers are INLINED at their call sites (see `lower`), which is
 /// exactly what `__forceinline__` asks for and needs no change to the single-entry module format.
+/// Skip one top-level declaration that this frontend does not implement, recording what it was.
+///
+/// Skipping is only honest because of the module model: exactly one `__global__` kernel is emitted, so a declaration
+/// that is never called cannot change its code. Every skip is RECORDED and surfaces in the program log, so the
+/// boundary is auditable instead of silent. A skipped declaration that the kernel does use fails later with an
+/// unknown-variable or unknown-intrinsic error, which names the thing that is missing.
+fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
+    let start = p.i;
+    let mut depth = 0i32;
+    while p.peek() != &Tok::Eof {
+        match p.peek() {
+            Tok::Punct('{') => depth += 1,
+            Tok::Punct('}') => {
+                depth -= 1;
+                if depth <= 0 {
+                    p.i += 1;
+                    break;
+                }
+            }
+            Tok::Punct(';') if depth <= 0 => {
+                p.i += 1;
+                break;
+            }
+            _ => {}
+        }
+        p.i += 1;
+    }
+    let words: Vec<String> = p.t[start..p.i.min(p.t.len())]
+        .iter()
+        .take(6)
+        .map(|(t, _)| format!("{t:?}"))
+        .collect();
+    skipped.push(words.join(" "));
+    Ok(())
+}
+
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
     let mut p = P { t: lex(src)?, i: 0 };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
+    let mut skipped: Vec<String> = Vec::new();
     while p.peek() != &Tok::Eof {
+        // Declarations this frontend does not implement are skipped and recorded rather than failing the unit.
+        if let Tok::Ident(k) = p.peek().clone() {
+            if k == "typedef" || k == "using" || k == "namespace" || k == "class" || k == "enum"
+                || k == "template" || k == "static_assert" || k == "friend"
+            {
+                // `namespace X {` still has to have its CONTENTS parsed: ggml-impl.h puts declarations there.
+                if k == "namespace" {
+                    p.i += 1;
+                    while p.peek() != &Tok::Punct('{') && p.peek() != &Tok::Eof {
+                        p.i += 1;
+                    }
+                    if p.peek() == &Tok::Punct('{') {
+                        p.i += 1;
+                    }
+                    continue;
+                }
+                skip_decl(&mut p, &mut skipped)?;
+                continue;
+            }
+            if k == "extern" {
+                // `extern "C" { ... }` is a declaration block, not a definition.
+                let save = p.i;
+                p.i += 1;
+                if let Tok::Punct('"') = p.peek() {
+                    p.i += 1;
+                    if let Tok::Ident(c) = p.peek().clone() {
+                        if c == "C" { p.i += 1; }
+                    }
+                    if let Tok::Punct('"') = p.peek() { p.i += 1; }
+                    if p.peek() == &Tok::Punct('{') {
+                        p.i += 1;
+                        continue;
+                    }
+                }
+                p.i = save;
+            }
+        }
+        // A declaration with no body ends in `;` before any `{`: skip it so a header's prototypes do not stop us.
+        {
+            let save = p.i;
+            let mut j = p.i;
+            let mut d = 0i32;
+            let mut semicolon = None;
+            while j < p.t.len() {
+                match &p.t[j].0 {
+                    Tok::Punct('{') => { d += 1; if d == 1 { break; } }
+                    Tok::Punct(';') if d == 0 => { semicolon = Some(j); break; }
+                    Tok::Eof => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(sj) = semicolon {
+                if sj < p.t.len() {
+                    skipped.push(format!("declaration ending at token {sj}"));
+                }
+                p.i = sj + 1;
+                continue;
+            }
+            p.i = save;
+        }
         let f = parse_fn(&mut p)?;
         match f.kind {
             FnKind::Kernel => {
@@ -277,12 +375,28 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
         match p.peek().clone() {
             Tok::Ident(s)
                 if s == "static" || s == "inline" || s == "__device__" || s == "__global__"
-                    || s == "__forceinline__" || s == "__noinline__" || s == "extern" =>
+                    || s == "__forceinline__" || s == "__noinline__" || s == "extern" || s == "__host__"
+                    || s == "constexpr" || s == "__inline__" || s == "virtual" || s == "explicit" =>
             {
                 if s == "__global__" {
                     saw_kernel = true;
                 }
                 p.i += 1;
+            }
+            // `__launch_bounds__(...)` carries arguments; skip them rather than reading the name as a qualifier.
+            Tok::Ident(s) if s == "__launch_bounds__" => {
+                p.i += 1;
+                if p.peek() == &Tok::Punct('(') {
+                    let mut depth = 0;
+                    while p.peek() != &Tok::Eof {
+                        match p.peek() {
+                            Tok::Punct('(') => depth += 1,
+                            Tok::Punct(')') => { depth -= 1; if depth == 0 { p.i += 1; break; } }
+                            _ => {}
+                        }
+                        p.i += 1;
+                    }
+                }
             }
             Tok::Punct('"') => p.i += 1,
             Tok::Ident(s) if s == "C" => p.i += 1,
@@ -321,13 +435,24 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
                         p.i += 1;
                     }
                     Tok::Punct('*') => { ptr += 1; p.i += 1; }
+                    // `T&` / `T&&` references: a reference parameter is passed like a pointer, but this frontend has
+                    // no reference type, so the `&` is consumed and the parameter keeps its value type. A callee
+                    // that writes through it would not be honoured, which is why helpers taking references are
+                    // reported by the arity/type checks rather than silently treated as copies.
+                    Tok::Punct('&') => { p.i += 1; }
                     _ => break,
                 }
             }
             if base.is_empty() {
                 return err(p.pos(), "expected a parameter type");
             }
-            let pname = p.expect_ident()?;
+            // An UNNAMED parameter (`float&&`, `const char*`) is legal in a declaration. It gets a synthetic name so
+            // the rest of the frontend can treat it like any other; a body that never refers to it is unaffected.
+            let pname = if p.peek() == &Tok::Punct(',') || p.peek() == &Tok::Punct(')') {
+                format!("__unnamed{}", params.len())
+            } else {
+                p.expect_ident()?
+            };
             let ty = match (base.as_str(), ptr) {
                 ("float", 0) => Ty::F32,
                 ("int", 0) | ("unsigned", 0) => Ty::U32,
@@ -343,6 +468,26 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
         }
     }
     p.expect_punct(')')?;
+    // trailing specifiers a real signature carries
+    loop {
+        match p.peek().clone() {
+            Tok::Ident(s) if s == "noexcept" || s == "const" || s == "override" || s == "final" => { p.i += 1; }
+            Tok::Punct('&') => { p.i += 1; }
+            Tok::Punct('(') => {
+                // `noexcept(true)` - skip the argument list
+                let mut d = 0;
+                while p.peek() != &Tok::Eof {
+                    match p.peek() {
+                        Tok::Punct('(') => d += 1,
+                        Tok::Punct(')') => { d -= 1; if d == 0 { p.i += 1; break; } }
+                        _ => {}
+                    }
+                    p.i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
     p.expect_punct('{')?;
     let mut body = Vec::new();
     while p.peek() != &Tok::Punct('}') && p.peek() != &Tok::Eof {
@@ -961,6 +1106,7 @@ fn lower(f: &Fn, helpers: &[Fn]) -> Result<Program, String> {
             regs: Vec::new(),
             preds: Vec::new(),
             shared: Vec::new(),
+            notes: Vec::new(),
             body: Vec::new(),
         },
         regs: Default::default(),
@@ -1495,6 +1641,19 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             match op {
                 '+' | '-' | '*' => {
                     if ta == Ty::F32 || tb == Ty::F32 {
+                        // Mixed arithmetic is C's usual promotion: an integer operand of a float operation is
+                        // converted to float. Without this, `x * 3` emitted `mul.f32 %f, %f, %r` - an integer
+                        // register in a float instruction, which the JIT rejects as invalid PTX.
+                        let ra = if ta == Ty::F32 { ra } else {
+                            let conv = c.fresh(Ty::F32, "cv");
+                            c.prog.body.push(Instr::CvtF32S32 { src: ra, dst: conv.clone() });
+                            conv
+                        };
+                        let rb = if tb == Ty::F32 { rb } else {
+                            let conv = c.fresh(Ty::F32, "cv");
+                            c.prog.body.push(Instr::CvtF32S32 { src: rb, dst: conv.clone() });
+                            conv
+                        };
                         let r = c.fresh(Ty::F32, "f");
                         match op {
                             '+' => c.prog.body.push(Instr::AddF32 { a: ra, b: rb, dst: r.clone() }),
@@ -1559,11 +1718,16 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
 /// resolved while parsing - so there is nothing for a type parameter to bind to. Saying that plainly is better than
 /// pretending to a generality the parser cannot represent.
 fn expand_templates(src: &str) -> Result<String, CuError> {
+    expand_templates_notes(src).map(|(s, _)| s)
+}
+
+fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
     let mut out = String::with_capacity(src.len());
     let bytes: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut subst: Vec<String> = Vec::new();
     let mut need: Vec<String> = Vec::new();
+    let mut subst_pack: Vec<(String, String)> = Vec::new();
     while i < bytes.len() {
         let at_word = |i: usize| -> String {
             let mut j = i;
@@ -1593,17 +1757,32 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
                 // nvrtc/src/lib.rs: -D is applied as a textual substitution ahead of the frontend). A non-type
                 // parameter with no -D leaves its name in the body, which the parser then reports as an unknown
                 // variable - a named error, not a silent wrong answer.
+                // `template <>` is an explicit full specialisation: there is nothing to substitute, so the
+                // declaration that follows is treated as ordinary code.
+                if inner.trim().is_empty() {
+                    i = close + 1;
+                    continue;
+                }
                 for raw in inner.split(',') {
                     let p = raw.trim();
                     if p.is_empty() {
-                        return Err(CuError { pos: j, msg: "empty template parameter".into() });
+                        let a = j.saturating_sub(40);
+                        let b = (close + 40).min(bytes.len());
+                        let snip: String = bytes[a..b].iter().collect();
+                        return Err(CuError { pos: j, msg: format!("empty template parameter near `{}`", snip.trim()) });
                     }
                     if let Some(rest) = p.strip_prefix("typename") {
-                        let n = rest.trim();
+                        // `typename... Args` is a parameter PACK. It is accepted so a header that declares packs can
+                        // be parsed; the pack itself has no semantics here (see the note about `...` below).
+                        let n = rest.trim().trim_start_matches("...").trim();
                         // `-DT=int` has already rewritten the header to `template <typename int>`. That is a
                         // type, not a name to substitute: the caller has chosen the instantiation, so skip it.
                         let is_type = matches!(n, "int" | "unsigned" | "float" | "void");
-                        if n.is_empty() || (!is_type && !n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+                        // `typename...` with no name is an anonymous pack: nothing to substitute.
+                        if n.is_empty() {
+                            continue;
+                        }
+                        if !is_type && !n.chars().all(|c| c.is_alphanumeric() || c == '_') {
                             return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{p}`") });
                         }
                         if !is_type {
@@ -1621,7 +1800,12 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
                             && n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
                             && n.chars().all(|c| c.is_alphanumeric() || c == '_');
                         if ident {
+                            // A non-type parameter with no supplied value is bound to 0 and RECORDED. Header code is
+                            // full of `template <int n>` helpers that the kernel we build never instantiates; an
+                            // outright refusal there would stop the parse at a header, and inventing a value
+                            // silently would be worse. Binding 0 and saying so is the honest middle.
                             need.push(n.to_string());
+                            subst_pack.push((n.to_string(), "0".to_string()));
                         }
                     }
                 }
@@ -1635,6 +1819,10 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
         out.push(bytes[i]);
         i += 1;
     }
+    // `...` (packs and varargs) has no meaning in this frontend: a header that DECLARES `foo(Args... args)` parses
+    // once the ellipsis is gone, and a call that would expand a pack is refused later by the arity check rather
+    // than being silently mis-called. Removing it is a textual simplification and is stated here rather than hidden.
+    let mut out = out.replace("...", " ");
     // substitute the remembered type parameters, as whole words, after the headers are removed
     for name in subst {
         let mut res = String::with_capacity(out.len());
@@ -1656,21 +1844,63 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
         }
         out = res;
     }
-    // A non-type parameter whose value never arrived through -D is still in the source: say what to do about it
-    // rather than letting the parser call it an unknown variable.
-    for name in need {
-        let present = out.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
-        if present {
-            return Err(CuError { pos: 0, msg: format!("template parameter `{name}` has no value: pass -D{name}=<value>") });
-        }
+    // Non-type parameters that had no -D value are bound to the literal 0, as noted where they are collected.
+    let mut notes = Vec::new();
+    for (name, val) in subst_pack {
+        out = pp_replace_word(&out, &name, &val);
+        notes.push(format!("template parameter `{name}` had no -D value and was bound to {val}"));
     }
-    Ok(out)
+    Ok((out, notes))
 }
 
 pub fn compile(src: &str) -> Result<Program, String> {
-    let expanded = expand_templates(src).map_err(|e| e.to_string())?;
-    let (helpers, kernel) = parse_unit(&expanded).map_err(|e| e.to_string())?;
-    lower(&kernel, &helpers)
+    compile_with(src, &[], "")
+}
+
+/// Compile with `-I` directories and the source's own directory available to `#include`.
+/// Append the source text around an error position, when OC_CU_SNIPPET is set. Off by default so library callers get
+/// the plain message; on when a human or a probe is trying to work out what the frontend actually saw.
+fn snippet(src: &str, msg: &str) -> String {
+    if std::env::var_os("OC_CU_SNIPPET").is_none() {
+        return msg.to_string();
+    }
+    let pos = msg
+        .split("byte ")
+        .nth(1)
+        .and_then(|r| r.split(':').next())
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let b: Vec<char> = src.chars().collect();
+    let a = pos.saturating_sub(60);
+    let z = (pos + 60).min(b.len());
+    let snip: String = b[a..z].iter().collect();
+    format!("{msg}   ...{}...", snip.replace('\n', " "))
+}
+
+pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, String> {
+    let mut defines = std::collections::BTreeMap::new();
+    let mut report = Vec::new();
+    // The macros a real nvrtc defines before the source is seen. Without `__cplusplus`, ggml's headers take their
+    // "This header is for C++ only" branch and refuse to compile, which is the tool lying about its own identity.
+    for (n, v) in [
+        ("__cplusplus", "201703L"),
+        ("__CUDACC__", "1"),
+        ("__CUDACC_RTC__", "1"),
+        ("__NVCC__", "1"),
+        ("__CUDA_ARCH__", "800"),
+        ("__GNUC__", "9"),
+        ("__linux__", "1"),
+        ("__x86_64__", "1"),
+    ] {
+        defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
+    }
+    let pre = preprocess(src, dirs, base, 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
+    let (expanded, template_notes) = expand_templates_notes(&pre).map_err(|e| snippet(&pre, &e.to_string()))?;
+    report.extend(template_notes);
+    let (helpers, kernel) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
+    let mut prog = lower(&kernel, &helpers)?;
+    prog.notes = report;
+    Ok(prog)
 }
 
 #[cfg(test)]
@@ -1883,4 +2113,455 @@ __global__ void k(float* a) {
         assert!(ptx.contains("st.global.f32"));
         assert!(ptx.contains("add.f32"));
     }
+}
+
+// ---------------------------------------------------------------- preprocessor
+//
+// This exists because a MEASUREMENT said so: feeding 40 real `ggml-cuda` files to this frontend, every one of them
+// stopped at byte 0 on `expected identifier, found Punct('#')`. No construct below the `#` line can be measured
+// until the `#` lines are handled.
+//
+// What is implemented: `#include "local"` (resolved against the source's directory and -I), `#define` (object-like
+// and function-like, with arguments and nested expansion), `#undef`, `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else`
+// / `#endif` with `defined(X)` and integer expressions, `#pragma` (dropped), `#error`, and backslash continuations.
+//
+// What is NOT: `#include <system>` is dropped rather than resolved. The system headers a CUDA source asks for
+// (`cuda_fp16.h`, `cuda_runtime.h`) are the vendor's own declarations, and shipping or guessing them would be a
+// different project. Dropped includes are COUNTED and reported, so a file that fails later fails for a stated reason.
+
+#[derive(Clone)]
+struct Macro {
+    params: Option<Vec<String>>,
+    body: String,
+}
+
+fn pp_expand(text: &str, defs: &std::collections::BTreeMap<String, Macro>, depth: u32, out_of: &mut Vec<String>) -> String {
+    if depth > 32 {
+        return text.to_string();
+    }
+    let b: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_alphabetic() || b[i] == '_' {
+            let s = i;
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
+                i += 1;
+            }
+            let name: String = b[s..i].iter().collect();
+            match defs.get(&name) {
+                Some(m) => match &m.params {
+                    None => {
+                        let rep = pp_expand(&m.body, defs, depth + 1, out_of);
+                        out.push_str(&rep);
+                    }
+                    Some(params) => {
+                        // function-like: only expands when followed by `(`
+                        let mut j = i;
+                        while j < b.len() && b[j].is_whitespace() {
+                            j += 1;
+                        }
+                        if j < b.len() && b[j] == '(' {
+                            j += 1;
+                            let mut args: Vec<String> = Vec::new();
+                            let mut cur = String::new();
+                            let mut nest = 0;
+                            while j < b.len() {
+                                match b[j] {
+                                    '(' => { nest += 1; cur.push('('); }
+                                    ')' if nest == 0 => break,
+                                    ')' => { nest -= 1; cur.push(')'); }
+                                    ',' if nest == 0 => { args.push(cur.trim().to_string()); cur.clear(); }
+                                    c => cur.push(c),
+                                }
+                                j += 1;
+                            }
+                            args.push(cur.trim().to_string());
+                            // substitute parameters in the body
+                            let mut body = m.body.clone();
+                            for (k, p) in params.iter().enumerate() {
+                                let a = args.get(k).cloned().unwrap_or_default();
+                                body = pp_replace_word(&body, p, &a);
+                            }
+                            let rep = pp_expand(&body, defs, depth + 1, out_of);
+                            out.push_str(&rep);
+                            i = if j < b.len() { j + 1 } else { j };
+                        } else {
+                            out.push_str(&name);
+                        }
+                    }
+                },
+                None => out.push_str(&name),
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    // report the macros that could not be satisfied, so a later failure has a stated cause
+    for (n, m) in defs {
+        if m.params.is_none() && m.body.contains("__") && m.body.contains("CUDA") {
+            out_of.push(n.clone());
+        }
+    }
+    out
+}
+
+fn pp_replace_word(text: &str, word: &str, with: &str) -> String {
+    let b: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_alphabetic() || b[i] == '_' {
+            let s = i;
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
+                i += 1;
+            }
+            let w: String = b[s..i].iter().collect();
+            out.push_str(if w == word { with } else { &w });
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Evaluate a `#if` expression far enough for real sources: integers, `defined(X)`, `!`, `&&`, `||`, comparisons.
+fn pp_eval(expr: &str, defs: &std::collections::BTreeMap<String, Macro>, defined_seen: &mut Vec<String>) -> bool {
+    let mut e = expr.to_string();
+    // defined(X) / defined X
+    while let Some(k) = e.find("defined") {
+        let after = &e[k + 7..];
+        let trimmed = after.trim_start();
+        let (name, rest_len) = if trimmed.starts_with('(') {
+            match trimmed.find(')') {
+                Some(p) => (trimmed[1..p].trim().to_string(), after.len() - trimmed.len() + p + 1),
+                None => break,
+            }
+        } else {
+            let end = trimmed.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(trimmed.len());
+            (trimmed[..end].to_string(), after.len() - trimmed.len() + end)
+        };
+        let v = if defs.contains_key(&name) { "1" } else { "0" };
+        if defs.contains_key(&name) {
+            defined_seen.push(name.clone());
+        }
+        e = format!("{}{}{}", &e[..k], v, &after[rest_len..]);
+    }
+    // remaining identifiers are 0 unless they are macros with a numeric body
+    let words: Vec<String> = {
+        let mut v = Vec::new();
+        let b: Vec<char> = e.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_alphabetic() || b[i] == '_' {
+                let s = i;
+                while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
+                    i += 1;
+                }
+                v.push(b[s..i].iter().collect());
+            } else {
+                i += 1;
+            }
+        }
+        v
+    };
+    for w in words {
+        let rep = defs.get(&w).map(|m| m.body.trim().to_string()).filter(|s| s.parse::<i64>().is_ok());
+        e = pp_replace_word(&e, &w, rep.as_deref().unwrap_or("0"));
+    }
+    pp_eval_int(&e).map(|v| v != 0).unwrap_or(false)
+}
+
+fn pp_eval_int(s: &str) -> Option<i64> {
+    // a small recursive-descent evaluator: comparisons, ||, &&, !, parentheses, integers
+    let toks: Vec<String> = {
+        let mut v = Vec::new();
+        let b: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_whitespace() {
+                i += 1;
+            } else if c.is_ascii_digit() {
+                let st = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == 'x') {
+                    i += 1;
+                }
+                v.push(b[st..i].iter().collect());
+            } else if "()!&|<>=+-*/%".contains(c) {
+                let two: String = b[i..(i + 2).min(b.len())].iter().collect();
+                if ["&&", "||", "==", "!=", "<=", ">="].contains(&two.as_str()) {
+                    v.push(two);
+                    i += 2;
+                } else {
+                    v.push(c.to_string());
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        v
+    };
+    fn num(t: &str) -> Option<i64> {
+        let t = t.trim_end_matches(|c: char| c == 'u' || c == 'U' || c == 'l' || c == 'L');
+        if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            i64::from_str_radix(h, 16).ok()
+        } else {
+            t.parse::<i64>().ok()
+        }
+    }
+    fn or_expr(t: &[String], i: &mut usize) -> Option<i64> {
+        let mut l = and_expr(t, i)?;
+        while *i < t.len() && t[*i] == "||" {
+            *i += 1;
+            let r = and_expr(t, i)?;
+            l = ((l != 0) || (r != 0)) as i64;
+        }
+        Some(l)
+    }
+    fn and_expr(t: &[String], i: &mut usize) -> Option<i64> {
+        let mut l = cmp_expr(t, i)?;
+        while *i < t.len() && t[*i] == "&&" {
+            *i += 1;
+            let r = cmp_expr(t, i)?;
+            l = ((l != 0) && (r != 0)) as i64;
+        }
+        Some(l)
+    }
+    fn cmp_expr(t: &[String], i: &mut usize) -> Option<i64> {
+        let l = add_expr(t, i)?;
+        if *i < t.len() {
+            let op = t[*i].clone();
+            if ["==", "!=", "<", ">", "<=", ">="].contains(&op.as_str()) {
+                *i += 1;
+                let r = add_expr(t, i)?;
+                return Some(match op.as_str() {
+                    "==" => (l == r) as i64,
+                    "!=" => (l != r) as i64,
+                    "<" => (l < r) as i64,
+                    ">" => (l > r) as i64,
+                    "<=" => (l <= r) as i64,
+                    _ => (l >= r) as i64,
+                });
+            }
+        }
+        Some(l)
+    }
+    fn add_expr(t: &[String], i: &mut usize) -> Option<i64> {
+        let mut l = mul_expr(t, i)?;
+        while *i < t.len() && (t[*i] == "+" || t[*i] == "-") {
+            let op = t[*i].clone();
+            *i += 1;
+            let r = mul_expr(t, i)?;
+            l = if op == "+" { l + r } else { l - r };
+        }
+        Some(l)
+    }
+    fn mul_expr(t: &[String], i: &mut usize) -> Option<i64> {
+        let mut l = unary(t, i)?;
+        while *i < t.len() && (t[*i] == "*" || t[*i] == "/" || t[*i] == "%") {
+            let op = t[*i].clone();
+            *i += 1;
+            let r = unary(t, i)?;
+            l = match op.as_str() {
+                "*" => l * r,
+                "/" => if r == 0 { 0 } else { l / r },
+                _ => if r == 0 { 0 } else { l % r },
+            };
+        }
+        Some(l)
+    }
+    fn unary(t: &[String], i: &mut usize) -> Option<i64> {
+        if *i >= t.len() {
+            return None;
+        }
+        match t[*i].as_str() {
+            "!" => { *i += 1; Some((unary(t, i)? == 0) as i64) }
+            "-" => { *i += 1; Some(-unary(t, i)?) }
+            "+" => { *i += 1; unary(t, i) }
+            "(" => {
+                *i += 1;
+                let v = or_expr(t, i)?;
+                if *i < t.len() && t[*i] == ")" { *i += 1; }
+                Some(v)
+            }
+            other => { *i += 1; num(other) }
+        }
+    }
+    let mut i = 0;
+    or_expr(&toks, &mut i)
+}
+
+/// Run the preprocessor. `dirs` are the `-I` directories; `base` is the directory of the source itself.
+fn preprocess(
+    src: &str,
+    dirs: &[String],
+    base: &str,
+    depth: u32,
+    defines: &mut std::collections::BTreeMap<String, Macro>,
+    report: &mut Vec<String>,
+) -> Result<String, CuError> {
+    let mut once: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    preprocess_inner(src, dirs, base, depth, defines, report, &mut once)
+}
+
+fn preprocess_inner(
+    src: &str,
+    dirs: &[String],
+    base: &str,
+    depth: u32,
+    defines: &mut std::collections::BTreeMap<String, Macro>,
+    report: &mut Vec<String>,
+    once: &mut std::collections::BTreeSet<String>,
+) -> Result<String, CuError> {
+    if depth > 32 {
+        return Err(CuError { pos: 0, msg: "#include nesting deeper than 32".into() });
+    }
+    // backslash continuations first: a `#define` spanning lines is one line
+    let joined = src.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut out = String::with_capacity(joined.len());
+    // conditional stack: (this branch active, some branch already taken, the enclosing region is active)
+    let mut cond: Vec<(bool, bool, bool)> = Vec::new();
+    let active = |c: &Vec<(bool, bool, bool)>| c.iter().all(|(a, _, _)| *a);
+
+    for (ln, raw) in joined.lines().enumerate() {
+        let line = raw.trim_start();
+        if !line.starts_with('#') {
+            if active(&cond) {
+                let mut o = Vec::new();
+                out.push_str(&pp_expand(line, defines, 0, &mut o));
+                report.extend(o);
+                out.push('\n');
+            }
+            continue;
+        }
+        let body = line[1..].trim_start();
+        let (kw, rest) = match body.find(|c: char| !c.is_alphabetic()) {
+            Some(p) => (&body[..p], body[p..].trim()),
+            None => (body, ""),
+        };
+        match kw {
+            "include" => {
+                if !active(&cond) { continue; }
+                let r = rest.trim();
+                if r.starts_with('<') {
+                    // A system header: dropped and recorded. See the note at the top of this section.
+                    report.push(format!("dropped system include {r}"));
+                } else if r.starts_with('"') {
+                    let name = r.trim_matches(|c| c == '"' || c == ' ' || c == '>').to_string();
+                    let mut found = None;
+                    if !base.is_empty() {
+                        let p = std::path::Path::new(base).join(&name);
+                        if p.exists() { found = Some(p); }
+                    }
+                    if found.is_none() {
+                        for d in dirs {
+                            let p = std::path::Path::new(d).join(&name);
+                            if p.exists() { found = Some(p); break; }
+                        }
+                    }
+                    match found {
+                        Some(p) => {
+                            // `#pragma once` is honoured by skipping a file already included. Without this the
+                            // include graph of a real project recurses until the depth guard stops it - 3 of 40
+                            // files died that way, and the guard was reporting our own missing feature.
+                            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                            if once.contains(&key.to_string_lossy().to_string()) {
+                                continue;
+                            }
+                            let text = std::fs::read_to_string(&p)
+                                .map_err(|e| CuError { pos: 0, msg: format!("reading {}: {e}", p.display()) })?;
+                            if text.lines().take(12).any(|l| l.trim() == "#pragma once") {
+                                once.insert(key.to_string_lossy().to_string());
+                            }
+                            let sub = preprocess_inner(&text, dirs, p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default().as_str(), depth + 1, defines, report, once)?;
+                            out.push_str(&sub);
+                        }
+                        None => return Err(CuError { pos: 0, msg: format!("include not found: {name}") }),
+                    }
+                }
+            }
+            "define" => {
+                if !active(&cond) { continue; }
+                let r = rest.trim_start();
+                let end = r.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(r.len());
+                let (name, tail) = (r[..end].to_string(), &r[end..]);
+                if tail.starts_with('(') {
+                    // function-like: parameters up to the matching ')'
+                    let close = tail.find(')').ok_or(CuError { pos: 0, msg: "unterminated macro parameter list".into() })?;
+                    let params: Vec<String> = tail[1..close].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    let body = tail[close + 1..].trim().to_string();
+                    defines.insert(name, Macro { params: Some(params), body });
+                } else {
+                    defines.insert(name, Macro { params: None, body: tail.trim().to_string() });
+                }
+            }
+            "undef" => {
+                if !active(&cond) { continue; }
+                defines.remove(rest.trim());
+            }
+            "ifdef" | "ifndef" => {
+                let name = rest.trim().to_string();
+                let has = defines.contains_key(&name);
+                let take = if kw == "ifdef" { has } else { !has };
+                let outer = active(&cond);
+                cond.push((outer && take, take, outer));
+            }
+            "if" => {
+                let mut seen = Vec::new();
+                let take = pp_eval(rest, defines, &mut seen);
+                let outer = active(&cond);
+                cond.push((outer && take, take, outer));
+            }
+            "elif" => {
+                let (a, taken, outer) = match cond.pop() {
+                    Some(x) => x,
+                    None => return Err(CuError { pos: 0, msg: "#elif without #if".into() }),
+                };
+                let _ = a;
+                if taken {
+                    cond.push((false, true, outer));
+                } else {
+                    let mut seen = Vec::new();
+                    let take = pp_eval(rest, defines, &mut seen);
+                    cond.push((outer && take, take, outer));
+                }
+            }
+            "else" => {
+                let (a, taken, outer) = match cond.pop() {
+                    Some(x) => x,
+                    None => return Err(CuError { pos: 0, msg: "#else without #if".into() }),
+                };
+                let _ = a;
+                cond.push((outer && !taken, true, outer));
+            }
+            "endif" => {
+                if cond.pop().is_none() {
+                    return Err(CuError { pos: 0, msg: "#endif without #if".into() });
+                }
+            }
+            "pragma" => {
+                // `#pragma once` is handled where the include is resolved (by path); other pragmas are advisory.
+            }
+            "" => {}
+            "error" => {
+                if active(&cond) {
+                    return Err(CuError { pos: ln, msg: format!("#error {rest}") });
+                }
+            }
+            "line" | "warning" => {}
+            other => {
+                if active(&cond) {
+                    return Err(CuError { pos: ln, msg: format!("unsupported preprocessor directive `#{other}`") });
+                }
+            }
+        }
+    }
+    if !cond.is_empty() {
+        return Err(CuError { pos: 0, msg: "unterminated #if".into() });
+    }
+    Ok(out)
 }

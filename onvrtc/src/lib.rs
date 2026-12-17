@@ -33,6 +33,8 @@ pub const NVRTC_ERROR_NOT_SUPPORTED: c_int = 12;
 pub struct Program {
     source: String,
     name: String,
+    /// Directory of the source, so the preprocessor can resolve `#include "x"` next to it.
+    name_dir: String,
     ptx: String,
     log: String,
     headers: Vec<String>,
@@ -78,9 +80,16 @@ pub unsafe extern "C" fn nvrtcCreateProgram(
             }
         }
     }
+    let src_name = cstr(name).unwrap_or("input.cu").to_string();
+    let name_dir = std::path::Path::new(&src_name)
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_default();
     let p = Box::new(Program {
         source: source.to_string(),
-        name: cstr(name).unwrap_or("input.cu").to_string(),
+        name: src_name,
+        name_dir,
         ptx: String::new(),
         log: String::new(),
         headers: hs,
@@ -103,6 +112,8 @@ struct Opts {
     arch: Option<String>,
     /// `-D NAME=VALUE`: substituted into the source before the frontend sees it.
     defines: Vec<(String, String)>,
+    /// `-I` directories, used by the preprocessor for `#include "..."`.
+    includes: Vec<String>,
     /// Options we will not pretend to honour, each with the reason it is refused.
     refused: Vec<(String, String)>,
 }
@@ -126,7 +137,7 @@ fn normalise_arch(v: &str) -> Option<String> {
 }
 
 fn parse_options(opts: &[String]) -> Opts {
-    let mut o = Opts { arch: None, defines: Vec::new(), refused: Vec::new() };
+    let mut o = Opts { arch: None, defines: Vec::new(), includes: Vec::new(), refused: Vec::new() };
     let mut i = 0;
     while i < opts.len() {
         let a = opts[i].as_str();
@@ -162,7 +173,13 @@ fn parse_options(opts: &[String]) -> Opts {
                 None => o.refused.push((a.to_string(), "no macro given".into())),
             }
         } else if a.starts_with("-I") {
-            o.refused.push((a.to_string(), "this frontend takes headers through nvrtcCreateProgram, not an include search path".into()));
+            // Implemented: the preprocessor resolves `#include "x"` against these directories.
+            let dir = if a.len() > 2 { a[2..].to_string() } else { take_value(&mut i).unwrap_or_default() };
+            if dir.is_empty() {
+                o.refused.push((a.to_string(), "no directory given".into()));
+            } else {
+                o.includes.push(dir);
+            }
         } else if a.starts_with("--fmad") || a.starts_with("-fmad") {
             o.refused.push((a.to_string(), "this backend does not implement multiply-add contraction control".into()));
         } else if a.starts_with("--std=") || a.starts_with("-std=") {
@@ -255,7 +272,7 @@ pub unsafe extern "C" fn nvrtcCompileProgram(
         full = substitute_defines(&full, &parsed.defines);
     }
 
-    match ocgen::cu::compile(&full) {
+    match ocgen::cu::compile_with(&full, &parsed.includes, &p.name_dir) {
         Ok(mut program) => {
             // -arch is HONOURED, not recorded: it changes the .target line this backend emits.
             if let Some(a) = &parsed.arch {
@@ -266,6 +283,9 @@ pub unsafe extern "C" fn nvrtcCompileProgram(
             p.ptx = ocgen::otx::to_ptx(&program);
             p.compiled = true;
             let mut l = String::new();
+            for n in &program.notes {
+                l.push_str(&format!("note: {n}\n"));
+            }
             if let Some(a) = &parsed.arch {
                 l.push_str(&format!("option -arch={a}: emitted .target {}\n", program.arch));
             }

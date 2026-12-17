@@ -19,6 +19,20 @@ SRC_CANDIDATES = [
 ]
 
 
+EXTRA_INC = []
+
+
+def include_roots(d):
+    """include directories a real build of this tree would pass"""
+    root = os.path.abspath(os.path.join(d, '..', '..', '..'))   # .../llama.cpp (d is ggml/src/ggml-cuda)
+    return [os.path.join(root, 'ggml', 'src'),
+            os.path.join(root, 'ggml', 'include'),
+            os.path.join(root, 'ggml', 'src'),
+            os.path.join(root, 'ggml', 'src', 'ggml-cuda'),
+            os.path.join(root, 'include'),
+            os.path.join(root, 'vendor')]
+
+
 def lib_path():
     for p in ('target/release/libonvrtc.so', '../target/release/libonvrtc.so'):
         if os.path.exists(p):
@@ -27,13 +41,19 @@ def lib_path():
 
 
 def classify(msg):
+    # strip the position prefix so the rule below sees the message itself
+    msg = re.sub(r'^compilation failed: \.cu at byte \d+: ', '', msg).strip()
     rules = [
         (r'unsupported in this subset: the intrinsic `(\w+)`', 'intrinsic %s'),
         (r"unsupported in this subset: the template parameter `([^`]+)`", 'template parameter'),
         (r"unsupported in this subset: `?([A-Za-z_][A-Za-z0-9_]*)`?", 'construct %s'),
         (r"unsupported (?:parameter|return) type `([^`]+)`", 'type %s'),
         (r'unknown variable `(\w+)`', 'unknown variable'),
+        (r'template parameter `([^`]+)`', 'template parameter %s'),
+        (r'`([A-Za-z_][A-Za-z0-9_]*)` is not a float4', 'float4 misuse'),
+        (r'include not found: (\S+)', r'include not found: \1'),
         (r'expected ([^,]+), found ([^,)]+)', r'syntax: expected \1'),
+        (r'unsupported (?:statement|operator) `([^`]+)`', 'unsupported %s'),
         (r'only `void` kernels are supported', 'non-void kernel'),
         (r'no __global__ kernel found', 'no kernel'),
         (r'bad number|bad float literal', 'literal'),
@@ -46,7 +66,7 @@ def classify(msg):
             if '\\1' in name:
                 return re.sub(r'\\1', m.group(1), name)
             return name
-    return msg[:40]
+    return re.sub(r"\s+", " ", msg)[:60]
 
 
 def main(argv):
@@ -60,17 +80,19 @@ def main(argv):
     if '--limit' in argv:
         limit = int(argv[argv.index('--limit') + 1])
 
+    EXTRA_INC.extend(include_roots(d))
     lib = lib_path()
     if not lib:
         print("libonvrtc.so not built")
         return 3
     L = ctypes.CDLL(lib)
 
-    def compile_src(src, name):
+    def compile_src(src, name, opts):
         p = ctypes.c_void_p()
         if L.nvrtcCreateProgram(ctypes.byref(p), src.encode(errors='ignore'), name.encode(), 0, None, None):
             return None
-        rc = L.nvrtcCompileProgram(p, 0, None)
+        arr = (ctypes.c_char_p * len(opts))(*[o.encode() for o in opts]) if opts else None
+        rc = L.nvrtcCompileProgram(p, len(opts), arr)
         sz = ctypes.c_size_t()
         msg = ''
         if L.nvrtcGetProgramLogSize(p, ctypes.byref(sz)) == 0 and sz.value:
@@ -97,7 +119,16 @@ def main(argv):
             src = open(f, errors='ignore').read()
         except OSError:
             continue
-        r = compile_src(src, os.path.basename(f))
+        # the FILE PATH as the program name, plus -I for its directory: a real file is compiled next to its
+        # headers, and passing only the basename made every include unresolvable (40 of 40 stopped at 'include not
+        # found', which measured the probe rather than the frontend).
+        # The include set a real build passes: the file's own directory plus the source tree's include roots.
+        # Deriving them from the tree keeps the probe honest - a missing -I would otherwise read as a frontend gap.
+        incs = ['-I', os.path.dirname(f)]
+        for extra in EXTRA_INC:
+            if os.path.isdir(extra):
+                incs += ['-I', extra]
+        r = compile_src(src, f, incs)
         if r is None:
             continue
         rc, msg = r
@@ -113,7 +144,7 @@ def main(argv):
     if first_ok:
         print("  of those, first five: " + ', '.join(first_ok[:5]))
     print("\n  where the rest stop (first error, classified):")
-    for name, n in classes.most_common(12):
+    for name, n in classes.most_common(15):
         print(f"    {n:4d}  {name}")
     return 0
 

@@ -176,6 +176,7 @@ impl Default for Program {
             params: Vec::new(),
             regs: Vec::new(),
             preds: Vec::new(),
+            notes: Vec::new(),
             shared: Vec::new(),
             body: Vec::new(),
         }
@@ -189,6 +190,9 @@ pub struct Program {
     pub regs: Vec<(String, Ty)>,
     pub preds: Vec<String>,
     pub shared: Vec<SharedDecl>,
+    /// Things the frontend did that a caller should know about: a template parameter bound to 0, a declaration
+    /// skipped, a system include dropped. Not errors - a boundary made audible.
+    pub notes: Vec<String>,
     pub body: Vec<Instr>,
 }
 

@@ -105,9 +105,16 @@ int main(void) {
       else { printf("  FAIL  -D had no effect on the compiled output (rc=%d/%d)\n", ra, rb); fail = 1; }
       free(pa); free(pb); free(la); free(lb); }
 
-    /* 4-7. options we do not implement are refused BY NAME with a reason */
+    /* 4. -I is IMPLEMENTED now: it is accepted and the preprocessor uses it. An -I with no directory is refused. */
+    { const char *o[] = {"-I"};
+      char *ptx = NULL, *l = NULL; int r = 0; compile_with(o, 1, &ptx, &l, &r);
+      if (r != 0 && l && strstr(l, "-I")) printf("  PASS  -I without a directory is refused by name\n");
+      else { printf("  FAIL  -I without a directory was not refused (rc=%d)\n", r); fail = 1; }
+      free(ptx); free(l); }
+
+    /* 5-8. options we do not implement are refused BY NAME with a reason */
     { struct { const char *opt; const char *what; } cases[] = {
-        {"-I/usr/include", "-I"}, {"--fmad=false", "fmad"}, {"--std=c++17", "--std=c++17"},
+        {"--fmad=false", "fmad"}, {"--std=c++17", "--std=c++17"},
         {"--not-a-real-option", "--not-a-real-option"} };
       for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
           const char *o[] = {cases[i].opt};
