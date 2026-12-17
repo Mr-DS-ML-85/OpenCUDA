@@ -222,3 +222,44 @@ What remains unproven is the case that matters for the encoder: **a kernel writi
 needs a store instruction we cannot encode yet, and the library kernels available here need real tensor
 descriptors rather than pointers into a scratch buffer. `tests/write_channel_test.sh` prints that boundary as
 `OPEN` rather than implying it is done.
+
+## Substitution sweep with a device buffer: what it found, including that it found no store
+
+`tests/sass80_write_probe.py` substitutes a candidate word at several positions in a kernel that **completes**
+(`synchronize 0`) and leaves a device buffer untouched, then re-runs with the buffer passed as every parameter and
+reads it back. One word differs between runs; the buffer is the observation.
+
+40 opcodes × positions 0, 8, 16 on `cubin_sm80_97_539624B.bin`:
+
+| opcode | pos 0 | pos 8 | pos 16 |
+|---|---|---|---|
+| 37 of 40 opcodes | `0` / unchanged | `0` / unchanged | `0` / unchanged |
+| `0x09` | `0` / unchanged | **`700`** | `0` / unchanged |
+| `0x79` | **`700`** | **`700`** | **`700`** |
+| `0x89` | **`700`** | `0` / unchanged | **`700`** |
+
+**No word wrote to the buffer.** That is the result, not a hiccup, and the reason is structural: the observation
+kernel's own code never writes to the buffer either, and at the substituted positions the registers rarely hold a
+live address that an unknown word would use. A store substituted at instruction 0 has nothing to store *through*,
+so it faults rather than writing — which is exactly what `700` at position 0 looks like.
+
+### What the sweep did establish
+
+1. **A word's verdict is not a property of the word.** `0x09` is harmless at positions 0 and 16 and faults at
+   position 8; `0x89` faults at 0 and 16 and is harmless at 8. Any table of "opcode behaviour" that fixes one
+   position is measuring that position, not the opcode.
+2. **`715` does not mean "undecodable".** In the earlier position sweep the same `0x79` word gave `715` at five
+   positions and `0` at one. A control transfer that lands on data decodes fine and still fails, so the error code
+   cannot be read as a verdict on the encoding. This corrects the earlier table's gloss of `715`.
+3. **37 of 40 words leave the observable contract untouched**, which is consistent with them being arithmetic or
+   moves on registers the kernel does not later depend on — a statement about what they *did not* break, and no
+   statement at all about what they do.
+
+### The next measurement this points to
+
+The probe needs an observation kernel that **writes**. Two ways to get one, in order of cost:
+
+* a kernel from a library whose parameters are a plain pointer pair rather than a tensor descriptor — this cubin's
+  kernels all take `SparseTensorsParams` and fault with any scratch buffer we can give them;
+* our own module, once a store can be encoded — which is the circularity the encoder work has to break, and why
+  the write channel was built first: the channel is now ready and waiting for the first store.

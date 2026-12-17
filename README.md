@@ -119,6 +119,7 @@ bash tests/sm80_exit_silicon_test.sh           # which word terminates a kernel,
 bash tests/sm80_onekernel_test.sh              # a single-kernel module we assemble, running our instruction
 bash tests/sm80_association_test.sh            # .nv.info <-> .text association, proven by degrading a vendor image
 bash tests/sass80_effect_probe.sh              # classify instruction words by observed behaviour
+python3 tests/sass80_write_probe.py            # substitute words into a completing kernel, watch the buffer
 bash tests/write_channel_test.sh               # device memory filled, passed as a parameter, read back
 
 bash tests/otxas_arch_test.sh                  # cubin contract + sm_89 refusal + both cards

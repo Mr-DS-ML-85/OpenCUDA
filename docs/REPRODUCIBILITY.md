@@ -91,6 +91,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sm80_onekernel_test.sh` | a module WE assemble loads, launches and syncs 0 with our instruction in it |
 | `tests/sass80_effect_probe.sh` | classify an instruction word by what it does to a faulting kernel |
 | `tests/sass80_harvest_words.py` | one real .text instruction word per opcode, with frequencies |
+| `tests/sass80_write_probe.py` | substitute words into a completing kernel and watch a device buffer for writes |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |
 | `tests/gen_reproducibility_doc.py` | generates docs/REPRODUCIBILITY.md from the tree |
 | `tests/cubin_load.c` | minimal dlopen driver loader: does the driver accept this image? |

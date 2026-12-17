@@ -217,8 +217,13 @@ hypothesis, not finding, until each is observed individually.
 `.nv.constant0`. A constant bank is data, so most of its "instructions" came back `715` and the table measured
 nothing. Instruction words must be harvested from `.text.` sections by name.
 
-What this probe cannot do: name an *arithmetic* effect. That needs an observation channel — a device buffer
-passed as a parameter and read back — which is the next step.
+What this probe cannot do: name an *arithmetic* effect. The observation channel now exists (mechanism 9) and was
+used to substitute words into a kernel that completes and read the buffer back:
+`tests/sass80_write_probe.py`. Result, over 40 opcodes at three positions: **no word wrote**, and only `0x09`,
+`0x79` and `0x89` disturbed the kernel at all. Two findings came out of it that change how the table must be read:
+**a word's verdict depends on where it is substituted** (`0x09` faults at position 8 and nowhere else; `0x89` at 0
+and 16 but not 8), and **`715` does not mean "undecodable"** — the same word gave `715` at five positions and `0`
+at one, which is a control transfer landing on data. The next measurement needs an observation kernel that writes.
 Gate: `tests/sass80_encode_test.sh` — a 2-instruction kernel (`MOV`-equivalent + `EXIT`) that writes a known
 value to a buffer, run on the 4060, read back correct, encoded entirely by us.
 
