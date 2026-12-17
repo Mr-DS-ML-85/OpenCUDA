@@ -68,6 +68,11 @@ impl Ty {
 #[derive(Debug, Clone)]
 pub enum Instr {
     Tidx { dst: String },
+    /// The components of the thread index, separately. `Tidx` is the composite only, so an isolated `blockIdx.x`
+    /// had nothing to lower to and was refused. These make each component expressible.
+    TidX { dst: String },
+    CtaidX { dst: String },
+    NtidX { dst: String },
     Ctaid { dst: String },          // blockIdx.x alone
     CtaidY { dst: String },         // blockIdx.y alone (column blocking)
     CtaidZ { dst: String },         // blockIdx.z alone (batch dimension)
@@ -90,8 +95,15 @@ pub enum Instr {
     /// so `__shared__ int` is not a documented gap in a language that accepts `int`.
     LdSharedU32 { ptr: String, dst: String },
     StSharedU32 { ptr: String, val: String },
-    /// `atom.global.add.u32` - the first atomic op in this ISA. Returns the OLD value, as PTX does.
+    /// Atomics. Every one returns the OLD value, as PTX does. The set is the whole of what CUDA's integer and
+    /// float atomics need for reductions and lock-free updates: add (u32 and f32), exch, max, min, cas.
     AtomGlobalAddU32 { ptr: String, val: String, dst: String },
+    AtomGlobalAddF32 { ptr: String, val: String, dst: String },
+    AtomGlobalExchU32 { ptr: String, val: String, dst: String },
+    AtomGlobalMaxU32 { ptr: String, val: String, dst: String },
+    AtomGlobalMinU32 { ptr: String, val: String, dst: String },
+    /// compare-and-swap: replaces `*ptr` with `val` when `*ptr == cmp`, returns the old value.
+    AtomGlobalCasU32 { ptr: String, cmp: String, val: String, dst: String },
     BarSync,
     CmpGe { a: String, b: String, p: String },
     BranchIf { p: String, label: String },
@@ -118,6 +130,13 @@ pub enum Instr {
     CvtRniS32 { src: String, dst: String },             // f32 -> s32, round to nearest (lrintf)
     SetF32 { dst: String, bits: u32 },                  // float literal as raw bits: no type punting needed
     DivF32 { a: String, b: String, dst: String },       // div.rn.f32, the same rounding CUDA's `/` uses
+    DivU32 { a: String, b: String, dst: String },
+    DivS32 { a: String, b: String, dst: String },
+    RemU32 { a: String, b: String, dst: String },
+    RemS32 { a: String, b: String, dst: String },
+    /// `cvt.rzi.f32.f32` - float truncation toward zero. Needed to build the float remainder without going through
+    /// an integer round trip, which would lose precision above 2^24.
+    CvtRziF32 { src: String, dst: String },
     CmpGtF32 { a: String, b: String, p: String },
     ShflIdx { src: String, lane: String, dst: String },  // gather an arbitrary lane
     OrU32 { a: String, b: String, dst: String },
@@ -129,6 +148,9 @@ pub enum Instr {
     /// hexadecimal - and re-parsing a decimal every time is a place for the value to change on the way.
     SetFImm { dst: String, bits: u32 },
     MovU32 { dst: String, src: String },
+    /// Float register move. `MovU32` picks its mnemonic from the destination class and emits `mov.u32` for
+    /// everything that is not `%rd`, which is invalid PTX for an `%f` destination.
+    MovF32 { dst: String, src: String },
     AddU32 { a: String, b: String, dst: String },
     CmpLt { a: String, b: String, p: String },
     CmpNe { a: String, b: String, p: String },
@@ -273,6 +295,9 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
         };
 
         let ins = match op {
+            "tid.x" => { Instr::TidX { dst: dst(&rhs)? } }
+            "ctaid.x" => { Instr::CtaidX { dst: dst(&rhs)? } }
+            "ntid.x" => { Instr::NtidX { dst: dst(&rhs)? } }
             "tidx" => { need(0)?; Instr::Tidx { dst: dst(&rhs)? } }
             "ctaid.x" | "ctaid" => { need(0)?; Instr::Ctaid { dst: dst(&rhs)? } }
             "ctaid.y" => { need(0)?; Instr::CtaidY { dst: dst(&rhs)? } }
@@ -304,6 +329,14 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "shared.addr" => {
                 need(1)?;
                 Instr::ShAddr { dst: dst(&rhs)?, name: args[0].clone() }
+            }
+            "atom.global.add.f32" => { need(2)?; Instr::AtomGlobalAddF32 { ptr: args[0].clone(), val: args[1].clone(), dst: dst(&rhs)? } }
+            "atom.global.exch.b32" => { need(2)?; Instr::AtomGlobalExchU32 { ptr: args[0].clone(), val: args[1].clone(), dst: dst(&rhs)? } }
+            "atom.global.max.u32" => { need(2)?; Instr::AtomGlobalMaxU32 { ptr: args[0].clone(), val: args[1].clone(), dst: dst(&rhs)? } }
+            "atom.global.min.u32" => { need(2)?; Instr::AtomGlobalMinU32 { ptr: args[0].clone(), val: args[1].clone(), dst: dst(&rhs)? } }
+            "atom.global.cas.b32" => {
+                need(3)?;
+                Instr::AtomGlobalCasU32 { ptr: args[0].clone(), cmp: args[1].clone(), val: args[2].clone(), dst: dst(&rhs)? }
             }
             "atom.global.add.u32" => {
                 need(2)?;
@@ -384,6 +417,11 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "abs.f32" => { need(1)?; Instr::AbsF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "div.u32" => { need(2)?; Instr::DivU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "div.s32" => { need(2)?; Instr::DivS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "rem.u32" => { need(2)?; Instr::RemU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "rem.s32" => { need(2)?; Instr::RemS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "cvt.rzi.f32.f32" => { need(1)?; Instr::CvtRziF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "div.f32" => { need(2)?; Instr::DivF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cmp.gt.f32" => { need(2)?; Instr::CmpGtF32 { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
             "shfl.idx" => { need(2)?; Instr::ShflIdx { src: args[0].clone(), lane: args[1].clone(), dst: dst(&rhs)? } }
@@ -414,6 +452,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                     .map_err(|_| ParseError { line: ln, msg: "immediate must be u32".into() })?;
                 Instr::SetImm { dst: dst(&rhs)?, imm }
             }
+            "mov.f32" => { need(1)?; Instr::MovF32 { dst: dst(&rhs)?, src: args[0].clone() } }
             "mov.u32" => { need(1)?; Instr::MovU32 { dst: dst(&rhs)?, src: args[0].clone() } }
             "add.u32" => { need(2)?; Instr::AddU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cmp.lt" => { need(2)?; Instr::CmpLt { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
@@ -652,6 +691,24 @@ pub fn to_ptx(p: &Program) -> String {
                 // that expects the new value would be silently wrong, so it is documented here and in the spec.
                 s.push_str(&format!("\tatom.global.add.u32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
             }
+            Instr::AtomGlobalAddF32 { ptr, val, dst } => {
+                s.push_str(&format!("\tatom.global.add.f32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
+            }
+            Instr::AtomGlobalExchU32 { ptr, val, dst } => {
+                s.push_str(&format!("\tatom.global.exch.b32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
+            }
+            Instr::AtomGlobalMaxU32 { ptr, val, dst } => {
+                s.push_str(&format!("\tatom.global.max.u32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
+            }
+            Instr::AtomGlobalMinU32 { ptr, val, dst } => {
+                s.push_str(&format!("\tatom.global.min.u32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
+            }
+            Instr::AtomGlobalCasU32 { ptr, cmp, val, dst } => {
+                s.push_str(&format!("\tatom.global.cas.b32\t{}, [{}], {}, {};\n", r(dst), r(ptr), r(cmp), r(val)));
+            }
+            Instr::TidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst))),
+            Instr::CtaidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst))),
+            Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
             Instr::BarSync => s.push_str("\tbar.sync\t0;\n"),
             Instr::ZeroF32 { dst } => {
                 s.push_str(&format!("\tmov.f32\t{}, 0f00000000;\n", r(dst)));
@@ -730,6 +787,11 @@ pub fn to_ptx(p: &Program) -> String {
                 // .rni is what lrintf does; a bare cvt.rzi truncates and would change the quantised word.
                 s.push_str(&format!("\tcvt.rni.s32.f32\t{}, {};\n", r(dst), r(src)));
             }
+            Instr::DivU32 { a, b, dst } => s.push_str(&format!("\tdiv.u32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::DivS32 { a, b, dst } => s.push_str(&format!("\tdiv.s32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::RemU32 { a, b, dst } => s.push_str(&format!("\trem.u32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::RemS32 { a, b, dst } => s.push_str(&format!("\trem.s32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::CvtRziF32 { src, dst } => s.push_str(&format!("\tcvt.rzi.f32.f32\t{}, {};\n", r(dst), r(src))),
             Instr::DivF32 { a, b, dst } => {
                 s.push_str(&format!("\tdiv.rn.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
@@ -767,6 +829,7 @@ pub fn to_ptx(p: &Program) -> String {
                 // PTX float immediates are hexadecimal bit patterns: 0f3FC00000 is 1.5f.
                 s.push_str(&format!("\tmov.f32\t{}, 0f{:08X};\n", r(dst), bits));
             }
+            Instr::MovF32 { dst, src } => s.push_str(&format!("\tmov.f32\t{}, {};\n", r(dst), r(src))),
             Instr::MovU32 { dst, src } => {
                 let d = r(dst);
                 // Pick the move width from the destination's register class:
@@ -1056,6 +1119,14 @@ pub fn to_otx(p: &Program) -> String {
             Instr::LdSharedU32 { ptr, dst } => format!("ld.shared.u32 {} -> {}", ptr, dst),
             Instr::StSharedU32 { ptr, val } => format!("st.shared.u32 {}, {}", ptr, val),
             Instr::AtomGlobalAddU32 { ptr, val, dst } => format!("atom.global.add.u32 [{}, {}] -> {}", ptr, val, dst),
+            Instr::AtomGlobalAddF32 { ptr, val, dst } => format!("atom.global.add.f32 [{}, {}] -> {}", ptr, val, dst),
+            Instr::AtomGlobalExchU32 { ptr, val, dst } => format!("atom.global.exch.b32 [{}, {}] -> {}", ptr, val, dst),
+            Instr::AtomGlobalMaxU32 { ptr, val, dst } => format!("atom.global.max.u32 [{}, {}] -> {}", ptr, val, dst),
+            Instr::AtomGlobalMinU32 { ptr, val, dst } => format!("atom.global.min.u32 [{}, {}] -> {}", ptr, val, dst),
+            Instr::AtomGlobalCasU32 { ptr, cmp, val, dst } => format!("atom.global.cas.b32 [{}, {}, {}] -> {}", ptr, cmp, val, dst),
+            Instr::TidX { dst } => format!("tid.x -> {}", dst),
+            Instr::CtaidX { dst } => format!("ctaid.x -> {}", dst),
+            Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
             Instr::BarSync => "bar.sync".to_string(),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),
@@ -1084,12 +1155,18 @@ pub fn to_otx(p: &Program) -> String {
             Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
             Instr::SetF32 { dst, bits } => format!("setf {} -> {}", f32::from_bits(*bits), dst),
             Instr::DivF32 { a, b, dst } => format!("div.f32 {}, {} -> {}", a, b, dst),
+            Instr::DivU32 { a, b, dst } => format!("div.u32 {}, {} -> {}", a, b, dst),
+            Instr::DivS32 { a, b, dst } => format!("div.s32 {}, {} -> {}", a, b, dst),
+            Instr::RemU32 { a, b, dst } => format!("rem.u32 {}, {} -> {}", a, b, dst),
+            Instr::RemS32 { a, b, dst } => format!("rem.s32 {}, {} -> {}", a, b, dst),
+            Instr::CvtRziF32 { src, dst } => format!("cvt.rzi.f32.f32 {} -> {}", src, dst),
             Instr::CmpGtF32 { a, b, p } => format!("cmp.gt.f32 {}, {} -> {}", a, b, p),
             Instr::ShflIdx { src, lane, dst } => format!("shfl.idx {}, {} -> {}", src, lane, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
             Instr::SetFImm { dst, bits } => format!("set.fimm 0f{:08X} -> {}", bits, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),
+            Instr::MovF32 { dst, src } => format!("mov.f32 {} -> {}", src, dst),
             Instr::AddU32 { a, b, dst } => format!("add.u32 {}, {} -> {}", a, b, dst),
             Instr::LdVolatile { ptr, dst } => format!("ld.volatile {} -> {}", ptr, dst),
             Instr::StU32 { ptr, val } => format!("st.u32 {}, {}", ptr, val),

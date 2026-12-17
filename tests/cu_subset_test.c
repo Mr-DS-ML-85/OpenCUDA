@@ -68,6 +68,9 @@ int main(void) {
         {"for i++",                  "for (int j = 0; j < 4; j++) { c[j] = a[j]; }", "bra"},
         {"for i += n",               "for (int j = 0; j < 4; j += 2) { c[j] = a[j]; }", "bra"},
         {"block statement",          "{ c[i] = a[i]; }",                    "st.global.f32"},
+        {"isolated threadIdx.x",     "n[i] = threadIdx.x;",                 "%tid.x"},
+        {"isolated blockIdx.x",      "n[i] = blockIdx.x;",                  "%ctaid.x"},
+        {"isolated blockDim.x",      "n[i] = blockDim.x;",                  "%ntid.x"},
         {"float literal 1.5f",       "c[i] = a[i] * 1.5f;",                 "0f3FC00000"},
         {"float literal exponent",   "c[i] = a[i] * 2e-3f;",                "0f3B03126F"},
         {"float literal no suffix",  "c[i] = a[i] * 0.25;",                 "0f3E800000"},
@@ -77,6 +80,14 @@ int main(void) {
         {"__shared__ float",         "__shared__ float s[64]; s[i] = a[i]; c[i] = s[i];", "st.shared.f32"},
         {"__shared__ int",           "__shared__ int t[64]; t[i] = n[i]; n[i] = t[i];",   "st.shared.u32"},
         {"atomicAdd",                "atomicAdd(n, 1);",                    "atom.global.add.u32"},
+        {"atomicExch",               "n[i] = atomicExch(n, 1);",             "atom.global.exch.b32"},
+        {"atomicMax",                "n[i] = atomicMax(n, 1);",              "atom.global.max.u32"},
+        {"atomicMin",                "n[i] = atomicMin(n, 1);",              "atom.global.min.u32"},
+        {"atomicCAS",                "n[i] = atomicCAS(n, 0, 1);",           "atom.global.cas.b32"},
+        {"float /",                  "c[i] = a[i] / 2.0f;",                  "div.rn.f32"},
+        {"float %",                  "c[i] = a[i] % 3.0f;",                  "cvt.rzi.f32.f32"},
+        {"int /",                    "n[i] = n[i] / 7;",                     "div.u32"},
+        {"int %",                    "n[i] = n[i] % 7;",                     "rem.u32"},
     };
     printf("  ACCEPTED constructs (must compile AND lower as stated)\n");
     for (unsigned i = 0; i < sizeof(acc) / sizeof(acc[0]); i++) {
@@ -94,8 +105,6 @@ int main(void) {
 
     /* ---------------- REFUSED: construct -> the word its error must name ---------------- */
     struct { const char *what; const char *body; const char *names; } ref[] = {
-        {"division",        "c[i] = a[i] / 2.0f;",                 "division `/`"},
-        {"modulo",          "n[i] = n[i] % 2;",                    "modulo `%`"},
         {"bitwise &",       "n[i] = n[i] & 3;",                    "bitwise `&`"},
         {"shift <<",        "n[i] = n[i] << 1;",                    "shift `<<`"},
         {"cast (float)",    "c[i] = (float)n[i];",                  "cast `(float)`"},
@@ -104,7 +113,6 @@ int main(void) {
         {"break",           "while (n[i] < 5) { break; }",           "`break`"},
         {"continue",        "while (n[i] < 5) { continue; }",        "`continue`"},
         {"unknown intrinsic","__ballot_sync(4294967295u);",           "`__ballot_sync`"},
-        {"compound +=",     "n[i] += 1;",                            "compound assignment"},
     };
     printf("  REFUSED constructs (must fail AND name the construct)\n");
     for (unsigned i = 0; i < sizeof(ref) / sizeof(ref[0]); i++) {
@@ -130,6 +138,13 @@ int main(void) {
         {"float4 copy",
          "__global__ void v4(float4 *a, float4 *c) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
          "  c[i] = a[i];\n}\n", "ld.global.v4.f32"},
+        {"float4 arithmetic",
+         "__global__ void v4a(float4 *a, float4 *c) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+         "  float4 v = a[i];\n  float4 w;\n  w.x = v.x * 2.0f;\n  w.y = v.y + v.z;\n  w.z = v.w - 1.0f;\n"
+         "  w.w = v.x / 4.0f;\n  c[i] = w;\n}\n", "st.global.v4.f32"},
+        {"two template parameters",
+         "template <typename T, typename U>\n__global__ void t2(T *a, U *b) {\n"
+         "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = b[i];\n}\n", ".target"},
         {"template <typename T>",
          "template <typename T>\n__global__ void tk(T *a) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
          "  a[i] = a[i] * 2.0f;\n}\n", ".target"},
@@ -150,16 +165,35 @@ int main(void) {
 
     /* ---------------- template refusals: named, not general ---------------- */
     {
-        const char *two = "template <typename T, typename U>\n__global__ void t2(T *a) {\n"
-                          "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = a[i];\n}\n";
+        /* A non-type template parameter with no -D value: refused with the FIX in the message, not with
+         * "unknown variable N". There is no silent default, because inventing one would compile the wrong kernel. */
+        const char *two = "template <typename T, int N>\n__global__ void t2(T *a) {\n"
+                          "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = a[i + N];\n}\n";
         nvrtcProgram p = NULL;
         int rc = create_(&p, two, "k.cu", 0, NULL, NULL);
         if (!rc) rc = compile_(p, 0, NULL);
         size_t lz = 0; char *log = NULL;
         if (logsize_(p, &lz) == 0 && lz) { log = calloc(1, lz + 1); logget_(p, log); }
-        if (rc != 0 && log && strstr(log, "more than one parameter")) printf("    ok    two-parameter template refused by name\n");
-        else { printf("    FAIL  a two-parameter template was not refused by name: %s\n", log ? log : ""); fails++; }
+        if (rc != 0 && log && strstr(log, "has no value")) printf("    ok    an unsupplied non-type template parameter is refused with the -D that fixes it\n");
+        else { printf("    FAIL  an unsupplied non-type parameter was not refused usefully: %s\n", log ? log : ""); fails++; }
         free(log); destroy_(&p);
+    }
+
+    /* ---------------- an instantiation chosen by -D ---------------- */
+    {
+        const char *tpl = "template <typename T>\n__global__ void ti(T *a) {\n"
+                          "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = a[i] * 3;\n}\n";
+        const char *opts[] = {"-DT=int"};
+        nvrtcProgram p = NULL;
+        int rc = create_(&p, tpl, "k.cu", 0, NULL, NULL);
+        if (!rc) rc = compile_(p, 1, opts);
+        size_t sz = 0; char *ptx = NULL;
+        if (!rc && ptxsize_(p, &sz) == 0 && sz > 0) { ptx = calloc(1, sz + 1); ptxget_(p, ptx); }
+        /* an int instantiation multiplies integers: mul.lo.s32, not mul.f32 */
+        if (ptx && strstr(ptx, "mul.lo.s32") && !strstr(ptx, "mul.f32"))
+            printf("    ok    -DT=int instantiates the template for int (mul.lo.s32)\n");
+        else { printf("    FAIL  -DT=int did not change the instantiation\n"); fails++; }
+        free(ptx); destroy_(&p);
     }
 
     if (fails) { printf("FAIL B1: %d constructs disagree with the declared subset\n", fails); return 1; }

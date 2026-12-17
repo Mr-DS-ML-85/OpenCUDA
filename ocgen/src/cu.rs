@@ -147,6 +147,8 @@ enum Expr {
     FNum(f32),
     /// An intrinsic call: name plus arguments. Only the intrinsics listed in `expr()` are accepted, and each maps to
     /// an IR instruction that already exists - the frontend is the only thing that was missing.
+    /// `v.x` on a `float4` local. The lexer folds the dot into the identifier, so this arrives as one name.
+    VecComp(String, usize),
     Call(String, Vec<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
     Builtin(String),
@@ -159,7 +161,7 @@ enum Stmt {
     /// A call executed for its side effects, result discarded: `atomicAdd(n, 1);`.
     ExprStmt(Expr),
     /// `float4 v = a4[i];` - four f32 registers.
-    DeclVec4(String, Expr),
+    DeclVec4(String, Option<Expr>),
     /// `__shared__ float s[N];` - a shared-memory array, declared in the module rather than allocated per thread.
     SharedDecl { name: String, ty: Ty, count: u32 },
     Decl(String, Option<Expr>),
@@ -434,10 +436,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         if s == "float4" {
             p.i += 1;
             let var = p.expect_ident()?;
-            p.expect_punct('=')?;
-            let init = parse_expr(p)?;
+            // `float4 v;` is accepted so the four components can be built one at a time: `v.x = ...; v.y = ...`.
+            // Without it the only way to obtain a vector was to load one, which made vector arithmetic unusable.
+            if p.eat_punct('=') {
+                let init = parse_expr(p)?;
+                p.expect_punct(';')?;
+                return Ok(Stmt::DeclVec4(var, Some(init)));
+            }
             p.expect_punct(';')?;
-            return Ok(Stmt::DeclVec4(var, init));
+            return Ok(Stmt::DeclVec4(var, None));
         }
         // declaration: `int x = ...;` or `float y = ...;`
         if s == "int" || s == "unsigned" || s == "float" {
@@ -456,7 +463,8 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         if p.peek() != &Tok::Punct('=') {
             // A call with side effects as a statement: `atomicAdd(n, 1);`. Supported for the intrinsics that have
             // effects (the result is discarded), and refused BY NAME for anything else.
-            if name == "atomicAdd" {
+            if name == "atomicAdd" || name == "atomicExch" || name == "atomicMax"
+                || name == "atomicMin" || name == "atomicCAS" {
                 p.expect_punct(';')?;
                 return Ok(Stmt::ExprStmt(lhs));
             }
@@ -533,9 +541,19 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
         let r = parse_atom(p)?;
         l = Expr::Bin('*', Box::new(l), Box::new(r));
     }
+    // `*`, `/` and `%` share the multiplicative tier, with the same precedence as C.
+    while matches!(p.peek(), Tok::Punct('*') | Tok::Punct('/') | Tok::Punct('%')) {
+        let op = match p.peek() {
+            Tok::Punct('*') => '*',
+            Tok::Punct('/') => '/',
+            _ => '%',
+        };
+        p.i += 1;
+        let r = parse_atom(p)?;
+        l = Expr::Bin(op, Box::new(l), Box::new(r));
+    }
     // Operators this subset does not implement are named rather than left to fail at the next `;`.
-    for (c, name) in [('/', "division `/`"), ('%', "modulo `%`"), ('&', "bitwise `&`"),
-                      ('|', "bitwise `|`"), ('^', "bitwise `^`")] {
+    for (c, name) in [('&', "bitwise `&`"), ('|', "bitwise `|`"), ('^', "bitwise `^`")] {
         if p.peek() == &Tok::Punct(c) {
             return err(p.pos(), format!("unsupported in this subset: {name}"));
         }
@@ -591,6 +609,22 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 }
                 p.expect_punct(')')?;
                 return Ok(Expr::Call(s, args));
+            }
+            // `v.x` .. `v.w` on a float4 local. Checked before the builtin branch because the lexer produces one
+            // identifier for `name.component`.
+            if let Some((head, comp)) = s.rsplit_once('.') {
+                let idx = match comp {
+                    "x" => Some(0usize), "y" => Some(1), "z" => Some(2), "w" => Some(3),
+                    _ => None,
+                };
+                // `threadIdx.x` has the same shape as `v.x` and must NOT be read as a component: the first version
+                // of this did, and every kernel failed with "`threadIdx` is not a float4 value".
+                let is_builtin = matches!(head, "threadIdx" | "blockIdx" | "blockDim" | "gridDim");
+                if let Some(k) = idx {
+                    if !is_builtin {
+                        return Ok(Expr::VecComp(head.to_string(), k));
+                    }
+                }
             }
             if s.starts_with("threadIdx") || s.starts_with("blockIdx")
                 || s.starts_with("blockDim") || s.starts_with("gridDim") {
@@ -710,6 +744,13 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 c.fresh(Ty::F32, "v4"), c.fresh(Ty::F32, "v4"),
                 c.fresh(Ty::F32, "v4"), c.fresh(Ty::F32, "v4"),
             ];
+            let init = match init {
+                Some(e) => e,
+                None => {
+                    c.vec4_locals.insert(name.clone(), regs);
+                    return Ok(());
+                }
+            };
             match init {
                 Expr::Index(src, idx) if c.vec4_ptrs.contains(src.as_str()) => {
                     let (base, _) = c.var(src)?;
@@ -773,6 +814,16 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 }
             }
             let (val, _) = expr(c, rhs)?;
+            // `v.x = expr;` writes one register of a vector local.
+            if let Expr::VecComp(name, k) = lhs {
+                return match c.vec4_locals.get(name).cloned() {
+                    Some(regs) => {
+                        c.prog.body.push(Instr::MovF32 { dst: regs[*k].clone(), src: val });
+                        Ok(())
+                    }
+                    None => Err(format!("`{name}` is not a float4 value")),
+                };
+            }
             match lhs {
                 Expr::Index(name, idx) => {
                     if let Some(ty) = c.shared_ty.get(name).copied() {
@@ -890,6 +941,10 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: v.to_bits() });
             Ok((r, Ty::F32))
         }
+        Expr::VecComp(name, k) => match c.vec4_locals.get(name).cloned() {
+            Some(regs) => Ok((regs[*k].clone(), Ty::F32)),
+            None => Err(format!("`{name}` is not a float4 value")),
+        },
         Expr::Call(name, args) => match name.as_str() {
             // __dp4a(int a, int b, int c) -> Dp4a. Four int8 multiply-adds in one instruction, the op the Q4_K
             // decode is built on.
@@ -904,25 +959,42 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 c.prog.body.push(Instr::Dp4a { a, b, acc, dst: dst.clone() });
                 Ok((dst, Ty::U32))
             }
-            // atomicAdd(ptr[i], v) -> AtomGlobalAddU32. The first argument must be an addressable element: an
-            // index into a pointer parameter, or the pointer itself.
-            "atomicAdd" => {
-                if !matches!(args.len(), 2) {
-                    return Err("atomicAdd takes two arguments (address, value)".into());
+            // The atomic family. Each takes (address, value) and yields the OLD value; atomicCAS takes
+            // (address, compare, value). The address may be `p[i]` or a bare pointer parameter.
+            "atomicAdd" | "atomicExch" | "atomicMax" | "atomicMin" | "atomicCAS" => {
+                let mut ptr = None;
+                let mut vargs: Vec<(String, Ty)> = Vec::new();
+                let mut want = if name == "atomicCAS" { 3 } else { 2 };
+                if args.len() != want {
+                    return Err(format!("{name} takes {want} argument(s)"));
                 }
-                let ptr = match &args[0] {
-                    Expr::Index(name, idx) => {
-                        let (base, _) = c.var(name)?;
-                        let (_, p) = addr(c, base.as_str(), idx)?;
-                        p
+                ptr = Some(match &args[0] {
+                    Expr::Index(n, idx) => {
+                        let (base, _) = c.var(n)?;
+                        addr(c, base.as_str(), idx)?.1
                     }
-                    Expr::Var(name) => c.var(name)?.0,
-                    other => return Err(format!("atomicAdd needs a pointer element, not {other:?}")),
-                };
-                let (val, _) = expr(c, &args[1])?;
-                let dst = c.fresh(Ty::U32, "old");
-                c.prog.body.push(Instr::AtomGlobalAddU32 { ptr, val, dst: dst.clone() });
-                Ok((dst, Ty::U32))
+                    Expr::Var(n) => c.var(n)?.0,
+                    other => return Err(format!("{name} needs a pointer element, not {other:?}")),
+                });
+                for a in &args[1..] {
+                    vargs.push(expr(c, a)?);
+                }
+                let ptr = ptr.unwrap();
+                let f32p = matches!(vargs[0].1, Ty::F32);
+                // The result's register class follows the value: an f32 atomic yields an f32, everything else u32.
+                let dst = if f32p { c.fresh(Ty::F32, "old") } else { c.fresh(Ty::U32, "old") };
+                match (name.as_str(), f32p) {
+                    ("atomicAdd", true) => c.prog.body.push(Instr::AtomGlobalAddF32 { ptr, val: vargs[0].0.clone(), dst: dst.clone() }),
+                    ("atomicAdd", false) => c.prog.body.push(Instr::AtomGlobalAddU32 { ptr, val: vargs[0].0.clone(), dst: dst.clone() }),
+                    ("atomicExch", _) => c.prog.body.push(Instr::AtomGlobalExchU32 { ptr, val: vargs[0].0.clone(), dst: dst.clone() }),
+                    ("atomicMax", _) => c.prog.body.push(Instr::AtomGlobalMaxU32 { ptr, val: vargs[0].0.clone(), dst: dst.clone() }),
+                    ("atomicMin", _) => c.prog.body.push(Instr::AtomGlobalMinU32 { ptr, val: vargs[0].0.clone(), dst: dst.clone() }),
+                    ("atomicCAS", _) => c.prog.body.push(Instr::AtomGlobalCasU32 {
+                        ptr, cmp: vargs[0].0.clone(), val: vargs[1].0.clone(), dst: dst.clone(),
+                    }),
+                    _ => unreachable!(),
+                }
+                Ok((dst, if f32p { Ty::F32 } else { Ty::U32 }))
             }
             // __shfl_down_sync(mask, var, delta) -> ShflDown. The mask is accepted and ignored: this card's warp is
             // the full mask, and pretending to honour a partial mask would be a silent wrong answer.
@@ -948,21 +1020,18 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         },
         Expr::Var(n) => c.var(n),
         Expr::Builtin(b) => {
-            // Isolated thread-index builtins are NOT supported. The only .otx
-            // opcode we have for thread indexing is `Tidx`, which materialises
-            // the *composite* `blockIdx.x*blockDim.x + threadIdx.x`. Emitting it
-            // for an isolated `blockIdx.x` would silently compute the wrong value
-            // (blockIdx*blockDim + threadIdx instead of just blockIdx), violating
-            // the README's "never a silent miscompile" promise.
-            //
-            // The composite idiom is matched up-front in `Expr::Bin` below, before
-            // this arm is reached, so any isolated builtin arriving here is by
-            // definition outside the supported subset.
-            let _ = c.fresh(Ty::U32, "tid"); // keep register numbering stable
-            Err(format!(
-                "isolated builtin `{b}` is not supported; only the canonical idiom \
-                 `int i = threadIdx.x + blockIdx.x * blockDim.x;` is"
-            ))
+            // The components of the thread index, each on its own. `Tidx` is the COMPOSITE
+            // `blockIdx.x*blockDim.x + threadIdx.x`, and emitting it for an isolated `blockIdx.x` would compute
+            // something the source never asked for - so for a long time this arm refused instead. The ISA now has
+            // one opcode per component, which is what makes the isolated forms expressible.
+            let dst = c.fresh(Ty::U32, "bidx");
+            match b.as_str() {
+                "threadIdx.x" => c.prog.body.push(Instr::TidX { dst: dst.clone() }),
+                "blockIdx.x" => c.prog.body.push(Instr::CtaidX { dst: dst.clone() }),
+                "blockDim.x" => c.prog.body.push(Instr::NtidX { dst: dst.clone() }),
+                other => return Err(format!("unsupported in this subset: the builtin `{other}`")),
+            }
+            Ok((dst, Ty::U32))
         }
         Expr::Index(name, idx) => {
             // A `__shared__` array is not a variable in the register file: it has no base pointer in c.regs, and
@@ -999,6 +1068,39 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     c.prog.body.push(Instr::LoadF32 { ptr, dst: r.clone() });
                     Ok((r, Ty::F32))
                 }
+            }
+        }
+        Expr::Bin(op, a, b) if matches!(op, '/' | '%') => {
+            let (ra, ta) = expr(c, a)?;
+            let (rb, tb) = expr(c, b)?;
+            let fl = matches!(ta, Ty::F32) || matches!(tb, Ty::F32);
+            if *op == '/' {
+                if fl {
+                    let dst = c.fresh(Ty::F32, "div");
+                    c.prog.body.push(Instr::DivF32 { a: ra, b: rb, dst: dst.clone() });
+                    Ok((dst, Ty::F32))
+                } else {
+                    let dst = c.fresh(Ty::U32, "div");
+                    c.prog.body.push(Instr::DivU32 { a: ra, b: rb, dst: dst.clone() });
+                    Ok((dst, Ty::U32))
+                }
+            } else if fl {
+                // There is no float `rem` instruction. CUDA's `%` on floats is fmod: a - b*trunc(a/b), and the
+                // truncation is `cvt.rzi.f32.f32` rather than an integer round trip, so values above 2^24 keep
+                // their precision.
+                let q = c.fresh(Ty::F32, "q");
+                c.prog.body.push(Instr::DivF32 { a: ra.clone(), b: rb.clone(), dst: q.clone() });
+                let t = c.fresh(Ty::F32, "tr");
+                c.prog.body.push(Instr::CvtRziF32 { src: q, dst: t.clone() });
+                let p2 = c.fresh(Ty::F32, "prod");
+                c.prog.body.push(Instr::MulF32 { a: rb, b: t, dst: p2.clone() });
+                let dst = c.fresh(Ty::F32, "rem");
+                c.prog.body.push(Instr::SubF32 { a: ra, b: p2, dst: dst.clone() });
+                Ok((dst, Ty::F32))
+            } else {
+                let dst = c.fresh(Ty::U32, "rem");
+                c.prog.body.push(Instr::RemU32 { a: ra, b: rb, dst: dst.clone() });
+                Ok((dst, Ty::U32))
             }
         }
         Expr::Bin(op, a, b) => {
@@ -1082,6 +1184,7 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
     let bytes: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut subst: Vec<String> = Vec::new();
+    let mut need: Vec<String> = Vec::new();
     while i < bytes.len() {
         let at_word = |i: usize| -> String {
             let mut j = i;
@@ -1106,15 +1209,43 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
                     None => return Err(CuError { pos: j, msg: "unterminated template parameter list".into() }),
                 };
                 let inner: String = bytes[j + 1..close].iter().collect();
-                if inner.contains(',') {
-                    return Err(CuError { pos: j, msg: "unsupported in this subset: a template with more than one parameter".into() });
+                // Any number of parameters. A `typename X` is substituted with `float`; a NON-TYPE parameter is
+                // left alone because it has already been replaced by `-DN=32` before this runs (see
+                // nvrtc/src/lib.rs: -D is applied as a textual substitution ahead of the frontend). A non-type
+                // parameter with no -D leaves its name in the body, which the parser then reports as an unknown
+                // variable - a named error, not a silent wrong answer.
+                for raw in inner.split(',') {
+                    let p = raw.trim();
+                    if p.is_empty() {
+                        return Err(CuError { pos: j, msg: "empty template parameter".into() });
+                    }
+                    if let Some(rest) = p.strip_prefix("typename") {
+                        let n = rest.trim();
+                        // `-DT=int` has already rewritten the header to `template <typename int>`. That is a
+                        // type, not a name to substitute: the caller has chosen the instantiation, so skip it.
+                        let is_type = matches!(n, "int" | "unsigned" | "float" | "void");
+                        if n.is_empty() || (!is_type && !n.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+                            return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{p}`") });
+                        }
+                        if !is_type {
+                            subst.push(n.to_string());
+                        }
+                    }
+                    else {
+                        // non-type: the value must arrive through -D. Remember the name so a missing value is
+                        // reported as such instead of surfacing later as "unknown variable N".
+                        // Only remember it if it is still an IDENTIFIER. When -DN=4 has already been applied, the
+                        // header reads `int 4` and there is nothing left to supply - recording "4" made the check
+                        // below find a digit everywhere in the source and refuse a valid compile.
+                        let n = p.split_whitespace().last().unwrap_or("").trim();
+                        let ident = !n.is_empty()
+                            && n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
+                            && n.chars().all(|c| c.is_alphanumeric() || c == '_');
+                        if ident {
+                            need.push(n.to_string());
+                        }
+                    }
                 }
-                let inner = inner.trim();
-                let name = match inner.strip_prefix("typename").map(|r| r.trim()) {
-                    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') => n.to_string(),
-                    _ => return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{inner}` (only `typename X` is accepted)") }),
-                };
-                subst.push(name);
                 i = close + 1;
                 continue;
             }
@@ -1145,6 +1276,14 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
             }
         }
         out = res;
+    }
+    // A non-type parameter whose value never arrived through -D is still in the source: say what to do about it
+    // rather than letting the parser call it an unknown variable.
+    for name in need {
+        let present = out.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == name);
+        if present {
+            return Err(CuError { pos: 0, msg: format!("template parameter `{name}` has no value: pass -D{name}=<value>") });
+        }
     }
     Ok(out)
 }
@@ -1337,18 +1476,21 @@ extern "C" __global__ void k(float* a, int n) {
     }
 
     #[test]
-    fn isolated_builtin_is_rejected_not_silently_miscompiled() {
-        // BUGFIX: previously `int i = blockIdx.x;` silently emitted Tidx,
-        // which computes blockIdx*blockDim + threadIdx — wrong. The README
-        // promises "never a silent miscompile", so this must be a hard error.
-        let bad = r#"
-extern "C" __global__ void k(float* a) {
+    fn isolated_builtin_lowers_to_its_own_opcode_not_the_composite() {
+        // The original bug: `int i = blockIdx.x;` silently emitted Tidx, which computes
+        // blockIdx*blockDim + threadIdx - the composite - and that is wrong. The fix used to be a hard error,
+        // because the ISA had no opcode for a single component. The ISA now does, so this asserts the NEW property:
+        // an isolated blockIdx.x lowers to `ctaid.x` and never to the composite.
+        let src = r#"
+__global__ void k(float* a) {
     int i = blockIdx.x;
     a[i] = 0.0f;
 }
 "#;
-        assert!(compile(bad).is_err(),
-            "isolated blockIdx.x must be rejected, not silently lowered to Tidx");
+        let ptx = crate::otx::to_ptx(&compile(src).expect("isolated blockIdx.x is supported now"));
+        assert!(ptx.contains("%ctaid.x"), "blockIdx.x must lower to %ctaid.x:\n{ptx}");
+        assert!(!ptx.contains("%tid.x"), "an isolated blockIdx.x must not read the thread index:\n{ptx}");
+        assert!(!ptx.contains("mul.lo.s32"), "an isolated blockIdx.x must not build the composite:\n{ptx}");
     }
 
     #[test]

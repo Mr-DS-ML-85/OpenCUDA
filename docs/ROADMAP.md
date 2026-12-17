@@ -35,7 +35,7 @@ no gate exists, and no claim is made. Nothing here is aspirational.
 | A | A2 grow the encoder | **✗ not started** | needs a store and an observation kernel that writes |
 | A | A3 native backend submission | **✗ blocked** | needs `nvidia_rs.ko` and a real `MemWrite` |
 | A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
-| B | B1 ocgen CUDA C subset | **✓ DONE** | `tests/cu_subset_test.sh` (37 constructs) + `tests/intrinsics_test.sh` (runs, CPU reference) |
+| B | B1 ocgen CUDA C subset | **▶ NOT TICKED** — 48 constructs proven; `else`/`break`/`continue`/shifts/bitwise/`__ballot_sync` still refused | `tests/cu_subset_test.sh`, `tests/intrinsics_test.sh` |
 | B | B2 our own disassembler | **Kepler ✓ DONE, sm_80 ✗** | `tests/sass35_disasm_test.sh` |
 | B | B3 onvrtc surface | **✓ DONE** | `tests/onvrtc_options_test.sh` — every option changes the output or is refused by name |
 | B | B4 profiler | **✓ DONE** | `tests/profiler_test.sh` — device clock, paired: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound |
@@ -329,7 +329,7 @@ Gate: a kernel assembled by `otxas`, loaded by our driver, executed, result read
 
 ## Phase B — toolchain completeness (L4)
 
-**B1. `ocgen` CUDA C subset. ✅ DONE** — `tests/cu_subset_test.sh` (37 constructs) + `tests/intrinsics_test.sh` (runs on hardware, CPU reference)
+**B1. `ocgen` CUDA C subset. ▶ NOT TICKED — limitations remain, and a ticked module must have none.** — `tests/cu_subset_test.sh` (37 constructs) + `tests/intrinsics_test.sh` (runs on hardware, CPU reference)
 Every item the roadmap listed is implemented and proven **by execution**, not by compiling:
 
 | feature | lowers to | hardware result |
@@ -347,8 +347,14 @@ Four bugs found by building it, all of the silent-wrongness class: `int *a` load
 dropped), `ShAddr` emitted `mov.u64` into a 32-bit register (`218 INVALID_PTX`), `float4` would have used a 4-byte
 stride, and a vector value was evaluated as a scalar before the assignment target was examined.
 
-Stated boundary (`spec/re/ocgen-cu-subset.md`): templates substitute `float` only, one atomic op exists, `float4`
-supports load/store/move but not arithmetic, and division/modulo remain absent.
+Gone since the last tick attempt, each with its own finding: division and modulo for float and integer (float `%` is
+fmod via `cvt.rzi.f32.f32`, verified against negatives), the whole atomic family (`add` u32/f32, `exch`, `max`,
+`min`, `cas` — CAS elects exactly 1 winner of 256 racers), `float4` component arithmetic, templates with any number
+of parameters including `-DT=int` instantiations, and isolated `threadIdx.x` / `blockIdx.x` / `blockDim.x` through
+new `tid.x` / `ctaid.x` / `ntid.x` opcodes.
+
+**Still refused, so the module is not ticked:** `else`, `break`/`continue`, `do/while`, shifts `<< >>`, bitwise
+`& | ^`, compound assignment outside a for-step, `__ballot_sync`, `switch`/`struct`/`union`/`typedef`/`goto`.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 

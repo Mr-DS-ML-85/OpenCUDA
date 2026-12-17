@@ -38,14 +38,19 @@ This is the pattern the project uses everywhere: a claim is worth what its failu
 | shared memory | `__shared__ float s[N];`, `__shared__ int t[N];` → `.shared` + `ld.shared.f32/u32` |
 | vectors | `float4 *`, `float4 v = a[i];`, `c[i] = v;` → `ld.global.v4.f32` / `st.global.v4.f32`, **16-byte stride** |
 | atomics | `atomicAdd(ptr, v)` → `atom.global.add.u32` (a call as a statement is supported for atomicAdd) |
-| templates | `template <typename T>` — T substituted as `float`; other forms refused by name |
+| templates | `template <...>` with any number of parameters; `-DT=int` picks the instantiation, `-DN=32` supplies a non-type |
+| arithmetic | `+ - * / %` on float and integer (float `%` is fmod, built from `cvt.rzi.f32.f32`) |
+| atomics | `atomicAdd` (u32/f32), `atomicExch`, `atomicMax`, `atomicMin`, `atomicCAS` |
+| vectors | `float4 v; v.x = ...;`, component arithmetic, `float4` loads/stores |
+| thread index | isolated `threadIdx.x`, `blockIdx.x`, `blockDim.x` → `%tid.x`, `%ctaid.x`, `%ntid.x` |
 | intrinsics | `__dp4a(a,b,c)` → `dp4a`, `__shfl_down_sync(mask,v,delta)` → `shfl.sync.down.b32` |
 | kernel idiom | `threadIdx.x + blockIdx.x * blockDim.x` as one composite expression |
 
 ## What it refuses, and why the refusal is explicit
 
 `else`, `switch`, `do/while`, `break`, `continue`, `goto`, `struct`, `union`, `typedef`, `static`, `extern`,
-any intrinsic not listed above (`__ballot_sync`, …), templates with more than one parameter or a non-type parameter, casts `(float)x`, division `/`, modulo `%`, bitwise `& | ^`, shifts
+any intrinsic not listed above (`__ballot_sync`, …), bitwise `& | ^`, shifts `<< >>`, `do/while`, `struct`,
+`union`, `typedef`, `goto`, `static`, `extern`, and compound assignment outside a for-loop step. casts `(float)x`, division `/`, modulo `%`, bitwise `& | ^`, shifts
 `<< >>`, compound assignment outside a for-step.
 
 Each returns an error of the form `unsupported in this subset: <construct> - <what to do instead>`, and the gate

@@ -300,6 +300,202 @@ int main(void) {
         free(A); free(ref);
     }
 
+    /* ---------------- division and modulo: float and integer, signed values included ---------------- */
+    printf("  / and %\n");
+    {
+        const char *sf =
+            "__global__ void fd(float *a, float *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  c[i] = a[i] / 3.0f;\n"
+            "}\n";
+        const char *sm =
+            "__global__ void fm(float *a, float *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  c[i] = a[i] % 3.0f;\n"
+            "}\n";
+        const char *si =
+            "__global__ void idiv(int *n) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  n[i] = n[i] / 7;\n"
+            "}\n";
+        const char *sr =
+            "__global__ void imod(int *n) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  n[i] = n[i] % 7;\n"
+            "}\n";
+        float *A = malloc(N * sizeof(float)), *C = malloc(N * sizeof(float)), *ref = malloc(N * sizeof(float));
+        int *I = malloc(N * sizeof(int)), *Iref = malloc(N * sizeof(int));
+        for (int i = 0; i < N; i++) {
+            A[i] = ((float)(i % 41) - 20.0f) * 1.5f;      /* negatives included: fmod's sign follows the dividend */
+            I[i] = 1000 + i * 37;
+            Iref[i] = I[i] % 7;
+        }
+        int *I0 = malloc(N * sizeof(int));
+        memcpy(I0, I, N * sizeof(int));
+        oc_devptr dA, dC, dI;
+        ck("arith buffers", oc_alloc(&dA, N * 4) == 0 && oc_alloc(&dC, N * 4) == 0 && oc_alloc(&dI, N * 4) == 0
+                            && oc_h2d(dA, A, N * 4) == 0 && oc_h2d(dI, I, N * 4) == 0);
+        void *a1[] = { &dA, &dC };
+        if (launch(sf, "fd", a1, N / 64, 64) == 0) {
+            oc_d2h(C, dC, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) { ref[i] = A[i] / 3.0f; if (fabsf(C[i] - ref[i]) > 1e-6f) wrong++; }
+            printf("      float /: %d of %d wrong\n", wrong, N);
+            ck("float division matches the CPU", wrong == 0);
+        } else fails++;
+        if (launch(sm, "fm", a1, N / 64, 64) == 0) {
+            oc_d2h(C, dC, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) { ref[i] = fmodf(A[i], 3.0f); if (fabsf(C[i] - ref[i]) > 1e-6f) wrong++; }
+            printf("      float %%: %d of %d wrong (fmod sign follows the dividend)\n", wrong, N);
+            ck("float remainder matches fmodf, negatives included", wrong == 0);
+        } else fails++;
+        void *a2[] = { &dI };
+        if (launch(si, "idiv", a2, N / 64, 64) == 0) {
+            oc_d2h(I, dI, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (I[i] != (1000 + i * 37) / 7) wrong++;
+            printf("      int /: %d of %d wrong\n", wrong, N);
+            ck("integer division matches the CPU", wrong == 0);
+        } else fails++;
+        /* Re-upload: `idiv` divided the buffer IN PLACE, so without this the remainder kernel would mod the divided
+         * values and the comparison would fail for a reason that has nothing to do with the generated code. The
+         * first version of this test did exactly that and reported 220 of 256 wrong. */
+        oc_h2d(dI, I0, N * 4);
+        if (launch(sr, "imod", a2, N / 64, 64) == 0) {
+            oc_d2h(I, dI, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (I[i] != Iref[i]) wrong++;
+            printf("      int %%: %d of %d wrong\n", wrong, N);
+            ck("integer remainder matches the CPU", wrong == 0);
+        } else fails++;
+        free(A); free(C); free(ref); free(I); free(Iref); free(I0);
+    }
+
+    /* ---------------- float4 arithmetic on components ---------------- */
+    printf("  float4 arithmetic\n");
+    {
+        const char *src =
+            "__global__ void v4a(float4 *a, float4 *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  float4 v = a[i];\n"
+            "  float4 w;\n"
+            "  w.x = v.x * 2.0f;\n"
+            "  w.y = v.y + v.z;\n"
+            "  w.z = v.w - 1.0f;\n"
+            "  w.w = v.x / 4.0f;\n"
+            "  c[i] = w;\n"
+            "}\n";
+        const int NV = 64;
+        float *A = malloc(NV * 4 * sizeof(float)), *C = malloc(NV * 4 * sizeof(float)),
+              *ref = malloc(NV * 4 * sizeof(float));
+        for (int i = 0; i < NV * 4; i++) { A[i] = (float)(i % 23) * 0.5f; C[i] = -9.0f; }
+        for (int i = 0; i < NV; i++) {
+            ref[i * 4 + 0] = A[i * 4 + 0] * 2.0f;
+            ref[i * 4 + 1] = A[i * 4 + 1] + A[i * 4 + 2];
+            ref[i * 4 + 2] = A[i * 4 + 3] - 1.0f;
+            ref[i * 4 + 3] = A[i * 4 + 0] / 4.0f;
+        }
+        oc_devptr dA, dC;
+        ck("float4 arith buffers", oc_alloc(&dA, NV * 16) == 0 && oc_alloc(&dC, NV * 16) == 0
+                                   && oc_h2d(dA, A, NV * 16) == 0 && oc_h2d(dC, C, NV * 16) == 0);
+        void *args[] = { &dA, &dC };
+        if (launch(src, "v4a", args, NV / 64, 64) == 0) {
+            oc_d2h(C, dC, NV * 16);
+            int wrong = 0;
+            for (int i = 0; i < NV * 4; i++) if (fabsf(C[i] - ref[i]) > 1e-6f) wrong++;
+            printf("      %d of %d wrong\n", wrong, NV * 4);
+            ck("float4 component arithmetic matches the CPU", wrong == 0);
+        } else fails++;
+        free(A); free(C); free(ref);
+    }
+
+    /* ---------------- the atomic family: max, min, exch, cas, float add ---------------- */
+    printf("  atomics: max/min/exch/cas/f32 add\n");
+    {
+        const char *smax = "__global__ void amax(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  atomicMax(n, i);\n}\n";
+        const char *smin = "__global__ void amin(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  atomicMin(n, i);\n}\n";
+        const char *sexc = "__global__ void aexc(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  atomicExch(n, i);\n}\n";
+        const char *scas = "__global__ void acas(int *n, int *wins) {\n"
+                           "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  int old = atomicCAS(n, 0, 1);\n"
+                           "  if (old == 0) { atomicAdd(wins, 1); }\n}\n";
+        const char *sfadd = "__global__ void afadd(float *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  atomicAdd(n, 1.0f);\n}\n";
+        oc_devptr dN, dW;
+        int v = 0, got = 0, win = 0, winr = 0;
+        void *a1[] = { &dN };
+        ck("atomic family buffers", oc_alloc(&dN, 4) == 0 && oc_alloc(&dW, 4) == 0);
+
+        v = 0; oc_h2d(dN, &v, 4);
+        if (launch(smax, "amax", a1, 4, 64) == 0) {
+            oc_d2h(&got, dN, 4);
+            printf("      max: %d (expected 255)\n", got);
+            ck("atomicMax keeps the largest of 256 racers", got == 255);
+        } else fails++;
+
+        v = 100000; oc_h2d(dN, &v, 4);
+        if (launch(smin, "amin", a1, 4, 64) == 0) {
+            oc_d2h(&got, dN, 4);
+            printf("      min: %d (expected 0)\n", got);
+            ck("atomicMin keeps the smallest of 256 racers", got == 0);
+        } else fails++;
+
+        v = -1; oc_h2d(dN, &v, 4);
+        if (launch(sexc, "aexc", a1, 4, 64) == 0) {
+            oc_d2h(&got, dN, 4);
+            printf("      exch: %d (must be one of 0..255)\n", got);
+            ck("atomicExch left exactly one racer's value", got >= 0 && got <= 255);
+        } else fails++;
+
+        win = 0; v = 0; oc_h2d(dN, &v, 4); oc_h2d(dW, &win, 4);
+        void *a2[] = { &dN, &dW };
+        if (launch(scas, "acas", a2, 4, 64) == 0) {
+            oc_d2h(&winr, dW, 4);
+            printf("      cas: %d winner(s) of 256 (expected 1)\n", winr);
+            ck("atomicCAS elected exactly one winner", winr == 1);
+        } else fails++;
+
+        float fv = 0.0f, fgot = 0.0f;
+        oc_h2d(dN, &fv, 4);
+        if (launch(sfadd, "afadd", a1, 4, 64) == 0) {
+            oc_d2h(&fgot, dN, 4);
+            printf("      f32 add: %.1f (expected 256.0)\n", fgot);
+            ck("float atomicAdd sums 256 increments exactly", fabsf(fgot - 256.0f) < 1e-4f);
+        } else fails++;
+    }
+
+    /* ---------------- isolated builtins: blockIdx.x on its own ---------------- */
+    printf("  isolated builtins\n");
+    {
+        const char *sb = "__global__ void bi(int *n) {\n"
+                         "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                         "  n[i] = blockIdx.x;\n"
+                         "}\n";
+        const char *st = "__global__ void ti2(int *n) {\n"
+                         "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                         "  n[i] = threadIdx.x;\n"
+                         "}\n";
+        int *A = malloc(N * sizeof(int));
+        oc_devptr dA;
+        ck("builtin buffer", oc_alloc(&dA, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(sb, "bi", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (A[i] != i / 64) wrong++;
+            printf("      blockIdx.x: %d of %d wrong\n", wrong, N);
+            ck("blockIdx.x alone is the block index, not the composite", wrong == 0);
+        } else fails++;
+        if (launch(st, "ti2", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (A[i] != i % 64) wrong++;
+            printf("      threadIdx.x: %d of %d wrong\n", wrong, N);
+            ck("threadIdx.x alone is the lane index", wrong == 0);
+        } else fails++;
+        free(A);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }
