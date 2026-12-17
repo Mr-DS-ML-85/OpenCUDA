@@ -95,6 +95,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sass35_disasm_test.sh` | B2: our decoder round-trips every format we encode, and refuses what it cannot read |
 | `tests/sass80_fuzz.py` | classify every candidate opcode by execution: accepted / 715 / 719 / loop |
 | `tests/sm80_terminator_form_test.sh` | the terminator's exact form, with the near-miss forms refuted |
+| `tests/crossarch_census.py` | the same kernel on three ISAs: instruction counts and opcode sets per arch |
 | `tests/sass80_family_census.py` | occurrence and target statistics for the control-transfer opcode families |
 | `tests/sass80_unguard.py` | map which instructions execute, by corrupting one at a time, and remove guards |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |

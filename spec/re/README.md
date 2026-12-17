@@ -22,6 +22,7 @@ The same rule applies to artefacts we reverse: one document per format, method f
 | `.nv.info` records | [`nvinfo-eiattr.md`](nvinfo-eiattr.md) | the TLV grammar (`fmt 0x01/0x03/0x04`), decoded attributes with a confidence per row, and the 27/27 population check |
 | SGEMM kernel inventory | [`libcublas-gemm-kernels.md`](libcublas-gemm-kernels.md) | the 482 sm_80 cubins, per-kernel resource tables, and the 12 544-byte shared-memory budget our tile reproduces |
 | open kernel driver | [`nvdriver-integration.md`](nvdriver-integration.md) | the USERD doorbell at `+0x8c`, the `MemWrite` seam, and the 553-line patch |
+| one kernel on three ISAs | [`crossarch-isen.md`](crossarch-isen.md) | 27 kernels built for sm_70/75/80 from identical source: 63 of 76 opcodes (83 %) are shared, and the per-ISA deltas are listed |
 | sm_80 instruction format | [`sm80-sass-encoding.md`](sm80-sass-encoding.md) | 16-byte stride, control word location, opcode field, `EXIT`, anchors, and the two refuted hypotheses |
 
 ## Documentation rule for this directory
