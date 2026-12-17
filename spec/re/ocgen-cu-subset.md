@@ -234,3 +234,11 @@ as a cast to type `ne0 *` and swallowed the closing parenthesis. Every parenthes
 stray `)` or a stray `;` far from the cause. The fix requires the **base** of a cast to be a type the frontend
 actually knows before the stars are considered. This was my own regression from the cast work, found by testing a
 two-line expression after three files failed the same way.
+
+### The word `template` in a comment
+
+`expand_templates` scanned the preprocessed text for the word `template` and demanded `<` immediately after it. ggml
+writes "Row reduction kernel template - compute sum (norm=false) or mean (norm=true)" in a comment, and that comment
+made `mean.cu` fail with "`template` without a parameter list" while every real template in the file was fine. The
+scanner now copies `//`, `/* */` and string literals through untouched before looking for declarations. A text-level
+pass has to know what is text and what is code; this one did not.

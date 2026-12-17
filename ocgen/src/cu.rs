@@ -3161,6 +3161,49 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
             }
             bytes[i..j].iter().collect()
         };
+        // Comments and string literals are copied through untouched. The word `template` appears in comments all
+        // over ggml ("Row reduction kernel template - ..."), and scanning it as a declaration failed with
+        // "`template` without a parameter list" on files whose actual templates were fine.
+        if bytes[i] == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+            while i < bytes.len() && bytes[i] != '\n' {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == '/' && i + 1 < bytes.len() && bytes[i + 1] == '*' {
+            out.push(bytes[i]);
+            out.push(bytes[i + 1]);
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == '*' && bytes[i + 1] == '/') {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                out.push(bytes[i]);
+                out.push(bytes[i + 1]);
+                i += 2;
+            }
+            continue;
+        }
+        if bytes[i] == '"' {
+            out.push(bytes[i]);
+            i += 1;
+            while i < bytes.len() {
+                out.push(bytes[i]);
+                if bytes[i] == '\\' && i + 1 < bytes.len() {
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i].is_alphabetic() || bytes[i] == '_' {
             let w = at_word(i);
             if w == "template" {
