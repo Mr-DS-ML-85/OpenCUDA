@@ -47,8 +47,9 @@ int main(int argc, char **argv) {
     if (cc(&ctx, 0, dev, 0) != 0) { printf("REFUSED: no context\n"); return 3; }
     void *mod = NULL;
     if (ml(&mod, img) != 0) { printf("  FAIL cuModuleLoadData\n"); return 1; }
-    void *k = NULL;
+    void *k = NULL, *k2 = NULL;
     if (gf(&k, mod, "kv") != 0) { printf("  FAIL cannot resolve kv\n"); return 1; }
+    if (gf(&k2, mod, "ka") != 0) { printf("  FAIL cannot resolve ka\n"); return 1; }
     void *dev_out = NULL;
     ma(&dev_out, 4);
     unsigned v[2] = { 1u, 2u };
@@ -60,8 +61,19 @@ int main(int argc, char **argv) {
     }
     cp(&got, dev_out, 4, 1);
     int ok = got == 102u;
-    printf("  %s v.x*100 + v.y = %u (want 102)\n", ok ? "ok  " : "FAIL", got);
-    printf("%s\n", ok ? "PASS: both halves of a by-value aggregate come from the right offsets"
-                      : "FAILED: a half was read from the wrong offset");
-    return ok ? 0 : 1;
+    printf("  %s kv: v.x*100 + v.y = %u (want 102)\n", ok ? "ok  " : "FAIL", got);
+
+    // the 12-byte aggregate: made in a helper, returned, held in a local, then read member by member
+    unsigned got2 = 0;
+    void *args2[] = { &dev_out };
+    if (lc(k2, 1, 1, 1, 1, 1, 1, 0, NULL, args2, NULL) != 0 || sy() != 0) {
+        printf("  FAIL launch ka\n");
+        return 1;
+    }
+    cp(&got2, dev_out, 4, 1);
+    int ok2 = got2 == 507u;
+    printf("  %s ka: t.x*100 + t.z = %u (want 507)\n", ok2 ? "ok  " : "FAIL", got2);
+    printf("%s\n", (ok && ok2) ? "PASS: aggregate members come from the right offsets, 2- and 3-member"
+                               : "FAILED: an aggregate member was read from the wrong place");
+    return (ok && ok2) ? 0 : 1;
 }

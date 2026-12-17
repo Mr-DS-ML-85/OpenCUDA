@@ -256,12 +256,14 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/__pycache__/sm80_reserialize.cpython-314.pyc` | (binary) |
 | `tests/abi_gen.py` | Generate an ABI check from libocblas/ocabi.h. |
 | `tests/accdump.otx` | Diagnostic: writes the accumulator tile so a GEMM's partial sums can be compared on the host. Diagnostic kernel: not part of any shipped path, kept fo |
+| `tests/aggregate_param_test.c` | Does a by-value `uint2` parameter read its two halves from the right places? |
 | `tests/bench_wide.c` | Timing for oc_gemm_wide vs oc_gemm_v2 on the same driver path. include <stdio.h> |
 | `tests/cu_ops.cu` | Exercises the .cu frontend additions: float subtraction, register-register integer multiply, `while` with a `<=` condition, and float reassignment. |
 | `tests/cu_ops_test.c` | GPU test for tests/cu_ops.cu, compiled by our ocgen. usage: cu_ops_test <cu_ops.ptx> |
 | `tests/cubin_write.c` | cubin_write — otxas stage 1. Emits a loadable cubin from encoded instruction words. Every byte here is either encoded by ocgen/src/sass.rs or measured |
 | `tests/dropin_test.cu` | Drop-in test: this file is written against NVIDIA's headers and calls the vendor API. It is compiled ONCE, linked against the real -lcublas, and never |
 | `tests/embed_ptx.py` | Embed a PTX file as a NUL-terminated C string that oc_module_load can accept. |
+| `tests/fixtures/aggregate_param.cu` | Two aggregate cases that both used to be wrong, in ONE module (which is itself the multi-kernel feature). |
 | `tests/fixtures/two_kernels.cu` | *(no header comment)* |
 | `tests/gemm_abdump.otx` | Diagnostic: dumps both A and B tiles after staging, to find a fill that ignores its block offset. Diagnostic kernel: not part of any shipped path, kep |
 | `tests/gemm_acc4.otx` | Diagnostic: four-accumulator variant, kept because it measured slower and was reverted (spec/oc-0022). Diagnostic kernel: not part of any shipped path |

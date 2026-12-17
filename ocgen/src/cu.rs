@@ -229,7 +229,9 @@ enum Stmt {
     /// `float4 v = a4[i];` - four f32 registers.
     DeclVec4(String, Option<Expr>),
     /// `union { uint32_t as_bits; float as_value; } fp32;` - one register, reinterpreted per member.
-    DeclUnion(String, Vec<(String, FType)>),
+    DeclUnion(String, Vec<(String, FType)>, usize),
+    /// `uint3 t = make3(5u);` - an aggregate value copied member by member.
+    AggInit(String, Box<Expr>),
     /// `int idxs[32];` - a local array. There is no local memory in the ISA, so a small array becomes a register
     /// file: an index the compiler can fold addresses one register, and anything else is refused by name.
     DeclArray(String, Ty, u32),
@@ -374,8 +376,9 @@ fn seed_vector_types(t: &mut TypeTable) {
         ("int4", vec![("x", FType::S32), ("y", FType::S32), ("z", FType::S32), ("w", FType::S32)]),
         ("float2", vec![("x", FType::F32), ("y", FType::F32)]),
         ("float3", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32)]),
-        ("float4", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32), ("w", FType::F32)]),
         ("dim3", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32)]),
+        // `float4` is deliberately NOT seeded: it has its own lowering (four registers and a 16-byte stride), and
+        // declaring it as a plain struct here shadowed that path and broke every float4 kernel.
     ] {
         let mut fields = Vec::new();
         let mut off = 0usize;
@@ -651,6 +654,9 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
             Some(FType::Struct(sn)) => match table.structs.get(&sn) {
                 Some(def) if def.size <= 4 => Some(Ty::U32),
                 Some(def) if def.size <= 8 => Some(Ty::U64),
+                // Larger aggregates come back as one register per member (Ty::Bytes); `init_fastdiv_values`
+                // returns a 12-byte `uint3`, which used to be a hard refusal.
+                Some(def) if def.size <= 4096 => Some(Ty::Bytes(def.size as u32)),
                 Some(def) => {
                     return err(p.pos(), format!("return type `{other}` is {} bytes by value", def.size))
                 }
@@ -1162,7 +1168,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                         }
                         // by value: only a small aggregate can live in a register
                         if let Some(def) = p.types.structs.get(&tag).cloned() {
-                            if def.size <= 8 {
+                            if def.size <= 4096 {
                                 // every member with its offset: a `struct` local is not a union, and dropping the
                                 // members above offset 0 lost `uint2.y`
                                 let fields: std::collections::BTreeMap<String, FType> =
@@ -1172,7 +1178,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                                     var.clone(),
                                     def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
                                 );
-                                let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect())];
+                                let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect(), def.size)];
                                 if let Some(e) = init {
                                     if let Some((fname, _)) = fields.iter().next() {
                                         out.push(Stmt::Assign(
@@ -1193,7 +1199,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // members let `h.bits` read it, exactly as for a union declaration.
         if let Some(FType::Struct(sn)) = resolve_type(&s, 0, &p.types.clone()) {
             if let Some(def) = p.types.structs.get(&sn).cloned() {
-                if def.size <= 8 {
+                if def.size <= 4096 {
                     p.i += 1;
                     let var = p.expect_ident()?;
                     let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
@@ -1208,7 +1214,13 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                         def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
                     );
                     if init.is_some() {
-                        // assign through a member name so the value lands in the register
+                        // An aggregate initialiser (`uint3 t = make3(5u);`) is copied member by member, not into
+                        // the first member - the value has no single register.
+                        if def.size > 8 {
+                            let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect(), def.size)];
+                            out.push(Stmt::AggInit(var, Box::new(init.unwrap())));
+                            return Ok(Stmt::Block(out));
+                        }
                         if let Some((fname, fty)) = fields.iter().next() {
                             let target = if matches!(fty, FType::U32 | FType::U8 | FType::S32) {
                                 Expr::UnionMember(var.clone(), fname.clone())
@@ -1216,12 +1228,12 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                                 Expr::UnionMember(var.clone(), fname.clone())
                             };
                             return Ok(Stmt::Block(vec![
-                                Stmt::DeclUnion(var, fields.into_iter().collect()),
+                                Stmt::DeclUnion(var, fields.into_iter().collect(), def.size),
                                 Stmt::Assign(target, init.unwrap()),
                             ]));
                         }
                     }
-                    return Ok(Stmt::DeclUnion(var, fields.into_iter().collect()));
+                    return Ok(Stmt::DeclUnion(var, fields.into_iter().collect(), def.size));
                 }
             }
         }
@@ -1416,7 +1428,13 @@ fn parse_local_aggregate(p: &mut P, is_union: bool) -> Result<Option<Stmt>, CuEr
     }
     p.i += 1;
     p.types.unions.insert(name.clone(), members.iter().cloned().collect());
-    Ok(Some(Stmt::DeclUnion(name, members)))
+    // a union's size is its largest member, because they overlap
+    let size = members
+        .iter()
+        .map(|(_, ft)| ft.size(&p.types))
+        .max()
+        .unwrap_or(4);
+    Ok(Some(Stmt::DeclUnion(name, members, size)))
 }
 
 fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
@@ -1941,6 +1959,10 @@ struct Ctx {
     local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
     /// Aggregate variables materialised as one register per member (see the note where it is filled).
     agg_regs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The last aggregate VALUE produced by an expression: the name of a temporary whose members are in
+    /// `agg_regs`. An aggregate has no single register, so this is how a value crosses from a call site to an
+    /// assignment.
+    last_agg: Option<String>,
     /// Member byte offsets of by-value aggregate parameters.
     agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
     /// (break label, continue label) for each enclosing loop, innermost last.
@@ -2112,7 +2134,16 @@ fn inline_call(
     }
 
     let end = c.label("inlineend");
-    let ret_reg = f.ret.map(|t| (c.fresh(t, "ret"), t));
+    let ret_reg = f.ret.map(|t| match t {
+        // An aggregate return has no single register: allocate a temporary that carries one register per member,
+        // and let the `return` copy into it.
+        Ty::Bytes(_) => {
+            let tmp = format!("{pfx}aggret");
+            c.agg_regs.insert(tmp.clone(), Default::default());
+            (tmp, t)
+        }
+        _ => (c.fresh(t, "ret"), t),
+    });
     c.frames.push(Frame { end: end.clone(), ret: ret_reg.clone() });
     for st in &body {
         stmt(c, st)?;
@@ -2120,6 +2151,11 @@ fn inline_call(
     c.frames.pop();
     c.prog.body.push(Instr::Label(end));
     match ret_reg {
+        Some((r, Ty::Bytes(n))) => {
+            // hand the aggregate value to the caller through `last_agg`
+            c.last_agg = Some(r.clone());
+            Ok((r, Ty::Bytes(n)))
+        }
         Some((r, t)) => Ok((r, t)),
         None => Err(format!("`{}` is a void helper used as a value", f.name)),
     }
@@ -2195,7 +2231,8 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
         Stmt::Break => Stmt::Break,
         Stmt::Continue => Stmt::Continue,
         Stmt::Barrier => Stmt::Barrier,
-        Stmt::DeclUnion(n, m) => Stmt::DeclUnion(format!("{pfx}{n}"), m.clone()),
+        Stmt::DeclUnion(n, m, sz) => Stmt::DeclUnion(format!("{pfx}{n}"), m.clone(), *sz),
+        Stmt::AggInit(n, e) => Stmt::AggInit(format!("{pfx}{n}"), Box::new(rn(e, pfx))),
         Stmt::DeclArray(n, ty, k) => Stmt::DeclArray(format!("{pfx}{n}"), *ty, *k),
     }
 }
@@ -2227,6 +2264,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         unions: table.unions.clone(),
         agg_offsets: table.agg_offsets.clone(),
         agg_regs: std::collections::BTreeMap::new(),
+        last_agg: None,
         local_arrays: std::collections::BTreeMap::new(),
         prog: Program {
             more: Vec::new(),
@@ -2306,16 +2344,47 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             c.local_arrays.insert(name.clone(), (regs, *ty));
             Ok(())
         }
-        Stmt::DeclUnion(name, members) => {
-            let bytes: usize = members.iter().map(|(_, ft)| ft.size(&TypeTable::default())).max().unwrap_or(4);
+        Stmt::AggInit(name, init) => {
+            let (_, ty) = expr(c, init)?;
+            let src = c
+                .last_agg
+                .take()
+                .ok_or_else(|| format!("`{name}`: the initialiser does not produce an aggregate value"))?;
+            let src_regs = c.agg_regs.get(&src).cloned().unwrap_or_default();
+            let dst_regs = c.agg_regs.get(name).cloned().unwrap_or_default();
+            let _ = ty;
+            for (m, r) in &dst_regs {
+                if let Some(sr) = src_regs.get(m) {
+                    c.prog.body.push(Instr::MovU32 { dst: r.clone(), src: sr.clone() });
+                }
+            }
+            Ok(())
+        }
+        Stmt::DeclUnion(name, members, size) => {
+            // The SIZE comes from the declaration. Taking the largest member (which is right for a union) made
+            // every struct look 4 bytes wide, so `uint3 v;` got one register and its three writes overwrote each
+            // other - the kernel compiled and produced 0.
+            let bytes: usize = (*size).max(members.iter().map(|(_, ft)| ft.size(&TypeTable::default())).max().unwrap_or(4));
+            c.unions.insert(name.clone(), members.iter().cloned().collect());
             if bytes > 8 {
-                return Err(format!("local aggregate `{name}` is {bytes} bytes: wider than one register pair"));
+                // Too wide for one register pair: give every member its own register, which is the same model the
+                // by-value aggregate parameters use. `float state[head_size]`-style arrays are a different case.
+                let mut regs = std::collections::BTreeMap::new();
+                for (m, ft) in members {
+                    let want_f = matches!(ft, FType::F32);
+                    let r = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, m);
+                    if !want_f {
+                        c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
+                    }
+                    regs.insert(m.clone(), r);
+                }
+                c.agg_regs.insert(name.clone(), regs);
+                return Ok(());
             }
             let ty = if bytes > 4 { Ty::U64 } else { Ty::U32 };
             let r = c.fresh(ty, name);
             c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
             c.regs.insert(name.clone(), (r, ty));
-            c.unions.insert(name.clone(), members.iter().cloned().collect());
             Ok(())
         }
         Stmt::Block(v) => {
@@ -2392,6 +2461,30 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             // `fp32.as_bits = w;` - write the register that holds the aggregate. The right-hand side is evaluated
             // first, then copied into the aggregate's register as raw bits when the types differ.
             if let Expr::UnionMember(name, member) = lhs {
+                // A per-member aggregate (by-value parameter or a local wider than one register): write the member's
+                // own register. Without this the write went to a register that does not exist and the value was
+                // silently dropped - caught by running the kernel, not by compiling it.
+                if let Some(reg) = c.agg_regs.get(name).and_then(|m| m.get(member)).cloned() {
+                    let (rv, rt) = expr(c, rhs)?;
+                    let ft = c.unions.get(name).and_then(|u| u.get(member).cloned()).unwrap_or(FType::U32);
+                    let want_f = matches!(ft, FType::F32);
+                    if want_f != (rt == Ty::F32) {
+                        let d = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, "pun");
+                        c.prog.body.push(Instr::MovBits { dst: d.clone(), src: rv });
+                        c.prog.body.push(if want_f {
+                            Instr::MovF32 { dst: reg, src: d }
+                        } else {
+                            Instr::MovU32 { dst: reg, src: d }
+                        });
+                    } else {
+                        c.prog.body.push(if want_f {
+                            Instr::MovF32 { dst: reg, src: rv }
+                        } else {
+                            Instr::MovU32 { dst: reg, src: rv }
+                        });
+                    }
+                    return Ok(());
+                }
                 let want = c
                     .unions
                     .get(name)
@@ -2545,10 +2638,39 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                     let end = f.end.clone();
                     let ret = f.ret.clone();
                     if let (Some(e), Some((reg, ty))) = (v.as_ref(), ret) {
-                        let (r, _) = expr(c, e)?;
-                        match ty {
-                            Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: reg, src: r }),
-                            _ => c.prog.body.push(Instr::MovU32 { dst: reg, src: r }),
+                        if let Ty::Bytes(_) = ty {
+                            // `return v;` where v is an aggregate: copy the members into this call's temporary.
+                            // The aggregate variable has no single register, so it must NOT go through expr();
+                            // only an expression that produces an aggregate value does.
+                            let src = match e {
+                                Expr::Var(n) if c.agg_regs.contains_key(n) => Some(n.clone()),
+                                _ => {
+                                    let _ = expr(c, e)?;
+                                    c.last_agg.clone()
+                                }
+                            };
+                            if let Some(src) = src {
+                                let sregs = c.agg_regs.get(&src).cloned().unwrap_or_default();
+                                for (m, sr) in sregs {
+                                    let dst = c
+                                        .agg_regs
+                                        .get(&reg)
+                                        .and_then(|d| d.get(&m))
+                                        .cloned()
+                                        .unwrap_or_else(|| {
+                                            let r = c.fresh(Ty::U32, "aggret");
+                                            c.agg_regs.entry(reg.clone()).or_default().insert(m.clone(), r.clone());
+                                            r
+                                        });
+                                    c.prog.body.push(Instr::MovU32 { dst, src: sr });
+                                }
+                            }
+                        } else {
+                            let (r, _) = expr(c, e)?;
+                            match ty {
+                                Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: reg, src: r }),
+                                _ => c.prog.body.push(Instr::MovU32 { dst: reg, src: r }),
+                            }
                         }
                     }
                     c.prog.body.push(Instr::Branch { label: end });

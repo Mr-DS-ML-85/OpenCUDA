@@ -289,3 +289,24 @@ the measured first error of some file at the time it was fixed.
   (`__fastdiv_c2_fastdiv_values`).
 - **struct locals keep every member, with offsets.** Filtering to offset 0 (correct for a union) silently deleted
   `uint2.y`.
+
+### A 12-byte aggregate, and the bug that only running it could find
+
+`uint3` (12 bytes) used to be outside the model: a helper could not return one and a local could not hold one.
+Now every aggregate has **one register per member** — parameters are materialised at entry, locals at declaration,
+and a returned aggregate is copied member by member through a temporary that carries the same member names.
+
+**The bug this round would have shipped.** `DeclUnion` computed its size as the LARGEST member, which is correct
+for a union and wrong for a struct: `uint3 v;` therefore looked 4 bytes wide, got a single register, and its three
+writes overwrote each other. The kernel **compiled without complaint** and returned 0 instead of 507. The size is
+now carried by the declaration (a struct's size is the sum, a union's the largest), and
+`tests/aggregate_param_test.sh` runs a kernel that computes `t.x*100 + t.z` and checks it equals **507**.
+
+Two more found the same way:
+- the aggregate **write** path (`v.x = a;`) still targeted a single register, so writes into a per-member aggregate
+  went nowhere;
+- `return v;` for an aggregate went through `expr()`, which has no representation for a value with no register.
+
+And a regression I caused and caught: seeding `float4` into the type table shadowed its own lowering (four
+registers, 16-byte stride) and broke every float4 kernel. `float4` is now deliberately not seeded, with the reason
+written next to the list.
