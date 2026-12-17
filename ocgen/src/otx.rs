@@ -133,6 +133,11 @@ pub enum Instr {
     MulF32 { a: String, b: String, dst: String },
     SubF32 { a: String, b: String, dst: String },
     LdGlobalU16 { ptr: String, dst: String },   // half-precision element load
+    StGlobalU16 { ptr: String, val: String },   // half-precision element store
+    /// `cvt.rn.f16.f32` - an f32 to half conversion. The destination is a .b16 register, which is why `Ty::U16`
+    /// exists as its own class.
+    CvtF16F32 { src: String, dst: String },
+    /// `cvt.f32.f16` - the other direction.
     CvtF32F16 { src: String, dst: String },     // widen u16 half bits to f32
     LdGlobalU32 { ptr: String, dst: String },   // raw u32 word load (bit patterns)
     LdGlobalU64 { ptr: String, dst: String },   // 64-bit load: size_t / int64_t fields and pointers
@@ -147,6 +152,10 @@ pub enum Instr {
     ShflXor { src: String, delta: u32, dst: String },
     /// `shfl.sync.bfly.b32` with the lane mask in a REGISTER: upstream reduction loops pass `offset` as a variable.
     ShflXorV { src: String, delta: String, dst: String },   // butterfly: every lane sees the whole-warp result
+    /// `redux.sync.add.s32` - a whole-warp sum in one instruction (sm_80 and later).
+    ReduxAddS32 { src: String, dst: String },
+    /// `shfl.up.b32` - a lane reads the value `delta` lanes BELOW it.
+    ShflUp { src: String, delta: String, dst: String },
     AbsF32 { src: String, dst: String },
     MaxF32 { a: String, b: String, dst: String },
     /// `max.s32` - the signed integer form, which is a different instruction.
@@ -972,6 +981,15 @@ fn to_ptx_one(p: &Program) -> String {
             Instr::LdGlobalU32 { ptr, dst } => {
                 s.push_str(&format!("\tld.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
             }
+            Instr::StGlobalU16 { ptr, val } => {
+                s.push_str(&format!("\tst.global.u16\t[{}], {};\n", r(ptr), r(val)));
+            }
+            Instr::CvtF16F32 { src, dst } => {
+                s.push_str(&format!("\tcvt.rn.f16.f32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::CvtF32F16 { src, dst } => {
+                s.push_str(&format!("\tcvt.f32.f16\t{}, {};\n", r(dst), r(src)));
+            }
             // already emitted with the declarations at the top of the body
             Instr::LocalFrame { .. } => {}
             Instr::LocalAddr { dst, name } => {
@@ -1002,6 +1020,13 @@ fn to_ptx_one(p: &Program) -> String {
             }
             Instr::OrU32 { a, b, dst } => {
                 s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
+            }
+            Instr::ReduxAddS32 { src, dst } => {
+                s.push_str(&format!("\tredux.sync.add.s32\t{}, {}, 0xffffffff;\n", r(dst), r(src)));
+            }
+            Instr::ShflUp { src, delta, dst } => {
+                let mask = 0xffffffffu32;
+                s.push_str(&format!("\tshfl.sync.up.b32\t{}, |{m}|, {}, {}, 0x1f;\n", r(dst), r(src), r(delta), m = mask));
             }
             Instr::ShflXorV { src, delta, dst } => {
                 s.push_str(&format!(
@@ -1420,6 +1445,9 @@ pub fn to_otx(p: &Program) -> String {
             Instr::LdGlobalU64 { ptr, dst } => format!("ld.global.u64 {} -> {}", ptr, dst),
             Instr::StU64 { ptr, val } => format!("st.u64 {}, {}", ptr, val),
             Instr::LdGlobalU32 { ptr, dst } => format!("ld.global.u32 {} -> {}", ptr, dst),
+            Instr::StGlobalU16 { ptr, val } => format!("st.global.u16 {}, {}", ptr, val),
+            Instr::CvtF16F32 { src, dst } => format!("cvt.rn.f16.f32 {} -> {}", src, dst),
+            Instr::CvtF32F16 { src, dst } => format!("cvt.f32.f16 {} -> {}", src, dst),
             Instr::LocalFrame { name, bytes } => format!("local.frame {}[{}]", name, bytes),
             Instr::LocalAddr { dst, name } => format!("local.addr {} -> {}", name, dst),
             Instr::LdLocal { ptr, dst, f32 } => {

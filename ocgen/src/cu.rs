@@ -199,7 +199,15 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
                 let v: f32 = txt.parse().map_err(|_| CuError { pos: s, msg: format!("bad float literal `{txt}`") })?;
                 out.push((Tok::FNum(v), s));
             } else {
-                let v: i64 = txt.parse().map_err(|_| CuError { pos: s, msg: "bad number".into() })?;
+                // `18446744073709551615` is UINT64_MAX spelled out; it does not fit in i64, and it is the same
+                // 64 bits. Parsing as u64 and reinterpreting keeps the value the program asked for.
+                let v: i64 = match txt.parse::<i64>() {
+                    Ok(v) => v,
+                    Err(_) => txt
+                        .parse::<u64>()
+                        .map(|u| u as i64)
+                        .map_err(|_| CuError { pos: s, msg: format!("bad number `{txt}`") })?,
+                };
                 out.push((Tok::Num(v), s));
             }
             continue;
@@ -243,6 +251,9 @@ enum Expr {
     Call(String, Vec<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
     Builtin(String),
+    /// `{a, b, c}` - an aggregate initialiser. Its members are assigned in order, which is what a struct local and a
+    /// struct element in memory both need.
+    InitList(Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +411,33 @@ fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
 /// The CUDA vector types, written out from their documented layout (each member 4 bytes, align 4, size 4*n).
 /// NVIDIA's `vector_types.h` is never read - this is our definition of the same contract, and
 /// `tests/struct_layout_test.sh` checks our offsets against gcc's for the same declaration.
+/// `float4`, `int4`, `uint2`, ... as a FIXED-SHAPE ARRAY of scalars. They are not structs here: a vector's members
+/// are `.x/.y/.z/.w`, its layout is contiguous, and modelling it as an array gives the pointer element size for
+/// free. `float4` as a *local declaration* keeps its own lowering (four registers, 16-byte stride) and is handled
+/// before this table is consulted.
+fn vector_shape(name: &str) -> Option<(FType, usize)> {
+    let (base, n) = if let Some(b) = name.strip_suffix('4') {
+        (b, 4)
+    } else if let Some(b) = name.strip_suffix('3') {
+        (b, 3)
+    } else if let Some(b) = name.strip_suffix('2') {
+        (b, 2)
+    } else {
+        return None;
+    };
+    let el = match base {
+        "float" => FType::F32,
+        "int" => FType::S32,
+        "uint" | "ushort" | "uchar" => FType::U32,
+        "short" => FType::U32,
+        "char" => FType::U32,
+        "double" => FType::U64,
+        "half" | "half2" => FType::U32,
+        _ => return None,
+    };
+    Some((el, n))
+}
+
 fn seed_vector_types(t: &mut TypeTable) {
     for (name, members) in [
         ("uchar2", vec![("x", FType::U8), ("y", FType::U8)]),
@@ -415,8 +453,10 @@ fn seed_vector_types(t: &mut TypeTable) {
         ("float2", vec![("x", FType::F32), ("y", FType::F32)]),
         ("float3", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32)]),
         ("dim3", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32)]),
-        // `float4` is deliberately NOT seeded: it has its own lowering (four registers and a 16-byte stride), and
-        // declaring it as a plain struct here shadowed that path and broke every float4 kernel.
+        ("float4", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32), ("w", FType::F32)]),
+        // `float4` IS seeded, and the declaration branch for it runs BEFORE the struct-local branch, so a `float4`
+        // local keeps its own lowering (four registers, 16-byte stride) while a `float4 *` parameter, a cast to it
+        // and a member access through it all resolve to a real 16-byte shape with x/y/z/w at 0/4/8/12.
     ] {
         let mut fields = Vec::new();
         let mut off = 0usize;
@@ -744,6 +784,7 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                 let mut depth = 0;
                 while p.peek() != &Tok::Eof {
                     match p.peek() {
+                        Tok::Punct('{') => { depth += 1; p.i += 1; }
                         Tok::Punct('(') => { depth += 1; p.i += 1; }
                         Tok::Punct(')') => { depth -= 1; p.i += 1; if depth == 0 { break; } }
                         _ => p.i += 1,
@@ -808,6 +849,7 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                 ("float4", 1) => { vec4.push(pname.clone()); Ty::U64 }
                 (b, n) => match resolve_type(b, n, table) {
                     Some(FType::F32) => Ty::F32,
+                    Some(FType::U16) => Ty::U16,
                     Some(FType::U8) | Some(FType::S32) | Some(FType::U32) => Ty::U32,
                     Some(FType::U64) => Ty::U64,
                     Some(FType::Ptr) | Some(FType::PtrStruct(_)) => Ty::U64,
@@ -1235,23 +1277,33 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                 "int" | "unsigned" => Ty::U32,
                 other => return err(p.pos(), format!("unsupported in this subset: `__shared__ {other}`")),
             };
-            let name = p.expect_ident()?;
-            p.expect_punct('[')?;
-            let len_expr = parse_expr(p)?;
-            let consts = p.types.consts.clone();
-            let count = match fold_const(&len_expr, &consts) {
-                Some(n) if n > 0 && n <= 48 * 1024 => n as u32,
-                Some(n) => return err(p.pos(), format!("a __shared__ array of {n} elements is out of range")),
-                None => {
-                    return err(
-                        p.pos(),
-                        "a __shared__ array needs a length known at compile time (a literal or a const local)",
-                    )
+            // One declaration may name several arrays: `__shared__ float _k[hs], _r[hs], _s[hs];`. Each is its own
+            // window, so each becomes its own SharedDecl and they are returned as a block.
+            let mut out = Vec::new();
+            loop {
+                let name = p.expect_ident()?;
+                p.expect_punct('[')?;
+                let len_expr = parse_expr(p)?;
+                let consts = p.types.consts.clone();
+                let count = match fold_const(&len_expr, &consts) {
+                    Some(n) if n > 0 && n <= 48 * 1024 => n as u32,
+                    Some(0) => 0,                       // `float s[];` - dynamic, sized at launch
+                    Some(n) => return err(p.pos(), format!("a __shared__ array of {n} elements is out of range")),
+                    None => {
+                        return err(
+                            p.pos(),
+                            "a __shared__ array needs a length known at compile time (a literal or a const local)",
+                        )
+                    }
+                };
+                p.expect_punct(']')?;
+                out.push(Stmt::SharedDecl { name, ty, count });
+                if !p.eat_punct(',') {
+                    break;
                 }
-            };
-            p.expect_punct(']')?;
+            }
             p.expect_punct(';')?;
-            return Ok(Stmt::SharedDecl { name, ty, count });
+            return Ok(if out.len() == 1 { out.pop().unwrap() } else { Stmt::Block(out) });
         }
         if s == "__syncthreads" {
             p.i += 1;
@@ -1325,6 +1377,45 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         // `ggml_bf16_t h;` - a local whose type is a small aggregate. One register holds it and the aggregate's
         // members let `h.bits` read it, exactly as for a union declaration.
+        // `auto err_ = (cudaGetLastError());` - a declaration whose type is the initialiser's. llama.cpp's
+        // CUDA_CHECK macro is built on it, so every file that checks an error hits this line.
+        if s == "auto" || s == "auto*" {
+            let ptr = s == "auto*";
+            p.i += 1;
+            let name = p.expect_ident()?;
+            p.expect_punct('=')?;
+            let init = parse_expr(p)?;
+            p.expect_punct(';')?;
+            if ptr {
+                p.types.ptr_structs.insert(name.clone(), String::new());
+            }
+            return Ok(Stmt::Decl(name, Some(init)));
+        }
+        if s == "float4" {
+            p.i += 1;
+            // `const float4 & k = (float4 &)(_k[j]);` - a REFERENCE to a vector. At the ABI level that is a pointer
+            // to 16 bytes, and the initialiser is already that address.
+            if p.peek() == &Tok::Punct('&') || p.peek() == &Tok::Punct('*') {
+                while p.peek() == &Tok::Punct('&') || p.peek() == &Tok::Punct('*') {
+                    p.i += 1;
+                }
+                let rvar = p.expect_ident()?;
+                let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+                p.expect_punct(';')?;
+                p.types.ptr_structs.insert(rvar.clone(), "float4".to_string());
+                return Ok(Stmt::Decl(rvar, init));
+            }
+            let var = p.expect_ident()?;
+            // `float4 v;` is accepted so the four components can be built one at a time: `v.x = ...; v.y = ...`.
+            // Without it the only way to obtain a vector was to load one, which made vector arithmetic unusable.
+            if p.eat_punct('=') {
+                let init = parse_expr(p)?;
+                p.expect_punct(';')?;
+                return Ok(Stmt::DeclVec4(var, Some(init)));
+            }
+            p.expect_punct(';')?;
+            return Ok(Stmt::DeclVec4(var, None));
+        }
         // `const int head_size = 64;` / `constexpr int num_unroll = 4;` - a local constant. Recording it lets
         // `float state[head_size]` fold, which is how the reference compiler sizes those arrays.
         if saw_const
@@ -1410,19 +1501,6 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             }
         }
         // declaration: `float4 v = a4[i];` - the vector form is separate because it is four registers, not one.
-        if s == "float4" {
-            p.i += 1;
-            let var = p.expect_ident()?;
-            // `float4 v;` is accepted so the four components can be built one at a time: `v.x = ...; v.y = ...`.
-            // Without it the only way to obtain a vector was to load one, which made vector arithmetic unusable.
-            if p.eat_punct('=') {
-                let init = parse_expr(p)?;
-                p.expect_punct(';')?;
-                return Ok(Stmt::DeclVec4(var, Some(init)));
-            }
-            p.expect_punct(';')?;
-            return Ok(Stmt::DeclVec4(var, None));
-        }
         // declaration: `int x = ...;`, `float y = ...;`, `bool b = ...;`, `int64_t v = ...;` - anything scalar
         // the type table resolves. The list used to be three hardcoded words.
         if matches!(s.as_str(), "int" | "unsigned" | "float" | "bool" | "size_t" | "int64_t" | "uint64_t"
@@ -1435,7 +1513,23 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             // declaration parser asked for an identifier and found `*`.
             let mut ptr = 0usize;
             while p.peek() == &Tok::Punct('*') { ptr += 1; p.i += 1; }
+            // `const float4 & k = ...;` - a C++ REFERENCE local. At the ABI level a reference is a pointer, and the
+            // initialiser is already an address (`(float4 &)(arr[j])`), so it becomes a pointer declaration.
+            let mut is_ref = false;
+            while p.peek() == &Tok::Punct('&') {
+                is_ref = true;
+                ptr += 1;
+                p.i += 1;
+            }
             let var = p.expect_ident()?;
+            if is_ref && p.peek() == &Tok::Punct('=') {
+                // `T & k = init;` - keep the initialiser as the ADDRESS it already is
+                p.i += 1;
+                let init = parse_cmp(p)?;
+                p.expect_punct(';')?;
+                p.types.ptr_structs.insert(var.clone(), ty_word.clone());
+                return Ok(Stmt::Decl(var, Some(init)));
+            }
             if ptr > 0 {
                 let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
                 p.expect_punct(';')?;
@@ -1461,12 +1555,20 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                     }
                 };
                 p.expect_punct(']')?;
+                // `float comb[16] = {0};` - an initialiser on an array declaration.
+                let init = if p.eat_punct('=') { Some(parse_arg(p)?) } else { None };
                 p.expect_punct(';')?;
                 let ty = match resolve_type(&s, 0, &p.types.clone()) {
                     Some(FType::F32) => Ty::F32,
                     Some(FType::U64) => Ty::U64,
                     _ => Ty::U32,
                 };
+                if let Some(e) = init {
+                    return Ok(Stmt::Block(vec![
+                        Stmt::DeclArray(var.clone(), ty, n),
+                        Stmt::Assign(Expr::Var(var), e),
+                    ]));
+                }
                 return Ok(Stmt::DeclArray(var, ty, n));
             }
             let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
@@ -1528,7 +1630,9 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
         {
             p.i += 2;
-            let rhs = parse_expr(p)?;
+            // parse_cmp, not parse_expr: `nequal += xi == yi;` has a comparison on the right-hand side, and the
+            // arithmetic tier stops before `==`.
+            let rhs = parse_cmp(p)?;
             p.expect_punct(';')?;
             return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(c, Box::new(lhs), Box::new(rhs))));
         }
@@ -1876,6 +1980,25 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
 
 fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
     match p.peek().clone() {
+        Tok::Punct('{') => {
+            // `states[row] = {0, 0, k, 0};` and `float v[3] = {a, b, c};` - an initialiser list.
+            p.i += 1;
+            let mut items = Vec::new();
+            if p.peek() != &Tok::Punct('}') {
+                loop {
+                    items.push(parse_arg(p)?);
+                    if p.eat_punct(',') {
+                        if p.peek() == &Tok::Punct('}') {
+                            break; // a trailing comma is legal C
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            p.expect_punct('}')?;
+            Ok(Expr::InitList(items))
+        }
         Tok::Num(n) => {
             p.i += 1;
             Ok(Expr::Num(n))
@@ -1934,6 +2057,8 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                         }
                         Tok::Ident(_) => { j += 1; }
                         Tok::Punct('*') => { stars += 1; j += 1; }
+                        // `(float4 &)` is a cast to a reference, which at the ABI level is a pointer.
+                        Tok::Punct('&') => { stars += 1; j += 1; }
                         _ => break,
                     }
                 }
@@ -1999,7 +2124,11 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 }
                 // `ggml_cuda_cast<float>(x)` names its destination type in the template argument. Keeping it makes
                 // the call a real cast; dropping it would erase a conversion, which is silent wrongness.
-                if ok && s == "ggml_cuda_cast" && p.peek() == &Tok::Punct('(') {
+                let is_cast_call = matches!(
+                    s.as_str(),
+                    "static_cast" | "reinterpret_cast" | "const_cast" | "dynamic_cast"
+                );
+                if ok && (s == "ggml_cuda_cast" || is_cast_call) && p.peek() == &Tok::Punct('(') {
                     p.i += 1;
                     let inner = parse_arg(p)?;
                     p.expect_punct(')')?;
@@ -2047,7 +2176,44 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                             p.expect_punct(')')?;
                             return Ok(Expr::Call(m, args));
                         }
-                        // `std::is_same_v<A,B>` - a constant once the arguments are substituted. The cursor is on
+                        // `static_cast<T>(x)` / `reinterpret_cast<T *>(x)` / `const_cast<T *>(x)`: a cast written as a call.
+            if matches!(s.as_str(), "static_cast" | "reinterpret_cast" | "const_cast" | "dynamic_cast")
+                && p.peek() == &Tok::Punct('<')
+            {
+                // the target type is the token run inside <...>, with any trailing stars
+                let mut j = p.i + 1;
+                let mut words: Vec<String> = Vec::new();
+                let mut stars = 0usize;
+                while j < p.t.len() {
+                    match &p.t[j].0 {
+                        Tok::Ident(w) => { words.push(w.clone()); j += 1; }
+                        Tok::Punct('*') => { stars += 1; j += 1; }
+                        Tok::Punct('<') => {
+                            let mut d = 1;
+                            j += 1;
+                            while j < p.t.len() && d > 0 {
+                                match &p.t[j].0 {
+                                    Tok::Punct('<') => d += 1,
+                                    Tok::Punct('>') => d -= 1,
+                                    _ => {}
+                                }
+                                j += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if p.t.get(j).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false) {
+                    p.i = j + 1;
+                    p.expect_punct('(')?;
+                    let inner = parse_arg(p)?;
+                    p.expect_punct(')')?;
+                    let spelling = words.join(" ");
+                    let ft = resolve_type(&spelling, stars, &p.types.clone()).unwrap_or(FType::Ptr);
+                    return Ok(Expr::Cast(Box::new(inner), ft));
+                }
+            }
+            // `std::is_same_v<A,B>` - a constant once the arguments are substituted. The cursor is on
                         // the '<' here, because the qualifier and the name have already been consumed.
                         if m.ends_with("is_same_v") {
                             if let Some(v) = fold_is_same_at(p)? {
@@ -2160,6 +2326,12 @@ struct Ctx {
     /// `__shared__` arrays: name -> element type. The address model is `shaddr` + `index*4`, in the shared state
     /// space, which is what the ISA expresses and what the PTX emitter already had.
     shared_ty: std::collections::BTreeMap<String, Ty>,
+    /// Variables whose register holds a SHARED address (`float * s = smem + blockDim.x;`). A shared address is a
+    /// 32-bit offset into the window, so these must be indexed with shared loads, not global ones.
+    shared_ptr_ty: std::collections::BTreeMap<String, Ty>,
+    /// Variables whose register holds a LOCAL address (`float * c = a_local_array;`). A local address is generic,
+    /// so it must be read with `ld.local`, not `ld.global`.
+    local_ptr_ty: std::collections::BTreeMap<String, Ty>,
     /// `float4 *` parameters, and `float4` locals (name -> the four f32 registers it occupies).
     vec4_ptrs: std::collections::BTreeSet<String>,
     vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
@@ -2181,7 +2353,10 @@ struct Ctx {
     /// (break label, continue label) for each enclosing loop, innermost last.
     loops: Vec<(String, String)>,
     /// `__device__` helpers, inlined at their call sites.
-    helpers: std::collections::BTreeMap<String, Fn>,
+    /// Every `__device__` helper by name. A name may have SEVERAL overloads (`warp_reduce_sum` is declared for
+    /// int, float and float2), and the call site picks one by argument type - keeping only the last made every
+    /// call take the wrong body, which showed up as "`..._a` has no member `x`".
+    helpers: std::collections::BTreeMap<String, Vec<Fn>>,
     frames: Vec<Frame>,
     ncall: u32,
     /// struct/enum/typedef table, for field offsets
@@ -2222,10 +2397,43 @@ impl Ctx {
         format!("{base}{}", self.nlabel)
     }
     fn var(&self, name: &str) -> Result<(String, Ty), String> {
-        self.regs
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unknown variable `{name}`"))
+        if let Some(v) = self.regs.get(name).cloned() {
+            return Ok(v);
+        }
+        // A FILE-SCOPE CONSTANT used inside an inlined helper arrives with the helper's rename prefix
+        // (`__dsv4_hc_comb_norm_cols_c2_DSV4_HC`). The rename has to cover locals, not constants, so the prefix is
+        // stripped here and the constant resolves.
+        if name.starts_with("__") {
+            if let Some(pos) = name.rfind("_c") {
+                if let Some(tail) = name[pos..].find('_') {
+                    let bare = &name[pos + tail + 1..];
+                    if let Some(v) = self.regs.get(bare).cloned() {
+                        return Ok(v);
+                    }
+
+                }
+            }
+        }
+        self.regs.get(name).cloned().ok_or_else(|| {
+            // Say what IS in scope that looks like the name. An unrenamed reference inside an inlined helper is
+            // invisible from the bare "unknown variable" message, and the near-miss list names it at once.
+            let tail: String = name.chars().rev().take(12).collect();
+            let near: Vec<String> = self
+                .regs
+                .keys()
+                .filter(|k| {
+                    let kr: String = k.chars().rev().take(12).collect();
+                    kr == tail || k.contains(name) || name.contains(k.as_str())
+                })
+                .take(3)
+                .cloned()
+                .collect();
+            if near.is_empty() {
+                format!("unknown variable `{name}`")
+            } else {
+                format!("unknown variable `{name}` (in scope: {})", near.join(", "))
+            }
+        })
     }
 
     /// A named constant collected from an `enum` or a `const` local. Expressions reach for these through `Var`,
@@ -2254,6 +2462,8 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
         "__umulhi", "__mulhi", "make_uint2", "make_int2", "make_float2", "sizeof",
         "sinf", "cosf", "tanhf", "exp2f", "log2f", "max", "min", "powf", "__ldg",
         "__int_as_float", "__float_as_int", "__int_as_uint", "__uint_as_int", "__uint_as_float", "__float_as_uint",
+        "__float2half", "__float2half_rn", "__half2float", "__half2float_rn", "__ushort_as_half",
+        "ggml_cuda_shfl_up", "__shfl_up_sync", "__reduce_add_sync",
     ];
     INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
@@ -2270,6 +2480,7 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
 fn is_float_expr(e: &Expr, c: &Ctx) -> bool {
     match e {
         Expr::FNum(_) => true,
+        Expr::InitList(v) => v.first().map(|x| is_float_expr(x, c)).unwrap_or(false),
         Expr::Var(n) => c.regs.get(n).map(|(_, t)| *t == Ty::F32).unwrap_or(false),
         Expr::Call(n, a) => {
             matches!(n.as_str(), "sqrtf" | "fabsf" | "expf" | "logf" | "floorf" | "ceilf" | "truncf" | "rintf"
@@ -2338,6 +2549,40 @@ fn fold_is_same_at(p: &mut P) -> Result<Option<Expr>, CuError> {
     Ok(Some(Expr::Num(if same { 1 } else { 0 })))
 }
 
+/// Choose among a helper's overloads: the same name declared for several parameter types is ordinary C++, and
+/// taking the last declaration silently inlined the WRONG body. The score prefers an exact parameter count and a
+/// first parameter whose type agrees with the argument that will be passed.
+fn pick_overload(c: &Ctx, name: &str, args: &[Expr]) -> Option<Fn> {
+    let list = c.helpers.get(name)?;
+    if list.len() == 1 {
+        return list.first().cloned();
+    }
+    let arg_float = args.first().map(|a| is_float_expr(a, c)).unwrap_or(false);
+    let arg_bytes = args
+        .first()
+        .map(|a| matches!(a, Expr::Var(n) if c.agg_regs.contains_key(n)))
+        .unwrap_or(false);
+    let mut best: Option<(i32, Fn)> = None;
+    for h in list {
+        let mut score = 0i32;
+        if h.params.len() == args.len() {
+            score += 10;
+        }
+        if let Some((_, t)) = h.params.first() {
+            match t {
+                Ty::F32 if arg_float => score += 6,
+                Ty::Bytes(_) if arg_bytes => score += 6,
+                Ty::U32 | Ty::S32 if !arg_float && !arg_bytes => score += 6,
+                _ => {}
+            }
+        }
+        if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
+            best = Some((score, h.clone()));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
 fn inline_call(
     c: &mut Ctx,
     f: Fn,
@@ -2364,10 +2609,17 @@ fn inline_call(
 
     // evaluate arguments in the CALLER's scope before anything is renamed
     let mut bound: Vec<(String, Ty, Option<String>)> = Vec::new();
+    let mut local_params: Vec<String> = Vec::new();
     for (i, (pname, pty)) in f.params.iter().enumerate() {
         match args.get(i) {
             Some(a) => {
+                // A LOCAL array passed to a helper: the parameter points into the local space, so the callee's
+                // `p[i]` must be a local load. Without this the frame's address was used as a GLOBAL address.
+                let arg_is_local = matches!(a, Expr::Var(n) if c.local_mem.contains_key(n) || c.local_ptr_ty.contains_key(n));
                 let (r, _) = expr(c, a)?;
+                if arg_is_local {
+                    local_params.push(pname.clone());
+                }
                 bound.push((pname.clone(), *pty, Some(r)));
             }
             None => bound.push((pname.clone(), *pty, None)),
@@ -2380,6 +2632,11 @@ fn inline_call(
     // bind the renamed parameters to the argument registers
     for (pname, pty, reg) in &bound {
         let renamed = format!("{pfx}{pname}");
+        if local_params.contains(pname) {
+            // the callee indexes this parameter with local loads
+            let et = c.local_mem.get(pname).map(|(t, _)| *t).unwrap_or(Ty::F32);
+            c.local_ptr_ty.insert(renamed.clone(), et);
+        }
         match (reg, pty) {
             (Some(_), Ty::U64) => {
                 // a pointer argument is bound to the caller's pointer register directly
@@ -2473,6 +2730,7 @@ fn rn(e: &Expr, pfx: &str) -> Expr {
         Expr::FNum(v) => Expr::FNum(*v),
         Expr::Bin(o, a, b) => Expr::Bin(*o, Box::new(rn(a, pfx)), Box::new(rn(b, pfx))),
         Expr::Builtin(b) => Expr::Builtin(b.clone()),
+        Expr::InitList(v) => Expr::InitList(v.iter().map(|x| rn(x, pfx)).collect()),
         Expr::Call(n, a) => Expr::Call(n.clone(), a.iter().map(|x| rn(x, pfx)).collect()),
     }
 }
@@ -2574,10 +2832,18 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         regs: Default::default(),
         elem: f.elem.iter().cloned().collect(),
         shared_ty: Default::default(),
+        shared_ptr_ty: Default::default(),
+        local_ptr_ty: Default::default(),
         vec4_ptrs: f.vec4.iter().cloned().collect(),
         vec4_locals: Default::default(),
         loops: Vec::new(),
-        helpers: helpers.iter().map(|h| (h.name.clone(), h.clone())).collect(),
+        helpers: {
+            let mut m: std::collections::BTreeMap<String, Vec<Fn>> = Default::default();
+            for h in helpers {
+                m.entry(h.name.clone()).or_default().push(h.clone());
+            }
+            m
+        },
         frames: Vec::new(),
         ncall: 0,
         table: table.clone(),
@@ -2734,6 +3000,15 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Decl(name, init) => {
+            if let Some(e) = init {
+                if mentions_shared(e, c) {
+                    let ty = match e {
+                        Expr::Var(n) => c.shared_ty.get(n).copied().unwrap_or(Ty::U32),
+                        _ => Ty::U32,
+                    };
+                    c.shared_ptr_ty.insert(name.clone(), ty);
+                }
+            }
             match init {
                 // bind the variable directly to the value register: no copy, and no
                 // need for a float move instruction in the ISA
@@ -2749,6 +3024,72 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Assign(lhs, rhs) => {
+            // AN AGGREGATE INITIALISER: `states[row] = {0, 0, k, 0};`, `v = {a, b};`. Each element goes to its own
+            // member, in order - in memory for a struct behind a pointer, in registers for a struct local.
+            if let Expr::InitList(items) = rhs {
+                // 1. a struct element in memory: the pointer's struct gives the member offsets
+                if let (Expr::Index(pname, idx), Some(FType::PtrStruct(sn))) =
+                    (lhs.clone(), c.ftypes.get(match lhs { Expr::Index(n, _) => n.as_str(), _ => "" }).cloned())
+                {
+                    let n = pname.clone();
+                    if let Some(def) = c.table.structs.get(&sn).cloned() {
+                        let (base, _) = c.var(&n)?;
+                        let esz = def.size as i64;
+                        let (_, ptr) = addr_stride(c, &base, &idx, esz)?;
+                        for (k, (fname, fft, off)) in def.fields.iter().enumerate() {
+                            let Some(it) = items.get(k) else { break };
+                            let (v, _) = expr(c, it)?;
+                            let addr = addr_add_imm(c, &ptr, *off as i64);
+                            let _ = fname;
+                            store_member(c, addr, v, fft.clone())?;
+                        }
+                        return Ok(());
+                    }
+                }
+                // 2. a struct local held in one register per member
+                if let Expr::Var(vn) = lhs {
+                    if let Some(regs) = c.agg_regs.get(vn).cloned() {
+                        let members: Vec<String> = regs.values().cloned().collect();
+                        for (k, it) in items.iter().enumerate() {
+                            if let Some(r) = members.get(k) {
+                                let (v, vt) = expr(c, it)?;
+                                if vt == Ty::F32 {
+                                    c.prog.body.push(Instr::MovF32 { dst: r.clone(), src: v });
+                                } else {
+                                    c.prog.body.push(Instr::MovU32 { dst: r.clone(), src: v });
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                // 3. a local array in local memory: `float t[3] = {a, b, c};`
+                if let Expr::Var(vn) = lhs {
+                    if let Some((ty, _)) = c.local_mem.get(vn).cloned() {
+                        let esz = if ty == Ty::U64 { 8 } else { 4 };
+                        let base = c.fresh(Ty::U64, "lbase");
+                        c.prog.body.push(Instr::LocalAddr { dst: base.clone(), name: vn.clone() });
+                        for (k, it) in items.iter().enumerate() {
+                            let (v, _) = expr(c, it)?;
+                            let addr = addr_add_imm(c, &base, (k * esz) as i64);
+                            c.prog.body.push(Instr::StLocal { ptr: addr, val: v, f32: ty == Ty::F32 });
+                        }
+                        return Ok(());
+                    }
+                    if let Some((regs, ty)) = c.local_arrays.get(vn).cloned() {
+                        for (k, it) in items.iter().enumerate() {
+                            let Some(r) = regs.get(k) else { break };
+                            let (v, _) = expr(c, it)?;
+                            if ty == Ty::F32 {
+                                c.prog.body.push(Instr::MovF32 { dst: r.clone(), src: v });
+                            } else {
+                                c.prog.body.push(Instr::MovU32 { dst: r.clone(), src: v });
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             // `fp32.as_bits = w;` - write the register that holds the aggregate. The right-hand side is evaluated
             // first, then copied into the aggregate's register as raw bits when the types differ.
             if let Expr::UnionMember(name, member) = lhs {
@@ -2840,6 +3181,23 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                     return Ok(());
                 }
             }
+            // `*dst += n;` and `*(float *)p = v;` - a store through a computed address. The value's own type decides
+            // the store width, which is the only evidence available at this point.
+            if let Expr::Elem(base, idx) = lhs {
+                {
+                    // The base is any pointer-VALUED expression, a plain pointer variable included: `*result /= c;`
+                    // and `*(float *)p = v;` are the same store once the address is in a register.
+                    let (addr, _) = expr(c, base)?;
+                    let (_, ptr) = addr_stride(c, &addr, idx, 4)?;
+                    let (v, vt) = expr(c, rhs)?;
+                    if vt == Ty::F32 {
+                        c.prog.body.push(Instr::StoreF32 { ptr, val: v });
+                    } else {
+                        c.prog.body.push(Instr::StU32 { ptr, val: v });
+                    }
+                    return Ok(());
+                }
+            }
             // `v.x = expr;` writes one register of a vector local.
             if let Expr::VecComp(name, k) = lhs {
                 return match c.vec4_locals.get(name).cloned() {
@@ -2852,6 +3210,28 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             match lhs {
                 Expr::Index(name, idx) => {
+                    if let Some(ty) = c.local_ptr_ty.get(name).copied() {
+                        let (base, _) = c.var(name)?;
+                        let esz = if ty == Ty::U64 { 8 } else { 4 };
+                        let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+                        c.prog.body.push(Instr::StLocal { ptr, val, f32: ty == Ty::F32 });
+                        return Ok(());
+                    }
+                    if let Some(ty) = c.shared_ptr_ty.get(name).copied() {
+                        let (base, _) = c.var(name)?;
+                        let (ireg, _) = expr(c, idx)?;
+                        let four = c.fresh(Ty::U32, "four");
+                        c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+                        let off = c.fresh(Ty::U32, "soff");
+                        c.prog.body.push(Instr::MulU32 { a: ireg, b: four, dst: off.clone() });
+                        let ptr = c.fresh(Ty::U32, "sptr");
+                        c.prog.body.push(Instr::AddU32 { a: base, b: off, dst: ptr.clone() });
+                        match ty {
+                            Ty::F32 => c.prog.body.push(Instr::StShared { ptr, val }),
+                            _ => c.prog.body.push(Instr::StSharedU32 { ptr, val }),
+                        }
+                        return Ok(());
+                    }
                     if let Some(ty) = c.shared_ty.get(name).copied() {
                         let ptr = shared_addr(c, name, idx)?;
                         match ty {
@@ -3118,6 +3498,52 @@ fn addr_add_imm(c: &mut Ctx, base: &str, off: i64) -> String {
     d
 }
 
+/// Store one member of the given type at an address.
+fn store_member(c: &mut Ctx, addr: String, val: String, ft: FType) -> Result<(), String> {
+    match ft {
+        FType::F32 => c.prog.body.push(Instr::StoreF32 { ptr: addr, val }),
+        FType::U16 | FType::U8 => c.prog.body.push(Instr::StGlobalU16 { ptr: addr, val }),
+        // a 64-bit member is stored as two 32-bit halves: the ISA has one store width here
+        FType::U64 => {
+            let lo = c.fresh(Ty::U32, "slo");
+            let hi = c.fresh(Ty::U32, "shi");
+            c.prog.body.push(Instr::SplitU64 { src: val, lo: lo.clone(), hi: hi.clone() });
+            c.prog.body.push(Instr::StU32 { ptr: addr.clone(), val: lo });
+            let a2 = addr_add_imm(c, &addr, 4);
+            c.prog.body.push(Instr::StU32 { ptr: a2, val: hi });
+        }
+        _ => c.prog.body.push(Instr::StU32 { ptr: addr, val }),
+    }
+    Ok(())
+}
+
+/// Load one member of the given type from an address.
+fn load_member(c: &mut Ctx, addr: String, ft: FType) -> Result<(String, Ty), String> {
+    match ft {
+        FType::F32 => {
+            let r = c.fresh(Ty::F32, "fv");
+            c.prog.body.push(Instr::LoadF32 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::F32))
+        }
+        FType::U64 | FType::Ptr | FType::PtrStruct(_) => {
+            let r = c.fresh(Ty::U64, "uv");
+            c.prog.body.push(Instr::LdGlobalU64 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::U64))
+        }
+        FType::U8 | FType::U16 => {
+            let r = c.fresh(Ty::U16, "hv");
+            c.prog.body.push(Instr::LdGlobalU16 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::U16))
+        }
+        FType::Arr(el, n) if n == 1 => load_member(c, addr, *el),
+        _ => {
+            let r = c.fresh(Ty::U32, "iv");
+            c.prog.body.push(Instr::LdGlobalU32 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::U32))
+        }
+    }
+}
+
 /// Address of a field chain, with the type of what is AT that address.
 ///
 /// The offsets come from `TypeTable`, i.e. from the struct as the header declares it. `p->ne[0]` is therefore a load
@@ -3134,9 +3560,27 @@ fn field_addr(c: &mut Ctx, e: &Expr) -> Result<(String, FType), String> {
         }
         Expr::Arrow(b, f) => {
             let (baddr, bft) = field_addr(c, b)?;
+            // `p->x` where `p` is a vector pointer: the member is a fixed offset in a contiguous shape.
+            if let FType::Arr(el, _) = &bft {
+                let k = match f.as_str() {
+                    "x" | "s0" => 0usize,
+                    "y" | "s1" => 1,
+                    "z" | "s2" => 2,
+                    "w" | "s3" => 3,
+                    other => return Err(format!("a vector has no member `{other}`")),
+                };
+                let esz = el.size(&c.table).max(1) as i64;
+                // field_addr returns an ADDRESS and what is at it; the caller loads.
+                let addr = addr_add_imm(c, &baddr, k as i64 * esz);
+                return Ok((addr, (**el).clone()));
+            }
             let sn = match &bft {
-                FType::PtrStruct(s) | FType::Struct(s) => s.clone(),
-                _ => return Err(format!("`->{f}` on something that is not a struct pointer")),
+                FType::PtrStruct(s) | FType::Struct(s) if !s.is_empty() => s.clone(),
+                other => {
+                    return Err(format!(
+                        "`->{f}` on something whose struct is unknown ({other:?}); a cast or declaration must name it"
+                    ))
+                }
             };
             let def = c.table.structs.get(&sn).cloned().ok_or(format!("unknown struct `{sn}`"))?;
             let (_, fft, off) = def
@@ -3166,7 +3610,18 @@ fn field_addr(c: &mut Ctx, e: &Expr) -> Result<(String, FType), String> {
             c.prog.body.push(Instr::AddPtr { base: baddr, off: scaled, dst: d.clone() });
             Ok((d, elem))
         }
-        _ => Err("unsupported base for a field access".into()),
+        // A cast is a typed pointer: `(int4 *)(base + off)` knows both the address and the shape.
+        Expr::Cast(b, ft) => {
+            let (addr, _) = expr(c, b)?;
+            Ok((addr, ft.clone()))
+        }
+        // Any other pointer-valued expression: the address is just its value. The shape comes back from the caller's
+        // type, which for these files is a vector reached through `->`.
+        Expr::Bin(..) | Expr::Call(..) => {
+            let (addr, _) = expr(c, e)?;
+            Ok((addr, FType::Ptr))
+        }
+        other => Err(format!("unsupported base for a field access: {other:?}")),
     }
 }
 
@@ -3197,8 +3652,43 @@ fn load_field(c: &mut Ctx, addr: String, ft: &FType) -> Result<(String, Ty), Str
     }
 }
 
+/// Does this expression mention a shared array? Used to recognise `float * s = smem + blockDim.x;`.
+fn mentions_shared(e: &Expr, c: &Ctx) -> bool {
+    match e {
+        Expr::Var(n) => c.shared_ty.contains_key(n),
+        Expr::Bin(_, a, b) => mentions_shared(a, c) || mentions_shared(b, c),
+        Expr::Cast(x, _) | Expr::Unary(_, x) => mentions_shared(x, c),
+        Expr::Elem(a, b) => mentions_shared(a, c) || mentions_shared(b, c),
+        _ => false,
+    }
+}
+
 fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
     match e {
+        // A LOCAL ARRAY used as a value is its address in the local space: `f(comb, eps)` passes the frame.
+        Expr::Var(n) if c.local_mem.contains_key(n) && !c.regs.contains_key(n) => {
+            let d = c.fresh(Ty::U64, "lptr");
+            c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: n.clone() });
+            let ty = c.local_mem.get(n).map(|(t, _)| *t).unwrap_or(Ty::U32);
+            c.local_ptr_ty.insert(n.clone(), ty);
+            Ok((d, Ty::U64))
+        }
+        // `float * s = smem;` - the shared array used as a value is its address in the shared window (32-bit).
+        Expr::Var(n) if c.shared_ty.contains_key(n) && !c.regs.contains_key(n) => {
+            let d = c.fresh(Ty::U32, "shptr");
+            c.prog.body.push(Instr::ShAddr { dst: d.clone(), name: n.clone() });
+            Ok((d, Ty::U32))
+        }
+        // An initialiser list has no value of its own: where it appears, the DESTINATION decides the layout -
+        // a struct local, a local array, or a struct in memory. Those assignments handle it before reaching here.
+        Expr::InitList(items) => match items.first() {
+            Some(first) => expr(c, first),
+            None => {
+                let r = c.fresh(Ty::U32, "zero");
+                c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
+                Ok((r, Ty::U32))
+            }
+        },
         Expr::Num(n) => {
             let r = c.fresh(Ty::U32, "imm");
             c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: *n as u32 });
@@ -3280,6 +3770,35 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     Ok((d, Ty::U32))
                 }
                 other => Err(format!("unsupported unary `{other}`")),
+            }
+        }
+        // `*p` and `p[0]` where `p` is a plain pointer VARIABLE: a load through the pointer's element type, not a
+        // struct field walk.
+        Expr::Elem(b, i) if matches!(&**b, Expr::Var(n) if c.elem.contains_key(n)) => {
+            let n = match &**b {
+                Expr::Var(n) => n.clone(),
+                _ => unreachable!(),
+            };
+            let (base, _) = c.var(&n)?;
+            let et = c.elem.get(&n).copied().unwrap_or(Ty::F32);
+            let esz = if et == Ty::U64 { 8 } else { 4 };
+            let (_, ptr) = addr_stride(c, &base, i, esz)?;
+            match et {
+                Ty::F32 => {
+                    let r = c.fresh(Ty::F32, "dv");
+                    c.prog.body.push(Instr::LoadF32 { ptr, dst: r.clone() });
+                    Ok((r, Ty::F32))
+                }
+                Ty::U64 => {
+                    let r = c.fresh(Ty::U64, "dv");
+                    c.prog.body.push(Instr::LdGlobalU64 { ptr, dst: r.clone() });
+                    Ok((r, Ty::U64))
+                }
+                _ => {
+                    let r = c.fresh(Ty::U32, "dv");
+                    c.prog.body.push(Instr::LdGlobalU32 { ptr, dst: r.clone() });
+                    Ok((r, Ty::U32))
+                }
             }
         }
         Expr::Arrow(..) | Expr::Elem(..) => {
@@ -3398,7 +3917,45 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         }
         Expr::VecComp(name, k) => match c.vec4_locals.get(name).cloned() {
             Some(regs) => Ok((regs[*k].clone(), Ty::F32)),
-            None => Err(format!("`{name}` is not a float4 value")),
+            // a vector BY VALUE (a parameter, or an aggregate local held one register per member)
+            None if c.agg_regs.contains_key(name) => {
+                let m = ["x", "y", "z", "w"].get(*k).copied().unwrap_or("x");
+                match c.agg_regs.get(name).and_then(|r| r.get(m)).cloned() {
+                    Some(r) => {
+                        let ty = c.unions.get(name).and_then(|u| u.get(m).cloned()).unwrap_or(FType::U32);
+                        Ok((r, if matches!(ty, FType::F32) { Ty::F32 } else { Ty::U32 }))
+                    }
+                    None => Err(format!("`{name}` has no member `{m}`")),
+                }
+            }
+            // A POINTER to a vector (`const float4 & k = (float4 &)(x);`): `.x` is a load at the member's offset.
+            None => {
+                let (base, ft) = {
+                    let (reg, _) = c.var(name)?;
+                    (reg, c.ftypes.get(name).cloned())
+                };
+                let sn = match ft {
+                    Some(FType::PtrStruct(sn)) if !sn.is_empty() => sn,
+                    _ => match c.table.ptr_structs.get(name).cloned() {
+                        Some(sn) if !sn.is_empty() => sn,
+                        _ => return Err(format!("`{name}` is neither a float4 value nor a pointer to one")),
+                    },
+                };
+                let def = c
+                    .table
+                    .structs
+                    .get(&sn)
+                    .cloned()
+                    .ok_or(format!("unknown vector type `{sn}`"))?;
+                let (_, fft, off) = def
+                    .fields
+                    .get(*k)
+                    .cloned()
+                    .ok_or(format!("`{sn}` has no member {k}"))?;
+                let addr = addr_add_imm(c, &base, off as i64);
+                let (r, t) = load_member(c, addr, fft)?;
+                Ok((r, t))
+            }
         },
         Expr::Call(name, args) => match name.as_str() {
             // __dp4a(int a, int b, int c) -> Dp4a. Four int8 multiply-adds in one instruction, the op the Q4_K
@@ -3565,6 +4122,7 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                         if let Some(ft) = resolve_type(n, 0, &c.table) {
                             bytes = match ft {
                                 FType::U8 => 1,
+                                FType::U16 => 2,
                                 FType::U32 | FType::S32 | FType::F32 => 4,
                                 FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
                                 FType::Struct(sn) => c.table.structs.get(&sn).map(|d| d.size as u32).unwrap_or(4),
@@ -3576,6 +4134,46 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let d = c.fresh(Ty::U32, "sizeof");
                 c.prog.body.push(Instr::SetImm { dst: d.clone(), imm: bytes });
                 Ok((d, Ty::U32))
+            }
+            // `__reduce_add_sync(mask, x)` - a whole-warp integer sum, one instruction on sm_80+.
+            "__reduce_add_sync" => {
+                let x = args.last().ok_or("__reduce_add_sync needs a value")?;
+                let (r, t) = expr(c, x)?;
+                let d = c.fresh(Ty::U32, "red");
+                c.prog.body.push(Instr::ReduxAddS32 { src: r, dst: d.clone() });
+                let _ = t;
+                Ok((d, Ty::U32))
+            }
+            // `ggml_cuda_shfl_up(x, delta, width)` / `__shfl_up_sync(mask, x, delta, width)`: `shfl.up.b32`.
+            "ggml_cuda_shfl_up" | "__shfl_up_sync" => {
+                let x = args.last().ok_or("shfl_up needs an argument")?;
+                let delta = if args.len() == 3 { &args[1] } else { &args[1] };
+                let (xr, xt) = expr(c, x)?;
+                let (dr, _) = expr(c, delta)?;
+                let d = c.fresh(xt, "su");
+                c.prog.body.push(Instr::ShflUp { src: xr, delta: dr, dst: d.clone() });
+                Ok((d, xt))
+            }
+            // half <-> float. `cvt.rn.f16.f32` / `cvt.f32.f16` are single instructions, and the 16-bit register
+            // class exists for exactly this.
+            "__float2half" | "__float2half_rn" => {
+                let (x, xt) = expr(c, &args[0])?;
+                let f = if xt == Ty::F32 {
+                    x
+                } else {
+                    let d = c.fresh(Ty::F32, "h2f");
+                    c.prog.body.push(Instr::CvtF32S32 { src: x, dst: d.clone() });
+                    d
+                };
+                let d = c.fresh(Ty::U16, "h");
+                c.prog.body.push(Instr::CvtF16F32 { src: f, dst: d.clone() });
+                Ok((d, Ty::U16))
+            }
+            "__half2float" | "__half2float_rn" => {
+                let (x, _) = expr(c, &args[0])?;
+                let d = c.fresh(Ty::F32, "f");
+                c.prog.body.push(Instr::CvtF32F16 { src: x, dst: d.clone() });
+                Ok((d, Ty::F32))
             }
             // Bit reinterpretation between int and float: the same 32 bits, so the same register (`mov.b32`).
             "__int_as_float" | "__float_as_int" | "__int_as_uint" | "__uint_as_int" | "__uint_as_float"
@@ -3605,13 +4203,32 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             // `__ldg(p)` is an ordinary load with a read-only cache hint. The hint is not part of the answer, so the
             // instruction is the load itself - which is exactly what it means.
             "__ldg" => {
-                // `__ldg(&p[i])` reads the address' contents with a read-only hint; the hint is not part of the
-                // answer, so the value is the value AT that address.
-                let a = args[0].clone();
-                match a {
-                    Expr::Unary('&', inner) => expr(c, &inner),
-                    _ => Err("`__ldg` of a computed pointer: only `__ldg(&x)` is accepted".into()),
+                // `__ldg(&p[i])` and `__ldg(p + i)` are the same read with a read-only cache hint; the hint is not
+                // part of the answer. The ELEMENT TYPE comes from the pointer's declaration (`const int * i_ptr`),
+                // because loading an integer array as floats would be a wrong answer, not a slow one.
+                if let Expr::Unary('&', inner) = &args[0] {
+                    return expr(c, inner);
                 }
+                let elem = match &args[0] {
+                    Expr::Var(n) => c.elem.get(n).copied(),
+                    Expr::Bin(_, l, _) => match &**l {
+                        Expr::Var(n) => c.elem.get(n).copied(),
+                        _ => None,
+                    },
+                    Expr::Cast(_, FType::Arr(el, _)) => match **el {
+                        FType::U32 | FType::S32 => Some(Ty::U32),
+                        FType::F32 => Some(Ty::F32),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (addr, _) = expr(c, &args[0])?;
+                let ft = match elem {
+                    Some(Ty::U32) => FType::U32,
+                    Some(Ty::U64) => FType::U64,
+                    _ => FType::F32,
+                };
+                load_member(c, addr, ft)
             }
             // Trigonometric and exponential helpers that map to one PTX instruction each.
             "sinf" | "cosf" => {
@@ -3787,7 +4404,7 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 }
                 Ok((d, Ty::F32))
             }
-            other => match c.helpers.get(other).cloned() {
+            other => match pick_overload(c, other, args) {
                 // A `__device__` helper: inline it. This is what makes llama.cpp's sources reachable - most of their
                 // code is `static __device__ __forceinline__` helper functions, not operators.
                 Some(h) => {
@@ -3810,7 +4427,24 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         // A name that is not a variable may still be a named constant: an enum value, or a `const int` local that
         // was folded at declaration. Without this fallback `o[0] = M::V;` said "unknown variable V" although the
         // constant was in the table the whole time.
-        Expr::Var(n) => c.var(n).or_else(|e| c.const_of(n).ok_or(e)),
+        Expr::Var(n) => {
+            // a constant (or register) reached through an inlined helper's rename prefix
+            let bare_ok = |name: &str| -> Option<String> {
+                let pos = name.rfind("_c")?;
+                let tail = name[pos..].find('_')?;
+                Some(name[pos + tail + 1..].to_string())
+            };
+            match c.var(n) {
+                Ok(v) => Ok(v),
+                Err(e) => match c.const_of(n) {
+                    Some(v) => Ok(v),
+                    None => match bare_ok(n).and_then(|b| c.const_of(&b)) {
+                        Some(v) => Ok(v),
+                        None => Err(e),
+                    },
+                },
+            }
+        }
         Expr::Builtin(b) => {
             // The components of the thread index, each on its own. `Tidx` is the COMPOSITE
             // `blockIdx.x*blockDim.x + threadIdx.x`, and emitting it for an isolated `blockIdx.x` would compute
@@ -3843,6 +4477,38 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let r = c.fresh(ty, "lv");
                 c.prog.body.push(Instr::LdLocal { ptr, dst: r.clone(), f32: ty == Ty::F32 });
                 return Ok((r, ty));
+            }
+            // A SHARED POINTER (`float * s = smem + off;`): the register holds a 32-bit shared address, so
+            // indexing it is a 32-bit add plus a shared load - not a 64-bit global one.
+            if let Some(ty) = c.local_ptr_ty.get(name).copied() {
+                let (base, _) = c.var(name)?;
+                let esz = if ty == Ty::U64 { 8 } else { 4 };
+                let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+                let r = c.fresh(ty, "lv");
+                c.prog.body.push(Instr::LdLocal { ptr, dst: r.clone(), f32: ty == Ty::F32 });
+                return Ok((r, ty));
+            }
+            if let Some(ty) = c.shared_ptr_ty.get(name).copied() {
+                let (base, _) = c.var(name)?;
+                let (ireg, _) = expr(c, idx)?;
+                let four = c.fresh(Ty::U32, "four");
+                c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+                let off = c.fresh(Ty::U32, "soff");
+                c.prog.body.push(Instr::MulU32 { a: ireg, b: four, dst: off.clone() });
+                let ptr = c.fresh(Ty::U32, "sptr");
+                c.prog.body.push(Instr::AddU32 { a: base, b: off, dst: ptr.clone() });
+                return match ty {
+                    Ty::F32 => {
+                        let r = c.fresh(Ty::F32, "sv");
+                        c.prog.body.push(Instr::LdShared { ptr, dst: r.clone() });
+                        Ok((r, Ty::F32))
+                    }
+                    _ => {
+                        let r = c.fresh(Ty::U32, "sv");
+                        c.prog.body.push(Instr::LdSharedU32 { ptr, dst: r.clone() });
+                        Ok((r, Ty::U32))
+                    }
+                };
             }
             // A `__shared__` array is not a variable in the register file: it has no base pointer in c.regs, and
             // its address comes from the shared window instead. Checking here is what keeps the two state spaces
@@ -4429,6 +5095,8 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     };
                     let pn = pn_norm.as_str();
                     if let Some(rest) = pn.strip_prefix("typename") {
+                        // `typename T_add = float` - the default is a type, and the name is what precedes it.
+                        let rest = rest.split('=').next().unwrap_or(rest);
                         let n = rest.trim().trim_start_matches("...").trim();
                         let is_type = matches!(n, "int" | "unsigned" | "float" | "void");
                         if n.is_empty() {
@@ -4443,13 +5111,23 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     } else {
                         // a non-type parameter: its value must come from -D. Bound to 0 inside the body only, and
                         // recorded, so a header full of `template <int n>` helpers still parses.
-                        let n = pn.split_whitespace().last().unwrap_or("").trim();
+                        let decl_part = pn.split('=').next().unwrap_or("");
+                        let default_part = pn.split('=').nth(1).map(|d| d.trim().to_string());
+                        let n = decl_part.split_whitespace().last().unwrap_or("").trim();
                         let ident = !n.is_empty()
                             && n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
                             && n.chars().all(|c| c.is_alphanumeric() || c == '_');
                         if ident {
-                            local.push((n.to_string(), "0".to_string()));
-                            unresolved.push(n.to_string());
+                            // A DEFAULT VALUE is a value: `template<int width = 32>` means width is 32, not unknown.
+                            // Binding it to 0 instead made `width/2` a zero-length loop, i.e. a reduction that summed
+                            // nothing - and the call then had no callee at all.
+                            match default_part {
+                                Some(d) if !d.is_empty() && d != "0" => local.push((n.to_string(), d)),
+                                _ => {
+                                    local.push((n.to_string(), "0".to_string()));
+                                    unresolved.push(n.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -5571,7 +6249,9 @@ fn preprocess_inner(
 
 #[derive(Clone, Debug, PartialEq)]
 enum FType {
-    U8,        // char / bool: one byte, which the ABI cares about even though the subset never loads one
+    U8,
+    /// `half` / `__half`: 16 bits. Its own width matters because a `half *` strides by 2, not 4.
+    U16,        // char / bool: one byte, which the ABI cares about even though the subset never loads one
     F32,
     U32,
     S32,
@@ -5611,6 +6291,7 @@ impl FType {
     fn size(&self, t: &TypeTable) -> usize {
         match self {
             FType::U8 => 1,
+            FType::U16 => 2,
             FType::F32 | FType::U32 | FType::S32 => 4,
             FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
             FType::Arr(e, n) => e.size(t) * n,
@@ -5620,6 +6301,7 @@ impl FType {
     fn align(&self, t: &TypeTable) -> usize {
         match self {
             FType::U8 => 1,
+            FType::U16 => 2,
             FType::F32 | FType::U32 | FType::S32 => 4,
             FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
             FType::Arr(e, _) => e.align(t),
@@ -5671,6 +6353,8 @@ fn resolve_type(spelling: &str, ptr: usize, t: &TypeTable) -> Option<FType> {
         // `intptr_t` is the same width as a pointer
         | "uintptr_t" | "intptr_t" | "ptrdiff_t" | "intmax_t" | "uintmax_t" => Some(FType::U64),
         "int16_t" | "uint16_t" | "short int" | "unsigned short int" => Some(FType::U32),
+        "half" | "__half" | "half_t" | "__half_raw" | "ggml_fp16_t" => Some(FType::U16),
+        "half2" | "__half2" => Some(FType::Arr(Box::new(FType::U16), 2)),
         _ => None,
     };
     match ptr {
