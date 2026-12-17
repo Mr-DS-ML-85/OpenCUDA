@@ -68,7 +68,7 @@ s=$("$LOADER" /tmp/oc_one_exit.cubin "$GOOD" 32 0 2>&1 | awk '/^synchronize/{pri
              || { echo "  FAIL  our EXIT word inside that container: sync ${s:-?}"; fail=1; }
 
 # our own hand-written layout, which used to answer 715 for the same instruction
-python3 tests/sm80_minkernel.py /tmp/oc_own.cubin --shared --reloc /tmp/rel16_zero.bin >/dev/null 2>&1
+python3 tests/sm80_minkernel.py /tmp/oc_own.cubin --shared --reloc "${OC_RELOC_BLOB:-tests/fixtures/rel16_zero.bin}" >/dev/null 2>&1
 own=$("$LOADER" /tmp/oc_own.cubin oc_min_sm80 128 0 2>&1 | awk '/^synchronize/{print $2}')
 [ "$own" = 0 ] && echo "  PASS  our own hand-written layout: sync 0 as well" \
               || { echo "  FAIL  our own hand-written layout: sync ${own:-?}"; fail=1; }

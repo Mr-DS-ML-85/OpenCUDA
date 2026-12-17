@@ -20,6 +20,7 @@ the build if one appears in code position anywhere in the tree.
 | **`otxas` cubin** on a GT 710 (`sm_35`) | `cuModuleLoadData` 0 → launch 0 → sync 0 | loads and executes |
 | **`sm_80` container** | re-emitted **20 of 20** cubins byte-identically, and a re-laid-out image the driver loads | ours |
 | **our own `sm_80` module** | load 0, resolve 0, launch 0, **sync 0** — our header, sections, symbols, metadata and instruction | built from measurements only |
+| **opcode validity, by execution** | **48 of 256** decode with zero operands (`0x03 0x09 0x0b …`), **64** once a destination is set, **0** with a dense operand pattern | measured in 256 launches per sample, not inspected |
 
 Every number above is a command in this repository, not a claim: see [Reproducing it](#reproducing-it).
 
@@ -162,7 +163,7 @@ Stated plainly, with the measurement that shows where it stands:
 
 | not done | state |
 |---|---|
-| **Native `sm_80+` code from our own assembler** | **Our module now runs**: load 0, resolve 0, launch 0, sync 0, with `MAX_THREADS_PER_BLOCK` read from our own record. What is missing is the *instruction set*: we can encode one terminator (`0x794d`) and nothing else, so the encoder is the active work. Two of our own bugs were the whole gap, both recorded: `.nv.constant0`'s pointer must name the `.text` section, and the word we had called `EXIT` (`0x7918`) is padding — the terminator is `0x794d`. |
+| **Native `sm_80+` code from our own assembler** | **Our module now runs**: load 0, resolve 0, launch 0, sync 0, with `MAX_THREADS_PER_BLOCK` read from our own record. What is missing is the *instruction set*: we can encode one terminator (`0x0000794d`, pinned field by field) and nothing else, so the encoder is the active work. Its admission test now exists — `tests/sass80_fuzz.py` classifies every candidate opcode by execution — and `docs/ROADMAP.md` carries a **completion ledger** that marks every phase ✓ or ✗ with the gate that proves it. Two of our own bugs were the whole gap, both recorded: `.nv.constant0`'s pointer must name the `.text` section, and the word we had called `EXIT` (`0x7918`) is padding — the terminator is `0x794d`. |
 | **Native backend submission** | Needs `nvidia_rs.ko` running and a `MemWrite` implementation over the channel's USERD page. Both hosts run closed drivers, so every `cuLaunchKernel` here goes through the vendor shim selected by `OC_VENDOR_DRIVER=1`, and the runtime says so on stderr. |
 | **cuDNN, cuFFT, cuSPARSE, cuRAND, cuSOLVER, NCCL, TensorRT** | Not started. `docs/ROADMAP.md` phases C and D sequence them, with TensorRT explicitly last because it is a graph compiler that needs everything beneath it. |
 | **Doorbell** | `ocring`'s is a mock atomic store; the persistent-dispatch benchmark is a **tie**, not a win. Do not quote it as faster. |

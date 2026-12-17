@@ -20,6 +20,49 @@ Last updated: step 3 of the sm_80 encoder campaign (see §Current state).
 
 ---
 
+
+## Completion ledger — what is done, what is not, and why
+
+Read this before claiming anything about the project. A ✓ means a gate passes on hardware and is in CI. A ✗ means
+no gate exists, and no claim is made. Nothing here is aspirational.
+
+### Layer by layer
+
+| phase | step | state | gate |
+|---|---|---|---|
+| A | A1a our own sm_80 module runs | **✓ DONE** | `tests/sm80_minkernel_test.sh` |
+| A | A1 name opcodes by observed effect | **▶ in progress** | validity table measured (`tests/sass80_fuzz.py`); no instruction beyond the terminator named yet |
+| A | A2 grow the encoder | **✗ not started** | needs a store and an observation kernel that writes |
+| A | A3 native backend submission | **✗ blocked** | needs `nvidia_rs.ko` and a real `MemWrite` |
+| A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
+| B | B1 ocgen CUDA C subset | partial: pointers, scalars, `if`/`for`/`while`, arrays, arithmetic | `tests/pipeline_test.sh` |
+| B | B2 our own disassembler | **✗ not started** | Kepler first: it inverts an encoder we already have |
+| B | B3 onvrtc surface | 24 of 2587 entry points | — |
+| B | B4 profiler | **✗ not started** | — |
+| C | C1 cuBLASLt | **✓ DONE** | 186/186 surface, transform 12.5× faster than cuBLAS |
+| C | C2 cuBLAS | **✓ 93.7 % of cuBLAS** at 1024³, exact | `tests/ocblas_shape_gate.sh`, benchmark |
+| C | C3–C9 (cuDNN, cuRAND, cuSPARSE, cuFFT, cuSOLVER, NCCL, TensorRT) | **✗ not started** | — |
+| D | D1 llama.cpp end to end | decode path is ours and bit-exact; the rest still expects CUDA headers | `tests/q4k_otx_test.sh` |
+| D | D2 PyTorch, D3 JAX/ORT | **✗ blocked on C** | — |
+| E | ecosystem | **✗** | — |
+
+### What "completing the roadmap" would actually take
+
+Phases C3–C9 and D2–D3 are *libraries and integrations*, not experiments: each is the size of the cuBLAS work
+alone, and cuBLAS took this project from 185 to 7 977 GFLOP/s across five measured iterations. Nothing in this
+document should be read as saying they are close.
+
+What **is** complete, and gated on hardware: the decode path llama.cpp actually uses (bit-exact, no vendor
+toolchain), a cuBLAS-compatible GEMM at 93.7 % of the vendor, cuBLASLt's full surface, and our own `sm_80` module
+that loads, resolves, launches and synchronises. The encoder — the piece that would make the rest ours — has a
+measured validity table, one pinned instruction form, and a control-word field map. That is a foundation, not a
+finish.
+
+### The rule this ledger exists to enforce
+
+R2: never report success for work that did not run. A ledger with ✗ in it is worth more than an optimistic summary,
+because the ✗ rows are exactly where the next agent should spend its first hour.
+
 ## Rules (these have cost real time to learn; do not relax them)
 
 | # | rule | why it exists |

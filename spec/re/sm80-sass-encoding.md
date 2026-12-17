@@ -464,3 +464,42 @@ planned next method, with the decision to be made explicitly rather than slipped
    table directly instead of one fuzz sample at a time.
 3. **Name the control-word fields** by the same bit-flip method, now that a valid baseline exists for each
    instruction form worth mapping.
+
+## Fuzz by execution: a validity table the encoder can use
+
+`tests/sass80_fuzz.py`. Each candidate opcode is written as `[candidate][terminator]` in a module we build, launched,
+and classified: `0` accepted and fell through, `715` rejected as an instruction, `719` the module was refused at
+launch, no result = it branched or looped. This is the EoSS method applied as a field census rather than to one
+instruction at a time.
+
+Three samples, differing only in the operand pattern (all three with control `0x000fea00`):
+
+| operands | accepted | low nibbles of accepted opcodes |
+|---|---:|---|
+| all zero | **48** | `0x3 0x9 0xb` |
+| destination 1, rest zero | **64** | `0x3 0x8 0x9 0xb` |
+| dense (`0x00ff00ff`) | **0** | none |
+
+Accepted with all-zero operands: `0x03 0x09 0x0b 0x13 0x19 0x1b 0x23 0x29 0x2b … 0xf3 0xf9 0xfb` — **3 of every 16**,
+with the high nibble free. The second sample adds exactly the `x8` family and nothing else (`0x08 0x18 0x28 …`).
+
+### Findings
+
+1. **With zero operands, validity is a property of the low nibble alone**: `3`, `9` and `b` decode, the other
+   thirteen do not, for every one of the sixteen high nibbles. 48 = 16 × 3, which is a structural shape rather than
+   a sampling accident.
+2. **The `x8` family needs a non-zero destination.** Adding `dest = 1` admits `0x08 0x18 0x28 0x38 …` and nothing
+   else, taking the set from 48 to 64. So "is this opcode valid" is not answerable without the operands, for at
+   least one family.
+3. **A dense operand pattern rejects all 256.** Operand fields are validated, not ignored — the same conclusion the
+   control-word experiment reached independently.
+4. **Nothing was refused at launch** in any of the three samples: every rejection happened inside the kernel, which
+   means the driver accepted every module and the hardware did the refusing. That is what makes these numbers
+   statements about instructions rather than about containers.
+
+### Why this matters for the encoder
+
+A2 needs an admission test per instruction: "does this encoding decode on this GPU, and does it do what I think".
+The first half is now a table, produced in 256 launches per operand pattern and reproducible in one command. The
+second half still needs an observation channel that works — the write channel exists (`build/launch_params --buf`)
+and an observation kernel that writes is still the missing piece.
