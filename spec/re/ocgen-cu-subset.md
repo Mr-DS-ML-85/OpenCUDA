@@ -454,3 +454,37 @@ Also in this round: `using ns::name;` is a no-op statement instead of a parse er
 **Guard on the aggregate-from-element path:** it is taken only when every member fits one 32-bit register. A 64-bit
 member would need a 64-bit register and a 64-bit move, and a copy that silently drops the upper half is exactly the
 class of wrongness this project treats as worse than a refusal.
+
+## Round 6: the measured end state — 203 of 209 real files (97.1 %)
+
+| | files |
+|---|---|
+| compile end to end | **203** |
+| still refused, with the construct named | 6 |
+
+### Bugs this round, each found by running or by the probe's first error
+
+| construct | what was actually wrong |
+|---|---|
+| `long * c = (long *) p; c[1] = 7;` | **The element type of a LOCAL pointer was never recorded** — only parameters had one. `c[i]` therefore strode by 4 bytes, and a `long` store became `st.global.u32 [d], %rd` (a 64-bit value in a 32-bit store), which is invalid PTX: the module failed to load with **218**. `table.elems` now carries the element type of every local pointer, and the store width follows the value when the element type is unknown. |
+| `unsigned int imat = ...;` | **multi-word types**: only the first word was taken as the type, so the name was read as part of it and the declaration demanded a `;` where the name was. `unsigned int`, `long long`, `unsigned long long` are now assembled. |
+| `const block_q4_0 * x = ...;` | the declaration branch resolved the type against a **default** `TypeTable` instead of the unit's, so a typedef'd struct never resolved and the `*` was an "expected identifier" error. |
+| `int4 * __restrict__ dst_row = ...;` | the struct-local branch took `int4` as a struct and asked for a name where the `*` was. A declaration with a star after the type is now a POINTER declaration. |
+| `struct alignas(4*4) cvt_vec4 { ... };` | the alignment attribute was read as the tag, so the struct was never collected and its members were unknown everywhere. `alignas(...)` / `__align__(...)` are skipped. |
+| `struct { float v[4]; } c;` and `c.v[i]` | a struct with an **array member** cannot live in a register. It now gets a **LOCAL frame**, `c.v[i]` becomes `frame + member offset + i*element` with `ld.local`/`st.local`, and a partial index (`tile[0][1]` as a pointer) is a plain address. Verified on hardware: `c.v[2] = 1.5f` reads back 1.5, and a four-word sum with a runtime index gives **10** (`tests/local_struct_array_test.sh`). |
+| `__shared__ float tile[2][N][N+1];` | **multi-dimensional shared memory**: only the first extent was read and the second `[` was a parse error. The extents are kept as strides and the index chain is flattened in the 32-bit shared window. Verified: `tile[0][1][2]` plus a partial-index pointer gives **2.5** (`tests/shared_multidim_test.sh`). |
+| a macro call split across lines | the preprocessor expanded **one line at a time**, so `ggml_unused_vars_impl(a, b,\n c);` became `... b, )` — a construct refused for a reason that did not exist. Lines are joined while the parentheses are open, with `//` comments stripped first (joining a comment swallowed the next line). |
+| `sizeof(struct T)` | the class-key is not part of the type's name. |
+| `struct L { static __device__ void f(...) {...} };` called as `L::f(...)` | a static member function is a free function in disguise. Members carrying `static` and a body are **hoisted** to file scope as `L_f` and `L::f` is rewritten to `L_f`. Only `static` members: without that gate a member with a brace initialiser was taken for a method and its tokens were swallowed. |
+
+### The six that remain (B1 is still not ticked)
+
+| file(s) | construct | why it cannot be lowered here today |
+|---|---|---|
+| `conv2d.cu`, `conv2d-dw.cu` | `Layout::unpack_indices(...)` where `Layout` is a **template parameter** | the type parameter is bound to a placeholder in the text pass, so the qualifier is not a known struct and the method cannot be resolved to a hoisted helper. A *concrete* `Struct::method` call does work (Round 6 above) |
+| `convert.cu` | `template <typename T> struct alignas(sizeof(T)*4) cvt_vec4 { T v[4]; }` — a **class template** | only *function* templates are instantiated; a class template's body is never specialised for `T` |
+| `lightning-indexer.cu` | a parameter whose type is a **template-id** (`dequantize_kq_t<dst_t> dequantize_kq`) | the parameter type is a template-id whose arguments are already substituted; resolving it needs class-template instantiation again |
+| `allreduce.cu` | `constexpr int n = device_fn() / sizeof(T); float x[n];` | the length needs a `constexpr` evaluation of a device function call |
+| `upscale.cu` | a **capturing** lambda (`auto load = [=](int x, int y) -> float { ... };`) | a closure needs an object to hold the captures, which this subset has none of. Non-capturing lambdas are supported and become ordinary helpers |
+
+Two of the six are the same missing feature: **class-template instantiation**. That is the next real step, not a parser tweak.

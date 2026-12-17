@@ -494,6 +494,161 @@ fn seed_vector_types(t: &mut TypeTable) {
     }
 }
 
+
+/// The register width of a spelled pointer element type: `long * p` strides by 8, `float * p` by 4.
+fn word_ty(w: &str) -> Option<Ty> {
+    Some(match w {
+        "long" | "unsigned long" | "long long" | "unsigned long long" | "int64_t" | "uint64_t" | "double" => Ty::U64,
+        "float" | "double" => Ty::F32,
+        "half" | "__half" => Ty::U16,
+        _ => return None,
+    })
+}
+
+/// FType (a struct/ABI description) to the register type this backend tracks.
+fn fty_ty(ft: &FType) -> Ty {
+    match ft {
+        FType::F32 => Ty::F32,
+        FType::U16 | FType::U8 => Ty::U16,
+        FType::U64 | FType::Ptr | FType::PtrStruct(_) => Ty::U64,
+        _ => Ty::U32,
+    }
+}
+
+
+/// `struct Layout { static __device__ void unpack(...) { ... } };` - a STATIC MEMBER FUNCTION.
+///
+/// This frontend has no notion of a member function: a helper is a free function, and a call is inlined by name. A
+/// static member call `Layout::unpack(x)` therefore has to become an ordinary call to a helper. Two rewrites do that
+/// at the token level before anything is parsed:
+///   * every `static` member of a struct/class body that has a parameter list and a body is HOISTED to file scope as
+///     `__device__ <ret> <Struct>_<name>(params) { body }` and removed from the body;
+///   * every qualified call `Struct :: name` becomes the single identifier `Struct_name`.
+/// Both are needed together: the name alone would collide across three layout structs that each define `unpack`.
+fn hoist_static_methods(toks: Vec<(Tok, usize)>) -> Vec<(Tok, usize)> {
+    let mut out: Vec<(Tok, usize)> = Vec::with_capacity(toks.len());
+    let mut hoisted: Vec<(Tok, usize)> = Vec::new();
+    let mut renamed: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        // a struct/class body
+        let is_struct = matches!(&toks[i].0, Tok::Ident(w) if w == "struct" || w == "class");
+        let name = if is_struct { toks.get(i + 1).and_then(|(t, _)| match t { Tok::Ident(n) => Some(n.clone()), _ => None }) } else { None };
+        let brace = if name.is_some() { toks.get(i + 2).map(|(t, _)| t.clone()) } else { None };
+        if let (Some(sname), Some(Tok::Punct('{'))) = (name.clone(), brace) {
+            out.push(toks[i].clone());
+            out.push(toks[i + 1].clone());
+            out.push(toks[i + 2].clone());
+            let mut j = i + 3;
+            while j < toks.len() && toks[j].0 != Tok::Punct('}') {
+                // member start: does this member contain a `(` before its `{`?
+                let mem_start = j;
+                let mut k = j;
+                let mut has_paren = false;
+                let mut depth = 0i32;
+                while k < toks.len() {
+                    match &toks[k].0 {
+                        Tok::Punct('(') => { if depth == 0 { has_paren = true; } }
+                        Tok::Punct('{') if has_paren => break,   // the body starts
+                        Tok::Punct(';') | Tok::Punct('}') if depth == 0 && !has_paren => break,
+                        _ => {}
+                    }
+                    let _ = &mut depth;
+                    k += 1;
+                }
+                // ONLY a `static` member is a free function in disguise. Without this gate a member with a brace
+                // initialiser or a nested class was treated as a method and its tokens were swallowed, which broke
+                // files that had no static methods at all.
+                let is_static = toks[mem_start..k.min(toks.len())]
+                    .iter()
+                    .any(|(t, _)| matches!(t, Tok::Ident(w) if w == "static"));
+                let takes_body = has_paren && is_static && k < toks.len() && toks[k].0 == Tok::Punct('{');
+                if !takes_body {
+                    out.push(toks[j].clone());
+                    j += 1;
+                    continue;
+                }
+                // the method name: the last identifier before the `(`
+                let mut mname = String::new();
+                for q in mem_start..k {
+                    if let Tok::Ident(w) = &toks[q].0 {
+                        if toks.get(q + 1).map(|(t, _)| t.clone()) == Some(Tok::Punct('(')) {
+                            mname = w.clone();
+                        }
+                    }
+                }
+                if mname.is_empty() {
+                    out.push(toks[j].clone());
+                    j += 1;
+                    continue;
+                }
+                // the end of the body
+                let mut d = 0i32;
+                let mut e = k;
+                while e < toks.len() {
+                    match &toks[e].0 {
+                        Tok::Punct('{') => d += 1,
+                        Tok::Punct('}') => { d -= 1; if d == 0 { e += 1; break; } }
+                        _ => {}
+                    }
+                    e += 1;
+                }
+                let flat = format!("{sname}_{mname}");
+                renamed.insert((sname.clone(), mname.clone()));
+                // rebuild as a free function: drop `static` / `__device__` duplicates, insert `__device__`
+                let mut body: Vec<(Tok, usize)> = vec![
+                    (Tok::Ident("__device__".into()), toks[mem_start].1),
+                ];
+                for q in mem_start..k {
+                    if let Tok::Ident(w) = &toks[q].0 {
+                        if w == "static" {
+                            continue;
+                        }
+                    }
+                    if let Tok::Ident(w) = &toks[q].0 {
+                        if *w == mname {
+                            body.push((Tok::Ident(flat.clone()), toks[q].1));
+                            continue;
+                        }
+                    }
+                    body.push(toks[q].clone());
+                }
+                body.extend(toks[k..e].iter().cloned());
+                body.push((Tok::Punct(';'), 0));
+                hoisted.extend(body);
+                j = e;
+            }
+            if j < toks.len() { out.push(toks[j].clone()); }
+            i = j + 1;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    // `Struct :: name` -> `Struct_name`
+    let mut final_toks: Vec<(Tok, usize)> = Vec::with_capacity(out.len() + hoisted.len());
+    let mut i = 0usize;
+    while i < out.len() {
+        if i + 3 < out.len() {
+            if let Tok::Ident(a) = &out[i].0 {
+                if out[i + 1].0 == Tok::Punct(':') && out[i + 2].0 == Tok::Punct(':') {
+                    if let Tok::Ident(b) = &out[i + 3].0 {
+                        if renamed.contains(&(a.clone(), b.clone())) {
+                            final_toks.push((Tok::Ident(format!("{a}_{b}")), out[i].1));
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        final_toks.push(out[i].clone());
+        i += 1;
+    }
+    final_toks.extend(hoisted);
+    final_toks
+}
+
 /// Record file-scope float constants. A float literal does not survive the token round trip (`0.75f` lexes as a
 /// number and a separate `f`), and no declaration path reached `__device__ const float a = -0.75f;`, so every device
 /// helper using `a` failed with "unknown variable".
@@ -550,7 +705,7 @@ fn collect_float_consts(p: &mut P) {
 }
 
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
-    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default(), notes: Vec::new(), lambdas: Vec::new() };
+    let mut p = P { t: hoist_static_methods(lex(src)?), i: 0, types: TypeTable::default(), notes: Vec::new(), lambdas: Vec::new() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut kernels: Vec<Fn> = Vec::new();
@@ -566,6 +721,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
         // structs, unions, enums and typedefs are collected BEFORE anything else looks at a type.
         if collect_types(&mut p, &mut table)? {
             table.consts_f32 = p.types.consts_f32.clone();
+            table.elems = p.types.elems.clone();
             p.types = table.clone();
             continue;
         }
@@ -797,6 +953,9 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
     table.agg_offsets.extend(p.types.agg_offsets.clone());
     table.ptr_structs.extend(p.types.ptr_structs.clone());
     table.consts.extend(p.types.consts.clone());
+    table.elems.extend(p.types.elems.clone());
+    table.shared_dims.extend(p.types.shared_dims.clone());
+    table.consts_f32.extend(p.types.consts_f32.clone());
     // A non-capturing lambda is turned into a device helper of the same name, so a call to it is an ordinary
     // inlined call. Building the token stream as `__device__ <ret> name(<params>) <body>` reuses the whole
     // function parser instead of duplicating it.
@@ -831,6 +990,9 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
         }
     }
     table.consts.extend(p.types.consts.clone());
+    table.elems.extend(p.types.elems.clone());
+    table.shared_dims.extend(p.types.shared_dims.clone());
+    table.consts_f32.extend(p.types.consts_f32.clone());
     match kernel {
         Some(k) => Ok((helpers, kernels, table)),
         // A .cu file with no kernel is a HOST-ONLY translation unit, and llama.cpp has several (`sum.cu` is pure
@@ -1470,21 +1632,34 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             let mut out = Vec::new();
             loop {
                 let name = p.expect_ident()?;
-                p.expect_punct('[')?;
-                let len_expr = parse_expr(p)?;
-                let consts = p.types.consts.clone();
-                let count = match fold_const(&len_expr, &consts) {
-                    Some(n) if n > 0 && n <= 48 * 1024 => n as u32,
-                    Some(0) => 0,                       // `float s[];` - dynamic, sized at launch
-                    Some(n) => return err(p.pos(), format!("a __shared__ array of {n} elements is out of range")),
-                    None => {
-                        return err(
-                            p.pos(),
-                            "a __shared__ array needs a length known at compile time (a literal or a const local)",
-                        )
-                    }
-                };
-                p.expect_punct(']')?;
+                // EVERY extent: `__shared__ float tile[2][N][N + 1];` is a flat window whose strides are the
+                // trailing extents. Only the first was read before, and the second `[` was a parse error.
+                let mut dims: Vec<i64> = Vec::new();
+                while p.peek() == &Tok::Punct('[') {
+                    p.i += 1;
+                    let len_expr = parse_expr(p)?;
+                    let consts = p.types.consts.clone();
+                    let n = match fold_const(&len_expr, &consts) {
+                        Some(n) if n >= 0 && n <= 48 * 1024 => n,
+                        Some(n) => return err(p.pos(), format!("a __shared__ array of {n} elements is out of range")),
+                        None => {
+                            return err(
+                                p.pos(),
+                                "a __shared__ array needs a length known at compile time (a literal or a const local)",
+                            )
+                        }
+                    };
+                    dims.push(n);
+                    p.expect_punct(']')?;
+                }
+                if dims.is_empty() {
+                    return err(p.pos(), "a __shared__ declaration needs an extent");
+                }
+                let total: i64 = dims.iter().product();
+                let count = if total == 0 { 0 } else { total as u32 };
+                if dims.len() > 1 {
+                    p.types.shared_dims.insert(name.clone(), dims.clone());
+                }
                 out.push(Stmt::SharedDecl { name, ty, count });
                 if !p.eat_punct(',') {
                     break;
@@ -1546,6 +1721,11 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                                     var.clone(),
                                     def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
                                 );
+                                // A struct with an ARRAY member cannot live in a register: it gets a LOCAL frame and
+                                // every member access becomes an address inside that frame.
+                                if def.fields.iter().any(|(_, ft, _)| matches!(ft, FType::Arr(..))) {
+                                    return Ok(Stmt::DeclArray(var, Ty::F32, ((def.size + 3) / 4) as u32));
+                                }
                                 let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect(), def.size)];
                                 if let Some(e) = init {
                                     if let Some((fname, _)) = fields.iter().next() {
@@ -1672,9 +1852,7 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                             let all_narrow = def.fields.iter().all(|(_, ft, _)| {
                                 !matches!(ft, FType::U64 | FType::Ptr | FType::PtrStruct(_))
                             });
-                            if !all_narrow {
-                                return Ok(Stmt::Decl(name, Some(init)));
-                            }
+                            let _ = all_narrow;
                             let members: Vec<(String, FType)> =
                                 def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
                             return Ok(Stmt::Block(vec![
@@ -1766,7 +1944,11 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             }
             p.i = save;
         }
-        if let Some(FType::Struct(sn)) = resolve_type(&s, 0, &p.types.clone()) {
+        // `int4 * __restrict__ p = ...` is a POINTER declaration, not a struct local: with a `*` next the struct
+        // branch would ask for a name and find the star. Only a name may follow a struct type here.
+        let next_is_star = matches!(p.t.get(p.i + 1).map(|(t, _)| t), Some(Tok::Punct('*')) | Some(Tok::Punct('&')));
+        let struct_ty = if next_is_star { None } else { resolve_type(&s, 0, &p.types.clone()) };
+        if let Some(FType::Struct(sn)) = struct_ty {
             if let Some(def) = p.types.structs.get(&sn).cloned() {
                 if def.size <= 4096 {
                     p.i += 1;
@@ -1782,6 +1964,11 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                         var.clone(),
                         def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
                     );
+                    // A struct with an ARRAY member cannot live in registers (`float v[4]` is four words and any
+                    // index is dynamic), so it gets a LOCAL frame and every member access becomes an address.
+                    if def.fields.iter().any(|(_, ft, _)| matches!(ft, FType::Arr(..))) {
+                        return Ok(Stmt::DeclArray(var, Ty::F32, ((def.size + 3) / 4) as u32));
+                    }
                     if init.is_some() {
                         // An aggregate initialiser (`uint3 t = make3(5u);`) is copied member by member, not into
                         // the first member - the value has no single register.
@@ -1812,10 +1999,28 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         if matches!(s.as_str(), "int" | "unsigned" | "float" | "bool" | "size_t" | "int64_t" | "uint64_t"
             | "int32_t" | "uint32_t" | "char" | "long" | "short" | "double")
             || vec_dims(&s).is_some()
-            || resolve_type(&s, 0, &TypeTable::default()).is_some()
+            // against the UNIT's table, not a default one: a typedef'd struct (`const block_q4_0 * x`) resolved to
+            // nothing there, so the declaration fell through and the `*` was an "expected identifier" error
+            || resolve_type(&s, 0, &p.types.clone()).is_some()
         {
-            let ty_word = s.clone();
+            // A MULTI-WORD type: `unsigned int imat`, `long long n`, `unsigned long long v`. Only the first word
+            // was taken, so the name was read as part of the type and the declaration demanded a `;` where the
+            // name was.
+            let mut ty_word = s.clone();
             p.i += 1;
+            if matches!(ty_word.as_str(), "unsigned" | "signed" | "long" | "short") {
+                while let Tok::Ident(w2) = p.peek().clone() {
+                    if matches!(w2.as_str(), "int" | "long" | "short" | "char" | "double") {
+                        ty_word = format!("{ty_word} {w2}");
+                        p.i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !ty_word.contains(' ') && p.peek() == &Tok::Ident("int".to_string()) {
+                    p.i += 1;
+                }
+            }
             // `const float * rowx = ...` - a POINTER local. Stars before the name were not consumed, so the
             // declaration parser asked for an identifier and found `*`.
             let mut ptr = 0usize;
@@ -1835,12 +2040,20 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                 let init = parse_cmp(p)?;
                 p.expect_punct(';')?;
                 p.types.ptr_structs.insert(var.clone(), ty_word.clone());
+                let et = word_ty(&ty_word)
+                    .or_else(|| resolve_type(&ty_word, 0, &p.types.clone()).map(|ft| fty_ty(&ft)))
+                    .unwrap_or(Ty::U32);
+                p.types.elems.insert(var.clone(), et);
                 return Ok(Stmt::Decl(var, Some(init)));
             }
             if ptr > 0 {
                 let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
                 p.expect_punct(';')?;
                 p.types.ptr_structs.insert(var.clone(), ty_word.clone());
+                let et = word_ty(&ty_word)
+                    .or_else(|| resolve_type(&ty_word, 0, &p.types.clone()).map(|ft| fty_ty(&ft)))
+                    .unwrap_or(Ty::U32);
+                p.types.elems.insert(var.clone(), et);
                 return Ok(Stmt::Decl(var, init));
             }
             // `int idxs[32];` - a local array
@@ -2022,6 +2235,20 @@ fn parse_local_aggregate(p: &mut P, is_union: bool) -> Result<Option<Stmt>, CuEr
     }
     p.i += 1;
     p.types.unions.insert(name.clone(), members.iter().cloned().collect());
+    // inline offsets, so a member access can be an address inside a LOCAL frame
+    {
+        let mut off = 0usize;
+        let mut offs: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for (mn, mf) in &members {
+            offs.insert(mn.clone(), off as u32);
+            off += mf.size(&p.types);
+        }
+        p.types.agg_offsets.insert(name.clone(), offs);
+    }
+    if members.iter().any(|(_, ft)| matches!(ft, FType::Arr(..))) {
+        let total = members.iter().map(|(_, ft)| ft.size(&p.types)).sum::<usize>();
+        return Ok(Some(Stmt::DeclArray(name, Ty::F32, ((total + 3) / 4) as u32)));
+    }
     // a union's size is its largest member, because they overlap
     let size = members
         .iter()
@@ -2606,10 +2833,20 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 if p.types.unions.contains_key(head) {
                     let path: Vec<String> = rest.split('.').map(|x| x.to_string()).collect();
                     // one component is the simple case; more is a chain through nested aggregates
-                    if path.len() == 1 {
-                        return Ok(Expr::UnionMember(head.to_string(), path[0].clone()));
+                    let mut node = if path.len() == 1 {
+                        Expr::UnionMember(head.to_string(), path[0].clone())
+                    } else {
+                        Expr::UnionPath(head.to_string(), path)
+                    };
+                    // `c.v[0]` - an ARRAY MEMBER is indexed after the member is selected. Returning the member node
+                    // here skipped the postfix loop entirely, so the `[` was an "expected '='" error.
+                    while p.peek() == &Tok::Punct('[') {
+                        p.i += 1;
+                        let ix = parse_expr(p)?;
+                        p.expect_punct(']')?;
+                        node = Expr::Elem(Box::new(node), Box::new(ix));
                     }
-                    return Ok(Expr::UnionPath(head.to_string(), path));
+                    return Ok(node);
                 }
             }
             if let Some((head, comp)) = s.rsplit_once('.') {
@@ -2664,6 +2901,8 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
 struct Ctx {
     prog: Program,
     elem: std::collections::BTreeMap<String, Ty>,
+    /// extents of a multi-dimensional `__shared__` array, for flattening an index chain
+    shared_dims: std::collections::BTreeMap<String, Vec<i64>>,
     /// `__shared__` arrays: name -> element type. The address model is `shaddr` + `index*4`, in the shared state
     /// space, which is what the ISA expresses and what the PTX emitter already had.
     shared_ty: std::collections::BTreeMap<String, Ty>,
@@ -3200,8 +3439,14 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
             body: Vec::new(),
         },
         regs: Default::default(),
-        elem: f.elem.iter().cloned().collect(),
+        elem: f
+            .elem
+            .iter()
+            .cloned()
+            .chain(table.elems.iter().map(|(n, t)| (n.clone(), *t)))
+            .collect(),
         shared_ty: Default::default(),
+        shared_dims: table.shared_dims.clone(),
         shared_ptr_ty: Default::default(),
         local_ptr_ty: Default::default(),
         const_regs: Vec::new(),
@@ -3306,7 +3551,11 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             // `p[i]` where the element is a struct: the same member-by-member load, with the address scaled by the
             // struct's size.
             if let Expr::Index(bn, eidx) = &**init {
-                if let Some(sn) = c.table.ptr_structs.get(bn).cloned() {
+                let sn_opt = match c.ftypes.get(bn).cloned() {
+                    Some(FType::PtrStruct(sn)) => Some(sn),
+                    _ => c.table.ptr_structs.get(bn).cloned().filter(|s| !s.is_empty()),
+                };
+                if let Some(sn) = sn_opt {
                     if let Some(def) = c.table.structs.get(&sn).cloned() {
                         let (base, _) = c.var(bn)?;
                         let (_, ptr) = addr_stride(c, &base, eidx, def.size as i64)?;
@@ -3507,6 +3756,27 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Decl(name, init) => {
+            // `const float * tile2 = (const float *) tile[buf][x];` - a PARTIAL index into a multi-dimensional
+            // shared array is a shared POINTER into the remaining dimensions, not a value.
+            if let Some(i0) = init.as_ref() {
+                let mut inner = i0;
+                while let Expr::Cast(x, _) = inner {
+                    inner = x;
+                }
+                if let Some((nm, chain)) = idx_chain(inner) {
+                    if let Some(dims) = c.shared_dims.get(&nm).cloned() {
+                        if dims.len() > 1 && chain.len() < dims.len() {
+                            let ptr = shared_flat(c, &nm, &dims, &chain)?;
+                            let ty = c.shared_ty.get(&nm).copied().unwrap_or(Ty::F32);
+                            let r = c.fresh(Ty::U32, "shp");
+                            c.prog.body.push(Instr::MovU32 { dst: r.clone(), src: ptr });
+                            c.regs.insert(name.clone(), (r, Ty::U32));
+                            c.shared_ptr_ty.insert(name.clone(), ty);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             // `const auto copy = copies[index];` where the element is a struct: only codegen knows the element's
             // struct (it comes from the parameter's declaration), so the aggregate is built here.
             if let Some(Expr::Elem(b, i)) = init.as_ref() {
@@ -3786,6 +4056,56 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             // `*dst += n;` and `*(float *)p = v;` - a store through a computed address. The value's own type decides
             // the store width, which is the only evidence available at this point.
+            // `c.v[i] = v;` where `c` is a struct in a LOCAL frame (a struct with an array member)
+            if let Some((n, m)) = member_index(base_of(lhs)) {
+                let is_local = c.local_mem.contains_key(&n) && c.agg_offsets.contains_key(&n);
+                if is_local {
+                    if let Expr::Elem(_, i) = lhs {
+                        let ft = c.unions.get(&n).and_then(|u| u.get(&m).cloned()).unwrap_or(FType::F32);
+                        let (inner, esz) = match &ft {
+                            FType::Arr(b2, _) => (b2.as_ref().clone(), b2.size(&c.table)),
+                            other => (other.clone(), other.size(&c.table)),
+                        };
+                        let off = c.agg_offsets.get(&n).and_then(|o| o.get(&m).copied()).unwrap_or(0) as i64;
+                        let mut d = c.fresh(Ty::U64, "lbase");
+                        c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: n.clone() });
+                        if off != 0 {
+                            d = addr_add_imm(c, &d, off);
+                        }
+                        let (_, ptr) = addr_stride(c, &d, i, esz as i64)?;
+                        c.prog.body.push(Instr::StLocal { ptr, val, f32: matches!(inner, FType::F32) });
+                        return Ok(());
+                    }
+                }
+            }
+            // `c.member = v;` for a scalar member of a struct in a LOCAL frame
+            if let Expr::UnionMember(n, m) = lhs {
+                if c.local_mem.contains_key(n) && c.agg_offsets.contains_key(n) {
+                    let ft = c.unions.get(n).and_then(|u| u.get(m).cloned()).unwrap_or(FType::F32);
+                    let off = c.agg_offsets.get(n).and_then(|o| o.get(m).copied()).unwrap_or(0) as i64;
+                    let mut d = c.fresh(Ty::U64, "lbase");
+                    c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: n.clone() });
+                    if off != 0 {
+                        d = addr_add_imm(c, &d, off);
+                    }
+                    c.prog.body.push(Instr::StLocal { ptr: d, val, f32: matches!(ft, FType::F32) });
+                    return Ok(());
+                }
+            }
+            // `tile[i][j] = v;` on a multi-dimensional shared array - the chain is flattened like the load side
+            if let Some((name, chain)) = idx_chain(lhs) {
+                if let Some(dims) = c.shared_dims.get(&name).cloned() {
+                    if dims.len() > 1 && chain.len() == dims.len() {
+                        let ptr = shared_flat(c, &name, &dims, &chain)?;
+                        let ty = c.shared_ty.get(&name).copied().unwrap_or(Ty::F32);
+                        match ty {
+                            Ty::F32 => c.prog.body.push(Instr::StShared { ptr, val }),
+                            _ => c.prog.body.push(Instr::StSharedU32 { ptr, val }),
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if let Expr::Elem(base, idx) = lhs {
                 {
                     // The base is any pointer-VALUED expression, a plain pointer variable included: `*result /= c;`
@@ -3905,6 +4225,8 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                         // When the element type is not known (a pointer made by a cast, e.g. `long * c = (long *) p;`)
                         // the VALUE's own type decides: `st.global.f32 [d], %r` is invalid PTX, and it silently
                         // failed the whole module (218) for `long * c = (long *) copies; c[0] = 11;`.
+                        // a 64-bit value needs a 64-bit store: `st.global.u32 [d], %rd` is invalid PTX
+                        _ if vt == Ty::U64 => c.prog.body.push(Instr::StU64 { ptr, val }),
                         _ if vt != Ty::F32 => c.prog.body.push(Instr::StU32 { ptr, val }),
                         _ => c.prog.body.push(Instr::StoreF32 { ptr, val }),
                     }
@@ -4109,6 +4431,80 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
 
 /// Address of `name[i]` in the SHARED state space: `shaddr name` then `i*4` then add. Both parts are 32-bit, unlike
 /// the global path which widens to 64 - shared addresses are offsets within the block's window.
+/// The base of an index expression: `c.v[i]` gives the `c.v` node.
+fn base_of(e: &Expr) -> &Expr {
+    match e {
+        Expr::Elem(b, _) => b,
+        other => other,
+    }
+}
+
+/// `c.v[i]` - which local aggregate and which member. Returns `(var, member)`.
+fn member_index(e: &Expr) -> Option<(String, String)> {
+    match e {
+        Expr::UnionMember(n, m) => Some((n.clone(), m.clone())),
+        Expr::UnionPath(n, p) if p.len() == 1 => Some((n.clone(), p[0].clone())),
+        _ => None,
+    }
+}
+
+/// The index chain of an array access: `tile[i][j][k]` parses to `Elem(Elem(Index(tile,i),j),k)`, and a flat
+/// multi-dimensional offset needs all three.
+fn idx_chain(e: &Expr) -> Option<(String, Vec<Expr>)> {
+    match e {
+        Expr::Index(n, i) => Some((n.clone(), vec![(**i).clone()])),
+        Expr::Elem(b, i) => {
+            let (n, mut v) = idx_chain(b)?;
+            v.push((**i).clone());
+            Some((n, v))
+        }
+        _ => None,
+    }
+}
+
+/// Flatten `a[i][j][k]` into `base + (i*d1*d2 + j*d2 + k)*4` in the 32-bit shared window.
+fn shared_flat(c: &mut Ctx, name: &str, dims: &[i64], chain: &[Expr]) -> Result<String, String> {
+    // The array itself has no register: its base is the window offset of the shared symbol.
+    let base = if c.shared_ty.contains_key(name) && !c.regs.contains_key(name) {
+        let b = c.fresh(Ty::U32, "sbase");
+        c.prog.body.push(Instr::ShAddr { dst: b.clone(), name: name.to_string() });
+        b
+    } else {
+        c.var(name)?.0
+    };
+    let n = dims.len();
+    let mut lin: Option<String> = None;
+    for (k, ix) in chain.iter().take(n).enumerate() {
+        let stride: i64 = dims[k + 1..].iter().product();
+        let (ireg, _) = expr(c, ix)?;
+        let term = if stride == 1 {
+            ireg
+        } else {
+            let sreg = c.fresh(Ty::U32, "stride");
+            c.prog.body.push(Instr::SetImm { dst: sreg.clone(), imm: stride as u32 });
+            let t = c.fresh(Ty::U32, "term");
+            c.prog.body.push(Instr::MulU32 { a: ireg, b: sreg, dst: t.clone() });
+            t
+        };
+        lin = Some(match lin {
+            None => term,
+            Some(acc) => {
+                let a = c.fresh(Ty::U32, "sum");
+                c.prog.body.push(Instr::AddU32 { a: acc, b: term, dst: a.clone() });
+                a
+            }
+        });
+    }
+    let lin = lin.ok_or_else(|| "an empty index chain".to_string())?;
+    let four = c.fresh(Ty::U32, "four");
+    c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+    let off = c.fresh(Ty::U32, "soff");
+    c.prog.body.push(Instr::MulU32 { a: lin, b: four, dst: off.clone() });
+    let ptr = c.fresh(Ty::U32, "sptr");
+    c.prog.body.push(Instr::AddU32 { a: base, b: off, dst: ptr.clone() });
+    Ok(ptr)
+}
+
 /// `base32 + idx*4` in the SHARED window. A shared address is a 32-bit offset, so it must never go through the
 /// 64-bit pointer path: `add.s64 %rd2, %r3, %rd1` is invalid PTX and the JIT refused the module.
 fn shared_off(c: &mut Ctx, base32: &str, idx: &Expr) -> Result<String, String> {
@@ -4318,6 +4714,39 @@ fn field_addr(c: &mut Ctx, e: &Expr) -> Result<(String, FType), String> {
             c.prog.body.push(Instr::AddPtr { base: baddr, off: scaled, dst: d.clone() });
             Ok((d, elem))
         }
+        // `c.v[i]` on a struct that lives in LOCAL memory (a struct with an array member): the member's offset plus
+        // the element stride, loaded from the frame.
+        Expr::Elem(b, i) if member_index(&b).is_some() => {
+            let (name, member) = member_index(&b).unwrap();
+            if c.local_mem.contains_key(&name) && c.agg_offsets.contains_key(&name) {
+                let ft = c.unions.get(&name).and_then(|u| u.get(&member).cloned()).unwrap_or(FType::F32);
+                let (inner, esz) = match &ft {
+                    FType::Arr(b2, _) => (b2.as_ref().clone(), b2.size(&c.table)),
+                    other => (other.clone(), other.size(&c.table)),
+                };
+                let off = c.agg_offsets.get(&name).and_then(|o| o.get(&member).copied()).unwrap_or(0) as i64;
+                let mut d = c.fresh(Ty::U64, "lbase");
+                c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: name.clone() });
+                if off != 0 {
+                    d = addr_add_imm(c, &d, off);
+                }
+                let (_, ptr) = addr_stride(c, &d, i, esz as i64)?;
+                // the ADDRESS of the element; `expr` turns it into a load
+                return Ok((ptr, inner));
+            }
+            return Err(format!("`{name}.{member}[i]` is not a member of a local aggregate in scope"));
+        }
+        // A scalar member of a struct that lives in LOCAL memory
+        Expr::UnionMember(name, m) if c.local_mem.contains_key(name) && c.agg_offsets.contains_key(name) => {
+            let ft = c.unions.get(name).and_then(|u| u.get(m).cloned()).unwrap_or(FType::F32);
+            let off = c.agg_offsets.get(name).and_then(|o| o.get(m).copied()).unwrap_or(0) as i64;
+            let mut d = c.fresh(Ty::U64, "lbase");
+            c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: name.clone() });
+            if off != 0 {
+                d = addr_add_imm(c, &d, off);
+            }
+            return Ok((d, ft));
+        }
         // A member of an aggregate local that holds a pointer: `copy.src` used as a base.
         Expr::UnionMember(name, m) => {
             if let Some(r) = c.agg_regs.get(name).and_then(|mm| mm.get(m)).cloned() {
@@ -4380,7 +4809,45 @@ fn mentions_shared(e: &Expr, c: &Ctx) -> bool {
 }
 
 fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
+    // `tile[i][j]` on a MULTI-DIMENSIONAL shared array: the chain is flattened into one window offset here, so no
+    // other path ever sees a nested index.
+    if let Some((name, chain)) = idx_chain(e) {
+        if let Some(dims) = c.shared_dims.get(&name).cloned() {
+            if dims.len() > 1 && chain.len() == dims.len() {
+                let ptr = shared_flat(c, &name, &dims, &chain)?;
+                let ty = c.shared_ty.get(&name).copied().unwrap_or(Ty::F32);
+                return match ty {
+                    Ty::F32 => {
+                        let r = c.fresh(Ty::F32, "sv");
+                        c.prog.body.push(Instr::LdShared { ptr, dst: r.clone() });
+                        Ok((r, Ty::F32))
+                    }
+                    _ => {
+                        let r = c.fresh(Ty::U32, "sv");
+                        c.prog.body.push(Instr::LdSharedU32 { ptr, dst: r.clone() });
+                        Ok((r, Ty::U32))
+                    }
+                };
+            }
+        }
+    }
     match e {
+        // A member of a LOCAL-frame struct (`struct { float v[4]; } c;`): the address comes from `field_addr`.
+        Expr::UnionMember(n, _) if c.local_mem.contains_key(n) && c.agg_offsets.contains_key(n) => {
+            let (addr, ft) = field_addr(c, e)?;
+            let f32m = matches!(ft, FType::F32);
+            let r = c.fresh(if f32m { Ty::F32 } else { Ty::U32 }, "lmv");
+            c.prog.body.push(Instr::LdLocal { ptr: addr, dst: r.clone(), f32: f32m });
+            Ok((r, if f32m { Ty::F32 } else { Ty::U32 }))
+        }
+        // `c.v[i]` where `c` is a local-frame struct
+        Expr::Elem(b, _) if matches!(member_index(b), Some((n, _)) if c.local_mem.contains_key(&n) && c.agg_offsets.contains_key(&n)) => {
+            let (addr, ft) = field_addr(c, e)?;
+            let f32m = matches!(ft, FType::F32);
+            let r = c.fresh(if f32m { Ty::F32 } else { Ty::U32 }, "lmv");
+            c.prog.body.push(Instr::LdLocal { ptr: addr, dst: r.clone(), f32: f32m });
+            Ok((r, if f32m { Ty::F32 } else { Ty::U32 }))
+        }
         // A LOCAL ARRAY used as a value is its address in the local space: `f(comb, eps)` passes the frame.
         Expr::Var(n) if c.local_mem.contains_key(n) && !c.regs.contains_key(n) => {
             let d = c.fresh(Ty::U64, "lptr");
@@ -6104,7 +6571,11 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     j += 1;
                 }
                 let w: String = b[k..j].iter().collect();
-                res.push_str(if w == name { "float" } else { &w });
+                // A type parameter used as a QUALIFIER (`Layout::unpack_indices(...)`) is not a value type: writing
+                // its placeholder there turned the call into `float::unpack_indices`, which is not C++ and named an
+                // intrinsic that does not exist. Left alone, the token pass rewrites it to the hoisted helper.
+                let is_qualifier = b.get(j) == Some(&':') && b.get(j + 1) == Some(&':');
+                res.push_str(if w == name && !is_qualifier { "float" } else { &w });
                 k = j;
             } else {
                 res.push(b[k]);
@@ -6925,16 +7396,46 @@ fn preprocess_inner(
     let mut cond: Vec<(bool, bool, bool)> = Vec::new();
     let active = |c: &Vec<(bool, bool, bool)>| c.iter().all(|(a, _, _)| *a);
 
+    // A macro INVOCATION may span lines: `ggml_unused_vars_impl(ne02, nb00, ... , nb11,\n  nb12, nb13);`. Expanding
+    // one line at a time split the argument list and inserted a closing paren where the newline was, which the parser
+    // then saw as `... nb11, )` - a real construct refused for a reason that did not exist. Lines are now joined
+    // while their parentheses are still open.
+    let mut pending = String::new();
     for (ln, raw) in joined.lines().enumerate() {
         let line = raw.trim_start();
         if !line.starts_with('#') {
+            let _ = ln;
             if active(&cond) {
+                // A `//` comment must go before the join: the next line's code would otherwise land inside it.
+                let code = match line.find("//") {
+                    Some(k) => &line[..k],
+                    None => line,
+                };
+                if pending.is_empty() {
+                    pending.push_str(code);
+                } else {
+                    pending.push(' ');
+                    pending.push_str(code);
+                }
+                let opens = pending.matches('(').count();
+                let closes = pending.matches(')').count();
+                if opens > closes {
+                    continue;
+                }
                 let mut o = Vec::new();
-                out.push_str(&pp_expand(line, defines, 0, &mut o));
+                out.push_str(&pp_expand(&pending, defines, 0, &mut o));
                 report.extend(o);
                 out.push('\n');
+                pending.clear();
             }
             continue;
+        }
+        if !pending.is_empty() {
+            let mut o = Vec::new();
+            out.push_str(&pp_expand(&pending, defines, 0, &mut o));
+            report.extend(o);
+            out.push('\n');
+            pending.clear();
         }
         let body = line[1..].trim_start();
         let (kw, rest) = match body.find(|c: char| !c.is_alphabetic()) {
@@ -7138,6 +7639,14 @@ struct TypeTable {
     ptr_structs: std::collections::BTreeMap<String, String>,
     /// Byte offsets of the members of a by-value aggregate parameter, so `v.y` reads param+4.
     agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
+    /// The extents of a MULTI-DIMENSIONAL `__shared__` array: `tile[2][N][N+1]`. Kept so an index chain can be
+    /// flattened into one offset; without it the array was declared with its first extent only and the second `[`
+    /// was a parse error.
+    shared_dims: std::collections::BTreeMap<String, Vec<i64>>,
+    /// The ELEMENT type of a local pointer, so `long * c = (long *) p; c[1]` strides by 8 and not by 4, and a store
+    /// through it uses the store width of the value's own type. It was only ever recorded for PARAMETERS, which is
+    /// why a local cast pointer silently took the 4-byte float path.
+    elems: std::collections::BTreeMap<String, Ty>,
     /// File-scope FLOAT constants (`__device__ const float a = -0.75f;`). Kept apart from `consts` because an
     /// integer map cannot hold one, and `a + 2` in a device helper must find it.
     consts_f32: std::collections::BTreeMap<String, f32>,
@@ -7351,7 +7860,13 @@ fn rewrite_sizeof(toks: &[Tok], table: &TypeTable) -> Vec<Tok> {
                         }
                     }
                 }
-                if let Some(ft) = resolve_type(spelled.trim(), stars, table) {
+                // `sizeof(struct T)` / `sizeof(union T)`: the class-key is not part of the type's name
+                let spelled = spelled
+                    .split_whitespace()
+                    .filter(|w| *w != "struct" && *w != "union" && *w != "enum" && *w != "const")
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(ft) = resolve_type(&spelled, stars, table) {
                     out.push(Tok::Num(ft.size(table) as i64));
                     i = j;
                     continue;
@@ -7478,6 +7993,34 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
         }
     }
 
+    // `struct alignas(4*4) cvt_vec_t { ... };` - an ALIGNMENT attribute before the tag. Without skipping it the tag
+    // was read as `alignas`, the real struct was never collected, and its members were unknown everywhere.
+    if matches!(kind.as_deref(), Some("struct") | Some("union")) {
+        while let Tok::Ident(w) = p.peek().clone() {
+            if w == "alignas" || w == "__align__" || w == "__attribute__" {
+                p.i += 1;
+                if p.peek() == &Tok::Punct('(') {
+                    let mut d = 0;
+                    while p.peek() != &Tok::Eof {
+                        match p.peek() {
+                            Tok::Punct('(') => d += 1,
+                            Tok::Punct(')') => {
+                                d -= 1;
+                                if d == 0 {
+                                    p.i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        p.i += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
     // Tag name, only when this really is `struct X` / `union X` / `enum X`. Without the gate, `typedef uint16_t
     // f16_t;` consumed `uint16_t` as the tag and then saw a one-word remainder, so EVERY single-word typedef was
     // dropped in silence - which is why `ggml_fp16_t` was unknown after including ggml.h.
