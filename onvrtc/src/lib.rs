@@ -91,6 +91,122 @@ pub unsafe extern "C" fn nvrtcCreateProgram(
     err(NVRTC_SUCCESS)
 }
 
+
+/// What an option DID, decided before anything is compiled.
+///
+/// B3's rule: **every accepted option must change something observable, and everything else must be refused by
+/// name.** Recording options in the log and then compiling as if they were absent is the "silent ignoring" bug this
+/// module used to have - the log said "options accepted: --gpu-architecture=sm_35" while the PTX went out for
+/// sm_80, which is a worse lie than refusing.
+struct Opts {
+    /// `--gpu-architecture` / `-arch`: sets `.target` in the PTX we emit.
+    arch: Option<String>,
+    /// `-D NAME=VALUE`: substituted into the source before the frontend sees it.
+    defines: Vec<(String, String)>,
+    /// Options we will not pretend to honour, each with the reason it is refused.
+    refused: Vec<(String, String)>,
+}
+
+/// Architectures this backend can emit a `.target` for. Anything else is refused rather than mislabelled.
+const SUPPORTED_ARCH: &[&str] = &[
+    "sm_35", "sm_37", "sm_50", "sm_52", "sm_53", "sm_60", "sm_61", "sm_62", "sm_70", "sm_72", "sm_75",
+    "sm_80", "sm_86", "sm_89",
+];
+
+fn normalise_arch(v: &str) -> Option<String> {
+    if v == "native" {
+        return Some("native".to_string());
+    }
+    let a = v.strip_prefix("compute_").map(|n| format!("sm_{n}")).unwrap_or_else(|| v.to_string());
+    if SUPPORTED_ARCH.contains(&a.as_str()) {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn parse_options(opts: &[String]) -> Opts {
+    let mut o = Opts { arch: None, defines: Vec::new(), refused: Vec::new() };
+    let mut i = 0;
+    while i < opts.len() {
+        let a = opts[i].as_str();
+        let take_value = |i: &mut usize| -> Option<String> {
+            if let Some(eq) = a.find('=') {
+                return Some(a[eq + 1..].to_string());
+            }
+            if *i + 1 < opts.len() {
+                *i += 1;
+                return Some(opts[*i].clone());
+            }
+            None
+        };
+        if a == "--gpu-architecture" || a == "-arch" || a.starts_with("--gpu-architecture=") || a.starts_with("-arch=") {
+            match take_value(&mut i).and_then(|v| normalise_arch(&v)) {
+                Some(arch) => o.arch = Some(arch),
+                None => o.refused.push((a.to_string(), "not an architecture this backend can emit for".into())),
+            }
+        } else if a.starts_with("-D") {
+            let spec = if a.len() > 2 { Some(a[2..].to_string()) } else { take_value(&mut i) };
+            match spec {
+                Some(kv) => {
+                    let (n, v) = match kv.split_once('=') {
+                        Some((n, v)) => (n.to_string(), v.to_string()),
+                        None => (kv.clone(), "1".to_string()),
+                    };
+                    if n.is_empty() || !n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false) {
+                        o.refused.push((a.to_string(), "not a valid macro name".into()));
+                    } else {
+                        o.defines.push((n, v));
+                    }
+                }
+                None => o.refused.push((a.to_string(), "no macro given".into())),
+            }
+        } else if a.starts_with("-I") {
+            o.refused.push((a.to_string(), "this frontend takes headers through nvrtcCreateProgram, not an include search path".into()));
+        } else if a.starts_with("--fmad") || a.starts_with("-fmad") {
+            o.refused.push((a.to_string(), "this backend does not implement multiply-add contraction control".into()));
+        } else if a.starts_with("--std=") || a.starts_with("-std=") {
+            o.refused.push((a.to_string(), "there is no separate language standard: the accepted subset is fixed".into()));
+        } else if a.starts_with("-lineinfo") || a == "-G" || a.starts_with("--generate-line-info") {
+            o.refused.push((a.to_string(), "line information is not emitted".into()));
+        } else if a.starts_with("--use_fast_math") || a.starts_with("-use_fast_math") {
+            o.refused.push((a.to_string(), "fast-math substitutions are not implemented".into()));
+        } else if a.starts_with('-') {
+            o.refused.push((a.to_string(), "unknown option".into()));
+        } else {
+            o.refused.push((a.to_string(), "not an option: nvrtc options do not include source file names".into()));
+        }
+        i += 1;
+    }
+    o
+}
+
+/// Substitute `-D` macros as whole words. This is not a preprocessor and the function says so: it exists so that
+/// `-DN=16` visibly changes what is compiled instead of being acknowledged in a log and then ignored.
+fn substitute_defines(src: &str, defines: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(src.len());
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < b.len() && ((b[i] as char).is_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            match defines.iter().find(|(n, _)| n == word) {
+                Some((_, v)) => out.push_str(v),
+                None => out.push_str(word),
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// `nvrtcCompileProgram(nvrtcProgram prog, int numOptions, const char *const *options)`
 ///
 /// The compilation itself is `ocgen::cu::compile` + `ocgen::otx::to_ptx` — our own frontend and our
@@ -115,6 +231,18 @@ pub unsafe extern "C" fn nvrtcCompileProgram(
             }
         }
     }
+    // Every option is classified BEFORE compiling: one either does something observable or is refused by name.
+    let parsed = parse_options(&opts);
+    if !parsed.refused.is_empty() {
+        let mut l = String::new();
+        for (o, why) in &parsed.refused {
+            l.push_str(&format!("unsupported option: {o} - {why}\n"));
+        }
+        p.log = l;
+        p.compiled = false;
+        return err(NVRTC_ERROR_INVALID_OPTION);
+    }
+
     // A header must be reachable from the source we hand the frontend; prepend them so a program that
     // passes headers still compiles.
     let mut full = String::new();
@@ -123,14 +251,31 @@ pub unsafe extern "C" fn nvrtcCompileProgram(
         full.push('\n');
     }
     full.push_str(&p.source);
+    if !parsed.defines.is_empty() {
+        full = substitute_defines(&full, &parsed.defines);
+    }
 
     match ocgen::cu::compile(&full) {
-        Ok(program) => {
+        Ok(mut program) => {
+            // -arch is HONOURED, not recorded: it changes the .target line this backend emits.
+            if let Some(a) = &parsed.arch {
+                if a != "native" {
+                    program.arch = a.clone();
+                }
+            }
             p.ptx = ocgen::otx::to_ptx(&program);
             p.compiled = true;
-            if !opts.is_empty() {
-                p.log = format!("options accepted: {}\n", opts.join(" "));
+            let mut l = String::new();
+            if let Some(a) = &parsed.arch {
+                l.push_str(&format!("option -arch={a}: emitted .target {}\n", program.arch));
             }
+            for (n, v) in &parsed.defines {
+                l.push_str(&format!("option -D{n}={v}: substituted into the source before parsing\n"));
+            }
+            if l.is_empty() {
+                l.push_str("no options\n");
+            }
+            p.log = l;
             err(NVRTC_SUCCESS)
         }
         Err(e) => {

@@ -71,6 +71,15 @@ int oc_run3(void *fn, unsigned gx, unsigned gy, unsigned gz,
             unsigned bx, unsigned by, unsigned bz, unsigned shared, void **args);
 
 // ---- timing --------------------------------------------------------------
+// Device-side timing. This was a stated limit for one turn ("our events are host wall time"), and it is now fixed:
+// a cuEvent pair is recorded IN THE STREAM around the launches, so the figure is device elapsed time and the host
+// side of the launch is not inside it. oc_ev_available() returns 0 when the driver in use does not supply the
+// entry points, and every caller must then say so rather than silently falling back to the host clock.
+int    oc_ev_available(void);
+int    oc_ev_start(void);
+int    oc_ev_stop(void);        /* records, synchronises, computes elapsed */
+double oc_ev_ms(void);          /* device milliseconds of the last start/stop pair; <0 if unavailable */
+
 // Monotonic host clock. Replaces cudaEvent, which is only a GPU-side stopwatch
 // around work the host already knows it submitted.
 double oc_now_ms(void);

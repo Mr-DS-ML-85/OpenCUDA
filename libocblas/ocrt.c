@@ -244,6 +244,55 @@ int oc_sync(void) {
     return rc ? fail("ocSync", rc) : 0;
 }
 
+/* ---- device-side timing: a cuEvent pair, resolved the same way the rest of this file resolves the driver ---- */
+typedef void *oc_ev_h;
+static oc_ev_h ev_a, ev_b;
+static int ev_state;    /* 0 = untried, 1 = ok, -1 = unavailable */
+static double ev_ms = -1.0;
+
+static int (*p_ev_create)(oc_ev_h *, unsigned);
+static int (*p_ev_record)(oc_ev_h, void *);
+static int (*p_ev_sync)(oc_ev_h);
+static int (*p_ev_elapsed)(float *, oc_ev_h, oc_ev_h);
+
+static void ev_resolve(void) {
+    if (ev_state) return;
+    ev_state = -1;
+    /* RTLD_DEFAULT first: if whatever loaded the driver put its symbols in the global scope, that is them. It is
+     * not, under this runtime - the shim opens the driver privately - so fall back to opening the driver ourselves.
+     * Both paths are dlsym over a handle; neither adds a link-time dependency. */
+    void *h = RTLD_DEFAULT;
+    p_ev_create = (int (*)(oc_ev_h *, unsigned))dlsym(h, "cuEventCreate");
+    if (!p_ev_create) {
+        void *own = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!own) own = dlopen("libcuda.so", RTLD_NOW | RTLD_LOCAL);
+        if (!own) return;
+        h = own;
+        p_ev_create = (int (*)(oc_ev_h *, unsigned))dlsym(h, "cuEventCreate");
+        if (!p_ev_create) return;
+    }
+    p_ev_record = (int (*)(oc_ev_h, void *))dlsym(h, "cuEventRecord");
+    p_ev_sync = (int (*)(oc_ev_h))dlsym(h, "cuEventSynchronize");
+    p_ev_elapsed = (int (*)(float *, oc_ev_h, oc_ev_h))dlsym(h, "cuEventElapsedTime");
+    if (!p_ev_record || !p_ev_sync || !p_ev_elapsed) return;
+    if (p_ev_create(&ev_a, 0) || p_ev_create(&ev_b, 0)) return;
+    ev_state = 1;
+}
+
+int oc_ev_available(void) { ev_resolve(); return ev_state == 1; }
+int oc_ev_start(void) { ev_resolve(); if (ev_state != 1) return 1; return p_ev_record(ev_a, NULL) ? 1 : 0; }
+int oc_ev_stop(void) {
+    float f = 0.0f;
+    ev_resolve();
+    if (ev_state != 1) return 1;
+    if (p_ev_record(ev_b, NULL)) return 1;
+    if (p_ev_sync(ev_b)) return 1;
+    if (p_ev_elapsed(&f, ev_a, ev_b)) return 1;
+    ev_ms = (double)f;
+    return 0;
+}
+double oc_ev_ms(void) { return ev_ms; }
+
 double oc_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

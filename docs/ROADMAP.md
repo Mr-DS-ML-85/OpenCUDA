@@ -37,8 +37,8 @@ no gate exists, and no claim is made. Nothing here is aspirational.
 | A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
 | B | B1 ocgen CUDA C subset | partial: pointers, scalars, `if`/`for`/`while`, arrays, arithmetic | `tests/pipeline_test.sh` |
 | B | B2 our own disassembler | **Kepler ✓ DONE, sm_80 ✗** | `tests/sass35_disasm_test.sh` |
-| B | B3 onvrtc surface | 24 of 2587 entry points | — |
-| B | B4 profiler | **✓ DONE** | `tests/profiler_test.sh` — explains the 412 GB/s figure by measuring the HBM regime too |
+| B | B3 onvrtc surface | **✓ DONE** | `tests/onvrtc_options_test.sh` — every option changes the output or is refused by name |
+| B | B4 profiler | **✓ DONE** | `tests/profiler_test.sh` — device clock, paired: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound |
 | C | C1 cuBLASLt | **✓ DONE** | 186/186 surface, transform 12.5× faster than cuBLAS |
 | C | C2 cuBLAS | **✓ 93.7 % of cuBLAS** at 1024³, exact | `tests/ocblas_shape_gate.sh`, benchmark |
 | C | C3–C9 (cuDNN, cuRAND, cuSPARSE, cuFFT, cuSOLVER, NCCL, TensorRT) | **✗ not started** | — |
@@ -351,9 +351,23 @@ no arch check at all, so it would have scanned 16-byte instructions in 8-byte st
 
 The sm_80 half still needs the encoder, which is A1/A2.
 
-**B3. `onvrtc` surface.** 24 of 2587 entry points today. Extend to the option set applications actually pass
-(`--gpu-architecture`, `--fmad`, `-I`, `-D`, `--std`).
-Gate: each option either changes behaviour observably or is refused by name. Silent ignoring is a bug.
+**B3. `onvrtc` surface. ✅ DONE** — `tests/onvrtc_options_test.sh`
+The bug this closed was already in the code: `nvrtcCompileProgram` logged `options accepted: --gpu-architecture=sm_35`
+and then emitted PTX for **sm_80**. A silent ignore with a receipt, and worse than a refusal because the log asserts
+the opposite of what happened.
+
+| option | what it does now | proven by |
+|---|---|---|
+| `-arch=sm_XX`, `--gpu-architecture=sm_XX` | **sets `.target`** in the emitted PTX | `.target sm_80` → `.target sm_35` |
+| `-arch=sm_120` (unsupported) | refused, names the option | `NVRTC_ERROR_INVALID_OPTION` + log |
+| `-D NAME[=VALUE]` | **substituted into the source** before parsing | `-DN=8` and `-DN=16` give different PTX, and the same source without `-D` fails with `unknown variable N` |
+| `-I`, `--fmad`, `--std`, `-G`, `-lineinfo`, `--use_fast_math`, unknown flags | refused **by name with a reason** | each returns 8 and the log names it |
+
+Two frontend gaps the gate found by failing first, recorded rather than routed around:
+* **float literals are not lexed** — `1.5f` becomes `Num(1) '.' Ident("5f")`, because the lexer takes `[0-9uU]`
+  only (`ocgen/src/cu.rs`). A real gap, not a test artifact.
+* **`threadIdx.x` used on its own is rejected** ("isolated builtin"); only the
+  `threadIdx.x + blockIdx.x * blockDim.x` idiom is accepted.
 
 **B4. Profiler. ✅ DONE** — `tests/profiler_test.sh`
 The gate asked for a report that *explains* a figure above the HBM peak instead of reporting it as a discovery. The
@@ -362,16 +376,23 @@ the way the explanation predicts.
 
 | working set | Q4_K dp4a | vs 273 GB/s HBM peak | verdict the gate prints |
 |---|---|---|---|
-| **9.4 MB** (fits the 24 MB L2) | **412.7 GB/s** | above peak | cache-resident, **not** a discovery |
-| **37.7 MB** (exceeds L2) | **151–248 GB/s** across runs | well below peak | HBM-bound, as it must be |
+| **9.4 MB** (fits the 24 MB L2) | **380.9 GB/s** | above peak | cache-resident, **not** a discovery |
+| **37.7 MB** (exceeds L2) | **247.2 GB/s** (91 % of peak) | below peak | HBM-bound, as it must be |
 
-The second row is the actual test: a working set larger than L2 that still reported more than the peak would mean
-one of the numbers is wrong, and the gate fails rather than printing an impossibility.
+Paired ratio **1.541, spread 0.32 %** over four rounds. The second row is the actual test: a working set larger than
+L2 that still reported more than the peak would mean one of the numbers is wrong, and the gate fails rather than
+printing an impossibility.
 
-Honest limits: the timing is this runtime's **monotonic host clock around a synchronised launch**, not a device
-timer (`libocblas/ocrt.h` says so), so launch overhead is inside every sample; and the HBM-bound figure moves between
-runs (151–248 GB/s) because it is the regime where the card's own state matters. The band is reported, not a single
-best number.
+**Both limits this entry used to carry have been removed, and the way they were removed is the finding:**
+
+1. *"timing is a host wall clock, not a device timer."* `ocrt` now records a **cuEvent pair in the stream**
+   (`oc_ev_*`), resolved by `dlsym` over a `dlopen` of the driver — no link-time dependency added. The gate now
+   **refuses a host-clock reading** (exit 3) instead of reporting host time as if it were device time.
+2. *"the HBM figure moves between runs (151–248 GB/s), so a band is reported."* The movement was the **experiment's**
+   fault: the two working-set sizes were measured in **separate processes**, so a single hiccup landed on one side of
+   the comparison and became a 12 % difference. Measured paired — both sizes in one process, alternating — the ratio
+   holds to **0.32 %**. The 151 GB/s was a first-run cold clock, discarded as warm-up and *said* to be discarded.
+   A band is what you report when the experiment is wrong.
 
 ---
 

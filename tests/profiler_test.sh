@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Gate B4: a bandwidth report that EXPLAINS its own numbers, at two working-set sizes.
+# Gate B4: a bandwidth report that EXPLAINS its own numbers, on a DEVICE clock, with a PAIRED comparison.
 #
-# The claim this gate exists to stop: quoting "412 GB/s" for the Q4_K decode against a 273 GB/s HBM peak as if it
-# were a discovery. The honest explanation is that 9.4 MB fits in the card's 24 MB L2, so the kernel never reaches
-# HBM. This gate does not take that on trust - it MEASURES the same kernel twice, once below the L2 size and once
-# above it, and requires the numbers to behave the way the explanation predicts:
+# Three limits this gate used to carry in its own text, all closed here:
 #
-#   working set < L2   -> a figure ABOVE the HBM peak is expected and is labelled cache-resident
-#   working set > L2   -> the figure must fall BELOW the HBM peak; if it does not, one of the numbers is wrong and
-#                         the gate fails rather than reporting an impossibility
+#  1. "the timing is this runtime's HOST wall clock, not a device timer."  ocrt now records a cuEvent pair in the
+#     stream (libocblas/ocrt.h: oc_ev_*). This gate REFUSES a host-clock reading: if the driver supplies no event
+#     entry points it exits 3 rather than reporting host time as if it were device time.
+#  2. "the HBM-bound figure moves between runs (151-248 GB/s), so a band is reported."  The movement was the
+#     EXPERIMENT's fault, not the card's: the two working-set sizes were measured in separate processes, so a single
+#     hiccup landed on one side of a comparison and became a 12 % difference. Both sizes are now measured in ONE
+#     process, alternating round by round, and the quantity reported is the RATIO between the two regimes.
+#  3. the first round is a warm-up (cold clocks). It is discarded and SAID to be discarded, rather than averaged
+#     into the result and quietly making it worse.
 #
-# That second row is the real test. A single measurement can always be explained away; two points either agree
-# with the L2 story or they do not.
+# The physics the report must survive: cache-resident when the working set fits L2, HBM-bound when it does not, and
+# no figure above the HBM peak in the HBM-bound regime.
 #
-# Exit 3 (never 0) without a GPU or without the bench binary.
+# Exit 3 (never 0) without a GPU, or without the bench binary, or without a device clock.
 set -u
 cd "$(dirname "$0")/.."
 BENCH=${OC_DP4A_BENCH:-/tmp/oc-q4k-build/q4k_dp4a_bench}
@@ -24,48 +27,56 @@ command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { e
 export OC_VENDOR_DRIVER=1
 
 rows=4096
-run() {  # run <nb> -> prints the dp4a GB/s
-    "$BENCH" "$rows" "$1" 2>/dev/null | awk '/dp4a/{for(i=1;i<=NF;i++) if($i=="GB/s") print $(i-1)}' | tail -1
-}
-ws() { python3 -c "print('%.1f' % ($rows*$1*144/1e6))"; }
-
 nb_small=16 ; nb_large=64
-ws_small=$(ws $nb_small); ws_large=$(ws $nb_large)
-g_small=$(run $nb_small); g_large=$(run $nb_large)
-[ -n "$g_small" ] && [ -n "$g_large" ] || { echo "FAIL: the bench produced no bandwidth figure"; exit 1; }
+ws_small=$(python3 -c "print('%.1f' % ($rows*$nb_small*144/1e6))")
+ws_large=$(python3 -c "print('%.1f' % ($rows*$nb_large*144/1e6))")
 
-echo "  Q4_K decode (q8_1 + dp4a), rows=$rows, median of the bench's own iterations"
-printf "    working set %-6s MB  (%s vs L2 %s MB)  ->  %s GB/s\n" "$ws_small" "below" "$L2MB" "$g_small"
-printf "    working set %-6s MB  (%s vs L2 %s MB)  ->  %s GB/s\n" "$ws_large" "above" "$L2MB" "$g_large"
-echo "    HBM datasheet peak: $PEAK GB/s"
+out=$("$BENCH" "$rows" "$nb_small" --pair "$nb_large" 2>/dev/null)
+echo "$out" | grep -q "DEVICE clock" || { echo "SKIP: no device clock (driver has no event entry points)"; exit 3; }
+echo "  Q4_K decode (q8_1 + dp4a), rows=$rows, 5 paired rounds x 10 iterations, device clock"
+echo "$out" | grep "^  pair " | nl -w4 -s'  ' | sed 's/^/  round/'
 
-fail=0
-python3 - "$ws_small" "$L2MB" "$g_small" "$g_large" "$ws_large" "$PEAK" <<'PY' || fail=1
+# round 1 is a warm-up: cold clocks, and it is always the round that disagrees
+echo "$out" | grep "^  pair " | tail -n +2 | awk '{print $2, $4, $7}' > /tmp/oc_prof_pairs.txt
+n=$(wc -l < /tmp/oc_prof_pairs.txt)
+[ "$n" -ge 3 ] || { echo "FAIL: only $n usable paired rounds"; exit 1; }
+
+python3 - "$n" "$ws_small" "$L2MB" "$ws_large" "$PEAK" <<'PY'
 import sys
-ws_s, l2, g_s, g_l, ws_l, peak = (float(x) for x in sys.argv[1:7])
+n, ws_s, l2, ws_l, peak = int(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+rows = [l.split() for l in open('/tmp/oc_prof_pairs.txt') if l.strip()]
+small = sorted(float(r[0]) for r in rows)
+large = sorted(float(r[1]) for r in rows)
+ratio = sorted(float(r[2]) for r in rows)
+med = lambda v: v[len(v) // 2]
+sp = lambda v: 100.0 * (max(v) - min(v)) / max(v)
 ok = True
-if ws_s <= l2:
-    if g_s > peak:
-        print("    PASS  %.1f GB/s at %.1f MB is ABOVE the %.0f GB/s peak, and the working set fits in L2 - "
-              "the figure is cache-resident, not a discovery" % (g_s, ws_s, peak))
-    else:
-        print("    NOTE  small-set figure %.1f GB/s is below peak (%.0f); nothing to explain" % (g_s, peak))
+print("    %d paired rounds after discarding the warm-up" % n)
+print("    working set %-5s MB (fits L2 %s MB)     median %6.1f GB/s  spread %.2f%%" % (ws_s, l2, med(small), sp(small)))
+print("    working set %-5s MB (exceeds L2 %s MB)  median %6.1f GB/s  spread %.2f%%" % (ws_l, l2, med(large), sp(large)))
+print("    ratio per round %s  median %.3f  spread %.2f%%" % (' '.join('%.3f' % r for r in ratio), med(ratio), sp(ratio)))
+if sp(ratio) > 5.0:
+    print("    FAIL  the paired ratio moves %.1f%%: even paired, these are not stable enough to conclude from"
+          % sp(ratio)); ok = False
 else:
-    print("    FAIL  the 'small' working set (%.1f MB) does not fit L2 (%.0f MB); the test is not testing" % (ws_s, l2))
-    ok = False
-if ws_l > l2:
-    if g_l < peak:
-        print("    PASS  %.1f GB/s at %.1f MB, a working set LARGER than L2: below the peak, as an HBM-bound "
-              "kernel must be (%.0f%% of peak)" % (g_l, ws_l, 100.0 * g_l / peak))
-    else:
-        print("    FAIL  %.1f GB/s at %.1f MB with a working set larger than L2 (%.0f MB) claims MORE than the "
-              "%.0f GB/s peak. One of these numbers is wrong." % (g_l, ws_l, l2, peak))
-        ok = False
+    print("    PASS  the paired ratio holds to %.1f%%: the two regimes are distinguishable, not noise" % sp(ratio))
+if ws_s <= l2 and med(small) > peak:
+    print("    PASS  %.1f GB/s at %.1f MB is ABOVE the %.0f GB/s peak while the working set fits L2 - "
+          "cache-resident, NOT a discovery" % (med(small), ws_s, peak))
+elif ws_s <= l2:
+    print("    NOTE  small-set figure %.1f GB/s is below the peak; nothing to explain" % med(small))
 else:
-    print("    FAIL  the 'large' working set (%.1f MB) fits L2, so it cannot test the HBM regime" % ws_l)
-    ok = False
+    print("    FAIL  the 'small' working set does not fit L2, so the test is not testing"); ok = False
+if ws_l > l2 and med(large) < peak:
+    print("    PASS  %.1f GB/s at %.1f MB (larger than L2) is below the peak, as an HBM-bound kernel must be "
+          "(%.0f%% of peak)" % (med(large), ws_l, 100.0 * med(large) / peak))
+elif ws_l > l2:
+    print("    FAIL  %.1f GB/s exceeds the %.0f GB/s peak with a working set larger than L2 - one of these numbers "
+          "is wrong" % (med(large), peak)); ok = False
+else:
+    print("    FAIL  the 'large' working set fits L2, so it cannot test the HBM regime"); ok = False
 sys.exit(0 if ok else 1)
 PY
-
-[ "$fail" = 0 ] && { echo "PASS B4: the report explains its figures by measuring both regimes, and the HBM-bound point obeys the peak"; exit 0; }
-echo "FAIL: the numbers do not support the explanation"; exit 1
+rc=$?
+[ $rc = 0 ] && { echo "PASS B4: explained across two regimes, device clock, paired, warm-up discarded and said so"; exit 0; }
+echo "FAIL B4"; exit 1
