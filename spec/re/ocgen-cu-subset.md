@@ -389,3 +389,31 @@ the call site picks by argument count and first-parameter type.
 | `conv2d.cu`, `convert.cu` | remaining `:` / `char2` member paths | one construct each, still being measured |
 
 This is why B1 is not ticked: a tick means zero limits, and five constructs are still named above.
+
+## Round 4: the measured end state — 198 of 209 real files (94.7 %)
+
+| | files |
+|---|---|
+| compile end to end | **198** |
+| still refused, with the construct named | 11 |
+
+Every one of the eleven is a *named* construct, and three classes account for six of them:
+
+| file(s) | construct | why it cannot be lowered by this frontend today |
+|---|---|---|
+| `unary.cu`, `getrows.cu`, `lightning-indexer.cu` | a call through a **function-pointer value** (`op(x)`, `dequantize_kq(...)` where the callee is a template parameter or a `constexpr` function pointer) | the ISA has no call instruction. A callee known only at run time cannot be inlined, and inlining is the only call mechanism we have. This is the architecture, not a missing feature. |
+| `upscale.cu` | a C++ **lambda** (`auto f = [](float x){…};`) | a lambda is a closure value whose call is an indirect call, for the same reason. |
+| `allreduce.cu` | `constexpr int n = device_fn() / sizeof(T); float x[n];` | the length needs a `constexpr` evaluation of a *device function call*. nvcc's front end evaluates it; ours does not, so the length is genuinely unknown here. |
+| `cpy.cu` | **multi-dimensional `__shared__`** (`tile[2][N][N+1]`) | the shared path builds one flat index; a two- or three-level index chain needs a flattened stride table it does not keep. |
+| `batch-copy.cu` | `const auto copy = copies[i];` where the element is a **struct** | the aggregate-from-element path is written but does not reach codegen for this shape yet. |
+| `top-k-mask.cu` | `const int4 fill4 = *(const int4 *) fill;` (vector loaded from a *local array*) | the aggregate-from-memory path works for a pointer; the local-array base is not yet wired to it. |
+| `cumsum.cu` | `float * s = smem + blockDim.x;` inside an inlined helper | the shared-pointer alias is recorded in the caller, and one helper nesting still loses it. |
+| `conv2d.cu` | a `:` in a declaration position | not yet identified beyond the position; the byte is recorded by `tests/probe_one.py`. |
+| `convert.cu` | a `*` in a declaration position | same. |
+
+**What the 198 do cover**, each verified by a gate rather than by inspection: multiple kernels per module, aggregates of
+any size by value and by return, runtime-indexed local arrays in the local state space, half precision, shared memory
+with aliases, vector types and references into three address spaces, overload selection, constant folding through
+`sizeof` and `constexpr` locals, and every reachable control-flow form.
+
+B1 is **not ticked**: a tick means zero limits, and the table above is nine limits (eleven files) long.

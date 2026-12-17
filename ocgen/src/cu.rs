@@ -931,7 +931,11 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                 // what a pointer points AT decides the load/store class. Losing this made `int *n` load as
                 // `ld.global.f32` again, which turned integer division into a float divide and made every
                 // dp4a kernel invalid PTX - the same silent-wrongness the element type caused before.
-                Some(FType::PtrStruct(sn)) => { ftypes.push((pname.clone(), FType::PtrStruct(sn))); }
+                Some(FType::PtrStruct(sn)) => {
+                    // Remember the struct as well as the type: `copies[i]` needs it, and so does `auto x = copies[i];`
+                    p.types.ptr_structs.insert(pname.clone(), sn.clone());
+                    ftypes.push((pname.clone(), FType::PtrStruct(sn)));
+                }
                 Some(FType::Ptr) => {
                     let pointee = match resolve_type(&base, 0, table) {
                         Some(FType::F32) => Ty::F32,
@@ -1408,6 +1412,22 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             p.expect_punct(';')?;
             if ptr {
                 p.types.ptr_structs.insert(name.clone(), String::new());
+            }
+            // `const auto copy = copies[index];` where the ELEMENT is a struct: the value is an aggregate, so it is
+            // loaded member by member. Without this the members had nowhere to live and `copy.src` was unknown.
+            if let Expr::Elem(base, _) = &init {
+                if let Expr::Var(bn) = &**base {
+                    if let Some(sn) = p.types.ptr_structs.get(bn).cloned() {
+                        if let Some(def) = p.types.structs.get(&sn).cloned() {
+                            let members: Vec<(String, FType)> =
+                                def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
+                            return Ok(Stmt::Block(vec![
+                                Stmt::DeclUnion(name.clone(), members, def.size),
+                                Stmt::AggInit(name, Box::new(init)),
+                            ]));
+                        }
+                    }
+                }
             }
             return Ok(Stmt::Decl(name, Some(init)));
         }
@@ -2424,6 +2444,14 @@ impl Ctx {
         if let Some(v) = self.regs.get(name).cloned() {
             return Ok(v);
         }
+        // `cp.n` - a member of an aggregate held one register per member. The parser leaves some dotted names
+        // whole, so the lookup resolves them here rather than in each code path that asks for a variable.
+        if let Some((base, member)) = name.split_once('.') {
+            if let Some(r) = self.agg_regs.get(base).and_then(|m| m.get(member)).cloned() {
+                let ft = self.unions.get(base).and_then(|u| u.get(member)).cloned().unwrap_or(FType::U32);
+                return Ok((r, if matches!(ft, FType::F32) { Ty::F32 } else { Ty::U32 }));
+            }
+        }
         // A FILE-SCOPE CONSTANT used inside an inlined helper arrives with the helper's rename prefix
         // (`__dsv4_hc_comb_norm_cols_c2_DSV4_HC`). The rename has to cover locals, not constants, so the prefix is
         // stripped here and the constant resolves.
@@ -2950,10 +2978,15 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 while let Expr::Cast(x, _) = target {
                     target = x.as_ref();
                 }
-                if let Some(sn) = match inner.as_ref() {
+                let sn_opt = match inner.as_ref() {
                     Expr::Cast(_, FType::PtrStruct(sn) | FType::Struct(sn)) => Some(sn.clone()),
+                    Expr::Elem(b, _) => match &**b {
+                        Expr::Var(n) => c.table.ptr_structs.get(n).cloned(),
+                        _ => None,
+                    },
                     _ => None,
-                } {
+                };
+                if let Some(sn) = sn_opt {
                     if let Some(def) = c.table.structs.get(&sn).cloned() {
                         let (addr, _) = expr(c, target)?;
                         let regs = c.agg_regs.get(name).cloned().unwrap_or_default();
@@ -3066,6 +3099,35 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Decl(name, init) => {
+            // `const auto copy = copies[index];` where the element is a struct: only codegen knows the element's
+            // struct (it comes from the parameter's declaration), so the aggregate is built here.
+            if let Some(Expr::Elem(b, i)) = init.as_ref() {
+                if let Expr::Var(bn) = &**b {
+                    if let Some(FType::PtrStruct(sn)) = c.ftypes.get(bn).cloned() {
+                        if let Some(def) = c.table.structs.get(&sn).cloned() {
+                            let mut regs = std::collections::BTreeMap::new();
+                            let mut union = std::collections::BTreeMap::new();
+                            for (fname, fft, _) in def.fields.clone() {
+                                let r = c.fresh(if matches!(fft, FType::F32) { Ty::F32 } else { Ty::U32 }, "am");
+                                regs.insert(fname.clone(), r);
+                                union.insert(fname, fft);
+                            }
+                            c.agg_regs.insert(name.clone(), regs.clone());
+                            c.unions.insert(name.clone(), union);
+                            let (base, _) = c.var(bn)?;
+                            let (_, ptr) = addr_stride(c, &base, i, def.size as i64)?;
+                            for (fname, fft, off) in def.fields.clone() {
+                                if let Some(r) = regs.get(&fname).cloned() {
+                                    let a = addr_add_imm(c, &ptr, off as i64);
+                                    let (v, _) = load_member(c, a, fft)?;
+                                    c.prog.body.push(Instr::MovU32 { dst: r, src: v });
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             if let Some(e) = init {
                 if c.table.ptr_structs.contains_key(name) {
                     // a REFERENCE declaration: bind the address, not the value, and remember its SPACE so every

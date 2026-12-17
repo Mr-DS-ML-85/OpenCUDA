@@ -253,6 +253,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `py/oc/__pycache__/__init__.cpython-314.pyc` | (binary) |
 | `py/oc/__pycache__/__main__.cpython-314.pyc` | (binary) |
 | `py/selftest.py` | Emit every Python-authored kernel as .otx, then prove `ocgen` accepts it. |
+| `tests/__pycache__/sass80_write_probe.cpython-314.pyc` | (binary) |
 | `tests/__pycache__/sm80_reserialize.cpython-314.pyc` | (binary) |
 | `tests/abi_gen.py` | Generate an ABI check from libocblas/ocabi.h. |
 | `tests/accdump.otx` | Diagnostic: writes the accumulator tile so a GEMM's partial sums can be compared on the host. Diagnostic kernel: not part of any shipped path, kept fo |
@@ -264,6 +265,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/dropin_test.cu` | Drop-in test: this file is written against NVIDIA's headers and calls the vendor API. It is compiled ONCE, linked against the real -lcublas, and never |
 | `tests/embed_ptx.py` | Embed a PTX file as a NUL-terminated C string that oc_module_load can accept. |
 | `tests/fixtures/aggregate_param.cu` | Two aggregate cases that both used to be wrong, in ONE module (which is itself the multi-kernel feature). |
+| `tests/fixtures/local_array.cu` | A local array indexed at RUNTIME. This used to be refused ("the ISA has no local memory"): the array lived in registers, so only a constant index coul |
 | `tests/fixtures/two_kernels.cu` | *(no header comment)* |
 | `tests/gemm_abdump.otx` | Diagnostic: dumps both A and B tiles after staging, to find a fill that ignores its block offset. Diagnostic kernel: not part of any shipped path, kep |
 | `tests/gemm_acc4.otx` | Diagnostic: four-accumulator variant, kept because it measured slower and was reverted (spec/oc-0022). Diagnostic kernel: not part of any shipped path |
@@ -289,6 +291,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/libocuda_run_test.c` | libocuda EXECUTES: our driver API, a kernel compiled by our compiler, checked against a CPU reference. |
 | `tests/libocuda_test.c` | Proves libocuda answers the measured contract without any NVIDIA library. |
 | `tests/link_ptx.py` | Link several ocgen-emitted PTX files into one module. |
+| `tests/local_array_test.sh` | A local array with a RUNTIME index must live in local memory and be correct on hardware. Expects 30 = 0+1+4+9+16. A register-file array would have to  |
 | `tests/lt_batched_transform_test.c` | Batched cublasLtMatrixTransform: A and C batched, B shared across batches. Previously ANY batch_count > 1 was refused, which is most real framework us |
 | `tests/lt_device_scalar_test.c` | cublasLtMatmul with alpha/beta in DEVICE memory. llama.cpp always passes host scalars, but a framework that keeps its scales on the device got NOT_SUP |
 | `tests/lt_transform_bench.c` | Device vs host transform, on the same data, with the path that actually ran reported rather than assumed. |
@@ -314,6 +317,8 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/q4k_oracle.c` | BLACK-BOX ORACLE ONLY — never shipped, never linked into libocblas. Reads the same block bytes and dequantises them with the reference |
 | `tests/re_manifest.sh` | Enumerate every NVIDIA binary in a tree and record identifying, hashable facts. Tool-grade inventory: size, SHA-256, ELF class/type, section and symbo |
 | `tests/run_cu_ops_test.sh` | .cu frontend GPU test: our ocgen compiles tests/cu_ops.cu (float sub, int reg-reg mul, while, <=) to PTX; our runtime launches it. No nvcc/clang. |
+| `tests/sass80_harvest_store.py` | Name a memory-WRITING instruction by its effect, without synthesising an encoding. |
+| `tests/sass_from_compute_cache.py` | READ SASS FOR OUR OWN KERNELS: the driver's compute cache is a labelled corpus. |
 | `tests/tiledump.otx` | Diagnostic: tile dump for the tiled v2 kernel. Diagnostic kernel: not part of any shipped path, kept for bisecting. |
 | `tests/two_kernels_test.c` | Two kernels in ONE module: does our PTX with two `.entry` blocks load, and can BOTH be launched? |
 | `tests/vadd_capture.otx` | Diagnostic: vadd that writes its inputs as well as its output, so a harness bug can be told from a kernel bug. Diagnostic kernel: not part of any ship |
