@@ -2878,6 +2878,16 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         c.prog.params.push((n.clone(), *t));
         c.regs.insert(n.clone(), (n.clone(), *t));
     }
+    // File-scope constants are values a kernel may use anywhere - including as an assignment target's index or
+    // inside an inlined helper whose body was renamed. Materialising them once at entry (in a preamble that runs
+    // before the body) makes every lookup path agree, instead of only the `Expr::Var` path.
+    let mut const_pre: Vec<(String, String)> = Vec::new();
+    for (n, v) in &table.consts {
+        let r = c.fresh(Ty::U32, "const");
+        c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: *v as u32 });
+        c.regs.insert(n.clone(), (r.clone(), Ty::U32));
+        const_pre.push((n.clone(), r));
+    }
     // Materialise the members of every by-value aggregate parameter into their own registers: the parameter space
     // holds the bytes, and an inlined call needs something bindable.
     let mut pre: Vec<(String, String, String)> = Vec::new();   // (var, member, symbol)
@@ -3022,6 +3032,42 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
         }
         Stmt::Decl(name, init) => {
             if let Some(e) = init {
+                if c.table.ptr_structs.contains_key(name) {
+                    // a REFERENCE declaration: bind the address, not the value, and remember its SPACE so every
+                    // later member access uses the matching load/store (shared, local or global).
+                    let space = {
+                        fn base_var(x: &Expr) -> Option<&str> {
+                            match x {
+                                Expr::Cast(i, _) => base_var(i),
+                                Expr::Index(n, _) => Some(n.as_str()),
+                                Expr::Elem(b, _) => base_var(b),
+                                Expr::Var(n) => Some(n.as_str()),
+                                _ => None,
+                            }
+                        }
+                        base_var(e).map(|n| {
+                            if c.shared_ty.contains_key(n) {
+                                1
+                            } else if c.local_mem.contains_key(n) {
+                                2
+                            } else {
+                                0
+                            }
+                        })
+                    };
+                    let (addr, ty) = addr_of(c, e)?;
+                    c.regs.insert(name.clone(), (addr, ty));
+                    match space {
+                        Some(1) => {
+                            c.shared_ptr_ty.insert(name.clone(), Ty::F32);
+                        }
+                        Some(2) => {
+                            c.local_ptr_ty.insert(name.clone(), Ty::F32);
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
                 if mentions_shared(e, c) {
                     let ty = match e {
                         Expr::Var(n) => c.shared_ty.get(n).copied().unwrap_or(Ty::U32),
@@ -3208,6 +3254,24 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 {
                     // The base is any pointer-VALUED expression, a plain pointer variable included: `*result /= c;`
                     // and `*(float *)p = v;` are the same store once the address is in a register.
+                    // A SHARED pointer is the exception: its register is a 32-bit window offset.
+                    if let Expr::Var(n) = &**base {
+                        if let Some(ty) = c.shared_ptr_ty.get(n).copied() {
+                            let (b32, _) = c.var(n)?;
+                            let (ireg, _) = expr(c, idx)?;
+                            let four = c.fresh(Ty::U32, "four");
+                            c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+                            let off = c.fresh(Ty::U32, "soff");
+                            c.prog.body.push(Instr::MulU32 { a: ireg, b: four, dst: off.clone() });
+                            let ptr = c.fresh(Ty::U32, "sptr");
+                            c.prog.body.push(Instr::AddU32 { a: b32, b: off, dst: ptr.clone() });
+                            match ty {
+                                Ty::F32 => c.prog.body.push(Instr::StShared { ptr, val }),
+                                _ => c.prog.body.push(Instr::StSharedU32 { ptr, val }),
+                            }
+                            return Ok(());
+                        }
+                    }
                     let (addr, _) = expr(c, base)?;
                     let (_, ptr) = addr_stride(c, &addr, idx, 4)?;
                     let (v, vt) = expr(c, rhs)?;
@@ -3221,13 +3285,36 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             // `v.x = expr;` writes one register of a vector local.
             if let Expr::VecComp(name, k) = lhs {
-                return match c.vec4_locals.get(name).cloned() {
-                    Some(regs) => {
-                        c.prog.body.push(Instr::MovF32 { dst: regs[*k].clone(), src: val });
-                        Ok(())
-                    }
-                    None => Err(format!("`{name}` is not a float4 value")),
+                if let Some(regs) = c.vec4_locals.get(name).cloned() {
+                    c.prog.body.push(Instr::MovF32 { dst: regs[*k].clone(), src: val });
+                    return Ok(());
+                }
+                // a pointer/reference to a vector: the member is a store at its offset
+                let sn = match c.ftypes.get(name).cloned() {
+                    Some(FType::PtrStruct(sn)) if !sn.is_empty() => Some(sn),
+                    _ => c.table.ptr_structs.get(name).cloned().filter(|s| !s.is_empty()),
                 };
+                if let Some(sn) = sn {
+                    if let Some(def) = c.table.structs.get(&sn).cloned() {
+                        if let Some((_, fft, off)) = def.fields.get(*k).cloned() {
+                            let (base, _) = c.var(name)?;
+                            let addr = addr_add_imm(c, &base, off as i64);
+                            if c.local_ptr_ty.contains_key(name) {
+                                c.prog.body.push(Instr::StLocal { ptr: addr, val, f32: matches!(fft, FType::F32) });
+                                return Ok(());
+                            }
+                            if c.shared_ptr_ty.contains_key(name) {
+                                match fft {
+                                    FType::F32 => c.prog.body.push(Instr::StShared { ptr: addr, val }),
+                                    _ => c.prog.body.push(Instr::StSharedU32 { ptr: addr, val }),
+                                }
+                                return Ok(());
+                            }
+                            return store_member(c, addr, val, fft).map(|_| ());
+                        }
+                    }
+                }
+                return Err(format!("`{name}` is not a float4 value"));
             }
             match lhs {
                 Expr::Index(name, idx) => {
@@ -3517,6 +3604,47 @@ fn addr_add_imm(c: &mut Ctx, base: &str, off: i64) -> String {
     let d = c.fresh(Ty::U64, "aptr");
     c.prog.body.push(Instr::AddPtr { base: base.to_string(), off: o, dst: d.clone() });
     d
+}
+
+/// The ADDRESS of an lvalue. A C++ reference is bound to an address, so `float4 & s = (float4 &)(state[j]);`
+/// must keep the address of `state[j]` - evaluating the right-hand side as a value loaded it instead, and the
+/// kernel then added an f32 register to a 64-bit pointer (`add.s64 %rd2, %f4`), which the JIT rejects.
+fn addr_of(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
+    match e {
+        Expr::Cast(inner, _) => addr_of(c, inner),
+        Expr::Index(n, idx) if c.shared_ty.contains_key(n) && !c.regs.contains_key(n) => {
+            let p32 = shared_addr(c, n, idx)?;
+            c.shared_ptr_ty.insert(n.clone(), c.shared_ty.get(n).copied().unwrap_or(Ty::F32));
+            Ok((p32, Ty::U32))
+        }
+        Expr::Index(n, idx) if c.local_mem.contains_key(n) => {
+            let et = c.local_mem.get(n).map(|(t, _)| *t).unwrap_or(Ty::F32);
+            let base = c.fresh(Ty::U64, "laddr");
+            c.prog.body.push(Instr::LocalAddr { dst: base.clone(), name: n.clone() });
+            let esz = if et == Ty::U64 { 8 } else { 4 };
+            let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+            Ok((ptr, Ty::U64))
+        }
+        Expr::Index(n, idx) => {
+            let (base, _) = c.var(n)?;
+            let esz = match c.elem.get(n).copied() {
+                Some(Ty::U64) => 8,
+                _ => 4,
+            };
+            let (_, ptr) = addr_stride(c, &base, idx, esz)?;
+            Ok((ptr, Ty::U64))
+        }
+        Expr::Var(n) if c.local_mem.contains_key(n) && !c.regs.contains_key(n) => {
+            let d = c.fresh(Ty::U64, "laddr");
+            c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: n.clone() });
+            Ok((d, Ty::U64))
+        }
+        Expr::Var(n) => {
+            let (r, t) = c.var(n)?;
+            Ok((r, t))
+        }
+        other => expr(c, other),
+    }
 }
 
 /// Store one member of the given type at an address.
@@ -3982,6 +4110,37 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     .cloned()
                     .ok_or(format!("`{sn}` has no member {k}"))?;
                 let addr = addr_add_imm(c, &base, off as i64);
+                if c.local_ptr_ty.contains_key(name) {
+                    let (r, t) = match fft {
+                        FType::F32 => {
+                            let r = c.fresh(Ty::F32, "lv");
+                            c.prog.body.push(Instr::LdLocal { ptr: addr, dst: r.clone(), f32: true });
+                            (r, Ty::F32)
+                        }
+                        _ => {
+                            let r = c.fresh(Ty::U32, "lv");
+                            c.prog.body.push(Instr::LdLocal { ptr: addr, dst: r.clone(), f32: false });
+                            (r, Ty::U32)
+                        }
+                    };
+                    return Ok((r, t));
+                }
+                // a SHARED address is a 32-bit window offset: load it from the shared space
+                if c.shared_ptr_ty.contains_key(name) {
+                    let (r, t) = match fft {
+                        FType::F32 => {
+                            let r = c.fresh(Ty::F32, "sv");
+                            c.prog.body.push(Instr::LdShared { ptr: addr, dst: r.clone() });
+                            (r, Ty::F32)
+                        }
+                        _ => {
+                            let r = c.fresh(Ty::U32, "sv");
+                            c.prog.body.push(Instr::LdSharedU32 { ptr: addr, dst: r.clone() });
+                            (r, Ty::U32)
+                        }
+                    };
+                    return Ok((r, t));
+                }
                 let (r, t) = load_member(c, addr, fft)?;
                 Ok((r, t))
             }
@@ -4015,6 +4174,12 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                         addr(c, base.as_str(), idx)?.1
                     }
                     Expr::Var(n) => c.var(n)?.0,
+                    // `atomicAdd((int *) dst, n)` - a cast is the address, and its type is the element type.
+                    Expr::Cast(inner, _) => expr(c, inner)?.0,
+                    Expr::Elem(b, i) => {
+                        let (base, _) = expr(c, b)?;
+                        addr_stride(c, &base, i, 4)?.1
+                    }
                     other => return Err(format!("{name} needs a pointer element, not {other:?}")),
                 });
                 for a in &args[1..] {
