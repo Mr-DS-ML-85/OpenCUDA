@@ -58,6 +58,11 @@ from L2. The reported number is the paired one, since that is the condition a re
 * **"412 GB/s beats the 273 GB/s peak, so our kernel exceeds the memory system."** No: 412 GB/s was L2-resident and
   *effortlessly* so; the same kernel at an HBM-sized working set runs at 91 % of the peak. The first figure measures
   the cache, not the memory system.
+* **"Max-minus-min measures stability."** It does not, and this gate learned it the hard way: across six runs of the
+  *same* paired ratio, max−min was 0.5 %, 2 %, 4.5 %, 9.6 %, 14 % and 19 % while the median absolute deviation stayed
+  inside **0.13–1.07 %**. Max−min is the distance between the luckiest and unluckiest single samples; a gate that
+  asserts on it fails for reasons that have nothing to do with the kernel. The gate now asserts on **MAD ≤ 2 %**
+  (just above the worst measured) and reports max−min without asserting on it.
 * **"The measurement is noisy, so report a range."** It was not noisy; the comparison was unpaired. This is the
   general lesson: instability in a measurement is a hypothesis about the method first, and about the machine second.
 

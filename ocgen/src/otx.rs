@@ -86,6 +86,12 @@ pub enum Instr {
     StGlobal4 { ptr: String, val: [String; 4] },   // 128-bit global store
     StShared4 { ptr: String, val: [String; 4] },   // 128-bit shared store
     StShared { ptr: String, val: String },
+    /// Shared-memory word access in the integer class. The float forms existed; these are the integer twins, added
+    /// so `__shared__ int` is not a documented gap in a language that accepts `int`.
+    LdSharedU32 { ptr: String, dst: String },
+    StSharedU32 { ptr: String, val: String },
+    /// `atom.global.add.u32` - the first atomic op in this ISA. Returns the OLD value, as PTX does.
+    AtomGlobalAddU32 { ptr: String, val: String, dst: String },
     BarSync,
     CmpGe { a: String, b: String, p: String },
     BranchIf { p: String, label: String },
@@ -299,6 +305,12 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 need(1)?;
                 Instr::ShAddr { dst: dst(&rhs)?, name: args[0].clone() }
             }
+            "atom.global.add.u32" => {
+                need(2)?;
+                Instr::AtomGlobalAddU32 { ptr: args[0].clone(), val: args[1].clone(), dst: dst(&rhs)? }
+            }
+            "ld.shared.u32" => { need(1)?; Instr::LdSharedU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
+            "st.shared.u32" => { need(2)?; Instr::StSharedU32 { ptr: args[0].clone(), val: args[1].clone() } }
             "ld.shared" => {
                 need(1)?;
                 Instr::LdShared { ptr: args[0].clone(), dst: dst(&rhs)? }
@@ -602,7 +614,10 @@ pub fn to_ptx(p: &Program) -> String {
                 s.push_str(&format!("\tmov.u32\t{}, %tid.y;\n", r(dst)));
             }
             Instr::ShAddr { dst, name } => {
-                s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), name));
+                // A shared address is a 32-bit offset within the block's window. The first version of this emitted
+                // `mov.u64 %r, s;` - a 64-bit move into a .b32 register - and the JIT rejected the whole module with
+                // 218 INVALID_PTX. The instruction is right; the width was wrong.
+                s.push_str(&format!("\tmov.u32\t{}, {};\n", r(dst), name));
             }
             Instr::LdGlobal4 { ptr, dst } => {
                 s.push_str(&format!("\tld.global.v4.f32\t{{{}, {}, {}, {}}}, [{}];\n",
@@ -625,6 +640,17 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::StShared { ptr, val } => {
                 s.push_str(&format!("\tst.shared.f32\t[{}], {};\n", r(ptr), r(val)));
+            }
+            Instr::LdSharedU32 { ptr, dst } => {
+                s.push_str(&format!("\tld.shared.u32\t{}, [{}];\n", r(dst), r(ptr)));
+            }
+            Instr::StSharedU32 { ptr, val } => {
+                s.push_str(&format!("\tst.shared.u32\t[{}], {};\n", r(ptr), r(val)));
+            }
+            Instr::AtomGlobalAddU32 { ptr, val, dst } => {
+                // The destination receives the OLD value: PTX atom semantics. A caller that ignores it is fine; one
+                // that expects the new value would be silently wrong, so it is documented here and in the spec.
+                s.push_str(&format!("\tatom.global.add.u32\t{}, [{}], {};\n", r(dst), r(ptr), r(val)));
             }
             Instr::BarSync => s.push_str("\tbar.sync\t0;\n"),
             Instr::ZeroF32 { dst } => {
@@ -1027,6 +1053,9 @@ pub fn to_otx(p: &Program) -> String {
             Instr::LdShared4 { ptr, dst } => format!("ld.shared.v4 {} -> {}, {}, {}, {}", ptr, dst[0], dst[1], dst[2], dst[3]),
             Instr::StShared4 { ptr, val } => format!("st.shared.v4 {}, {}, {}, {}, {}", ptr, val[0], val[1], val[2], val[3]),
             Instr::StShared { ptr, val } => format!("st.shared {}, {}", ptr, val),
+            Instr::LdSharedU32 { ptr, dst } => format!("ld.shared.u32 {} -> {}", ptr, dst),
+            Instr::StSharedU32 { ptr, val } => format!("st.shared.u32 {}, {}", ptr, val),
+            Instr::AtomGlobalAddU32 { ptr, val, dst } => format!("atom.global.add.u32 [{}, {}] -> {}", ptr, val, dst),
             Instr::BarSync => "bar.sync".to_string(),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),

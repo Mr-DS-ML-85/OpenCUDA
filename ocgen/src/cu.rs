@@ -22,7 +22,7 @@
 //! A *correct, honest* subset that covers elementwise and tiled kernels is worth
 //! more than an over-broad parser that silently miscompiles.
 
-use crate::otx::{Instr, Program, Ty};
+use crate::otx::{Instr, Program, SharedDecl, Ty};
 
 #[derive(Debug)]
 pub struct CuError {
@@ -156,6 +156,12 @@ enum Expr {
 enum Stmt {
     /// `__syncthreads();` - a real barrier in the IR, not a comment.
     Barrier,
+    /// A call executed for its side effects, result discarded: `atomicAdd(n, 1);`.
+    ExprStmt(Expr),
+    /// `float4 v = a4[i];` - four f32 registers.
+    DeclVec4(String, Expr),
+    /// `__shared__ float s[N];` - a shared-memory array, declared in the module rather than allocated per thread.
+    SharedDecl { name: String, ty: Ty, count: u32 },
     Decl(String, Option<Expr>),
     Assign(Expr, Expr),
     If(Expr, Box<Stmt>),
@@ -168,6 +174,9 @@ enum Stmt {
 struct Fn {
     name: String,
     params: Vec<(String, Ty)>,
+    /// Pointer parameters whose element type is `float4`. Kept apart from `elem` because a vector is not one
+    /// register: it widens to four, and pretending a single Ty covers both is how a silent miscompile starts.
+    vec4: Vec<String>,
     /// Element type behind each pointer parameter. It used to be dropped here, which is why `int *a` loaded as
     /// `ld.global.f32`: the load class was chosen by the register, not by the source's element type.
     elem: Vec<(String, Ty)>, // pointers are Ty::U64
@@ -239,6 +248,7 @@ fn parse(src: &str) -> Result<Fn, CuError> {
 
     let mut params = Vec::new();
     let mut elem: Vec<(String, Ty)> = Vec::new();
+    let mut vec4: Vec<String> = Vec::new();
     if p.peek() != &Tok::Punct(')') {
         loop {
             // collect type tokens until the identifier
@@ -251,7 +261,7 @@ fn parse(src: &str) -> Result<Fn, CuError> {
                         is_const = true;
                         p.i += 1;
                     }
-                    Tok::Ident(s) if s == "float" || s == "int" || s == "unsigned" || s == "void" => {
+                    Tok::Ident(s) if s == "float" || s == "int" || s == "unsigned" || s == "void" || s == "float4" => {
                         base = s;
                         p.i += 1;
                     }
@@ -267,6 +277,10 @@ fn parse(src: &str) -> Result<Fn, CuError> {
             let ty = match (base.as_str(), ptr) {
                 ("float", 0) => Ty::F32,
                 ("int", 0) | ("unsigned", 0) => Ty::U32,
+                ("float4", 1) => {
+                    vec4.push(pname.clone());
+                    Ty::U64
+                }
                 (_, 1) => {
                     elem.push((pname.clone(), if base == "float" { Ty::F32 } else { Ty::U32 }));
                     Ty::U64
@@ -287,7 +301,7 @@ fn parse(src: &str) -> Result<Fn, CuError> {
         body.push(parse_stmt(&mut p)?);
     }
     p.expect_punct('}')?;
-    Ok(Fn { name, params, elem, body })
+    Ok(Fn { name, params, elem, vec4, body })
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
@@ -385,10 +399,27 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             ("typedef", "`typedef` is not in this subset"),
             ("union", "`union` is not in this subset"),
             ("__shared__", "`__shared__` memory is not in this subset"),
-            ("atomicAdd", "atomics are not in this subset"),
             ("static", "`static` storage is not in this subset"),
             ("extern", "`extern` declarations are not in this subset"),
         ];
+        if s == "__shared__" {
+            p.i += 1;
+            let base = p.expect_ident()?;                       // float | int | unsigned
+            let ty = match base.as_str() {
+                "float" => Ty::F32,
+                "int" | "unsigned" => Ty::U32,
+                other => return err(p.pos(), format!("unsupported in this subset: `__shared__ {other}`")),
+            };
+            let name = p.expect_ident()?;
+            p.expect_punct('[')?;
+            let count = match parse_expr(p)? {
+                Expr::Num(n) if n > 0 && n <= 48 * 1024 => n as u32,
+                _ => return err(p.pos(), "a __shared__ array needs a positive literal length"),
+            };
+            p.expect_punct(']')?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::SharedDecl { name, ty, count });
+        }
         if s == "__syncthreads" {
             p.i += 1;
             p.expect_punct('(')?;
@@ -398,6 +429,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         if let Some((_, why)) = REFUSED_STMT.iter().find(|(k, _)| *k == s) {
             return err(p.pos(), format!("unsupported in this subset: `{s}` - {why}"));
+        }
+        // declaration: `float4 v = a4[i];` - the vector form is separate because it is four registers, not one.
+        if s == "float4" {
+            p.i += 1;
+            let var = p.expect_ident()?;
+            p.expect_punct('=')?;
+            let init = parse_expr(p)?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::DeclVec4(var, init));
         }
         // declaration: `int x = ...;` or `float y = ...;`
         if s == "int" || s == "unsigned" || s == "float" {
@@ -414,6 +454,12 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
     // was `expected '=', found Punct(';')`, which names neither the intrinsic nor the rule.
     if let Expr::Call(name, _) = &lhs {
         if p.peek() != &Tok::Punct('=') {
+            // A call with side effects as a statement: `atomicAdd(n, 1);`. Supported for the intrinsics that have
+            // effects (the result is discarded), and refused BY NAME for anything else.
+            if name == "atomicAdd" {
+                p.expect_punct(';')?;
+                return Ok(Stmt::ExprStmt(lhs));
+            }
             return err(p.pos(), format!("unsupported in this subset: the intrinsic `{name}` (used as a statement)"));
         }
     }
@@ -570,6 +616,12 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
 struct Ctx {
     prog: Program,
     elem: std::collections::BTreeMap<String, Ty>,
+    /// `__shared__` arrays: name -> element type. The address model is `shaddr` + `index*4`, in the shared state
+    /// space, which is what the ISA expresses and what the PTX emitter already had.
+    shared_ty: std::collections::BTreeMap<String, Ty>,
+    /// `float4 *` parameters, and `float4` locals (name -> the four f32 registers it occupies).
+    vec4_ptrs: std::collections::BTreeSet<String>,
+    vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
     nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
@@ -622,6 +674,9 @@ fn lower(f: &Fn) -> Result<Program, String> {
         },
         regs: Default::default(),
         elem: f.elem.iter().cloned().collect(),
+        shared_ty: Default::default(),
+        vec4_ptrs: f.vec4.iter().cloned().collect(),
+        vec4_locals: Default::default(),
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
@@ -645,6 +700,32 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             Ok(())
         }
+        // `float4 v = a4[i];` -> four registers, one 128-bit load.
+        Stmt::ExprStmt(e) => {
+            let _ = expr(c, e)?;      // evaluated for the side effect; the old-value result is dropped
+            Ok(())
+        }
+        Stmt::DeclVec4(name, init) => {
+            let regs = [
+                c.fresh(Ty::F32, "v4"), c.fresh(Ty::F32, "v4"),
+                c.fresh(Ty::F32, "v4"), c.fresh(Ty::F32, "v4"),
+            ];
+            match init {
+                Expr::Index(src, idx) if c.vec4_ptrs.contains(src.as_str()) => {
+                    let (base, _) = c.var(src)?;
+                    let (_, ptr) = addr_stride(c, &base, idx, 16)?;
+                    c.prog.body.push(Instr::LdGlobal4 { ptr, dst: regs.clone() });
+                }
+                _ => return Err("float4 can only be initialised from a `float4 *` element".into()),
+            }
+            c.vec4_locals.insert(name.clone(), regs);
+            Ok(())
+        }
+        Stmt::SharedDecl { name, ty, count } => {
+            c.prog.shared.push(SharedDecl { name: name.clone(), bytes: *count * 4 });
+            c.shared_ty.insert(name.clone(), *ty);
+            Ok(())
+        }
         Stmt::Barrier => {
             c.prog.body.push(Instr::BarSync);
             Ok(())
@@ -665,9 +746,43 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             Ok(())
         }
         Stmt::Assign(lhs, rhs) => {
+            // A float4 TARGET is handled before the right-hand side is evaluated: a vector value has no
+            // single register, so `expr(rhs)` cannot produce it. The first version of this put the vector
+            // case inside the match below, which runs after the evaluation, and `var = v;` failed with
+            // "unknown variable v" - the local was never a scalar to begin with.
+            if let Expr::Index(dst_name, dst_idx) = lhs {
+                if c.vec4_ptrs.contains(dst_name.as_str()) {
+                    let (dbase, _) = c.var(dst_name)?;
+                    let (_, dptr) = addr_stride(c, &dbase, dst_idx, 16)?;
+                    match rhs {
+                        Expr::Var(v) => match c.vec4_locals.get(v).cloned() {
+                            Some(regs) => { c.prog.body.push(Instr::StGlobal4 { ptr: dptr, val: regs }); return Ok(()); }
+                            None => return Err(format!("`{v}` is not a float4 value")),
+                        },
+                        Expr::Index(src, idx) if c.vec4_ptrs.contains(src.as_str()) => {
+                            let (sbase, _) = c.var(src)?;
+                            let (_, sptr) = addr_stride(c, &sbase, idx, 16)?;
+                            let tmp = [c.fresh(Ty::F32, "t4"), c.fresh(Ty::F32, "t4"),
+                                       c.fresh(Ty::F32, "t4"), c.fresh(Ty::F32, "t4")];
+                            c.prog.body.push(Instr::LdGlobal4 { ptr: sptr, dst: tmp.clone() });
+                            c.prog.body.push(Instr::StGlobal4 { ptr: dptr, val: tmp });
+                            return Ok(());
+                        }
+                        _ => return Err("a float4 element can be assigned from a float4 value only".into()),
+                    }
+                }
+            }
             let (val, _) = expr(c, rhs)?;
             match lhs {
                 Expr::Index(name, idx) => {
+                    if let Some(ty) = c.shared_ty.get(name).copied() {
+                        let ptr = shared_addr(c, name, idx)?;
+                        match ty {
+                            Ty::U32 => c.prog.body.push(Instr::StSharedU32 { ptr, val }),
+                            _ => c.prog.body.push(Instr::StShared { ptr, val }),
+                        }
+                        return Ok(());
+                    }
                     let (base, _) = c.var(name)?;
                     let (off, ptr) = addr(c, &base, idx)?;
                     match c.elem.get(name).copied() {
@@ -732,10 +847,31 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
     }
 }
 
+/// Address of `name[i]` in the SHARED state space: `shaddr name` then `i*4` then add. Both parts are 32-bit, unlike
+/// the global path which widens to 64 - shared addresses are offsets within the block's window.
+fn shared_addr(c: &mut Ctx, name: &str, idx: &Expr) -> Result<String, String> {
+    let (ireg, _) = expr(c, idx)?;
+    let four = c.fresh(Ty::U32, "four");
+    c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+    let off = c.fresh(Ty::U32, "soff");
+    c.prog.body.push(Instr::MulU32 { a: ireg, b: four, dst: off.clone() });
+    let addr = c.fresh(Ty::U32, "saddr");
+    c.prog.body.push(Instr::ShAddr { dst: addr.clone(), name: name.to_string() });
+    let ptr = c.fresh(Ty::U32, "sptr");
+    c.prog.body.push(Instr::AddU32 { a: addr, b: off, dst: ptr.clone() });
+    Ok(ptr)
+}
+
 fn addr(c: &mut Ctx, base: &str, idx: &Expr) -> Result<(String, String), String> {
+    addr_stride(c, base, idx, 4)
+}
+
+/// Element stride is a parameter because a `float4` element is 16 bytes wide. Scaling it by 4 - the scalar stride -
+/// would read overlapping quarters of the array instead of consecutive vectors: a wrong answer, not a crash.
+fn addr_stride(c: &mut Ctx, base: &str, idx: &Expr, stride: i64) -> Result<(String, String), String> {
     let (ireg, _) = expr(c, idx)?;
     let off = c.fresh(Ty::U64, "off");
-    c.prog.body.push(Instr::MulWide { src: ireg, imm: 4, dst: off.clone() });
+    c.prog.body.push(Instr::MulWide { src: ireg, imm: stride, dst: off.clone() });
     let ptr = c.fresh(Ty::U64, "p");
     c.prog.body.push(Instr::AddPtr { base: base.to_string(), off: off.clone(), dst: ptr.clone() });
     Ok((off, ptr))
@@ -766,6 +902,26 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let (acc, _) = expr(c, &args[2])?;
                 let dst = c.fresh(Ty::U32, "dp4a");
                 c.prog.body.push(Instr::Dp4a { a, b, acc, dst: dst.clone() });
+                Ok((dst, Ty::U32))
+            }
+            // atomicAdd(ptr[i], v) -> AtomGlobalAddU32. The first argument must be an addressable element: an
+            // index into a pointer parameter, or the pointer itself.
+            "atomicAdd" => {
+                if !matches!(args.len(), 2) {
+                    return Err("atomicAdd takes two arguments (address, value)".into());
+                }
+                let ptr = match &args[0] {
+                    Expr::Index(name, idx) => {
+                        let (base, _) = c.var(name)?;
+                        let (_, p) = addr(c, base.as_str(), idx)?;
+                        p
+                    }
+                    Expr::Var(name) => c.var(name)?.0,
+                    other => return Err(format!("atomicAdd needs a pointer element, not {other:?}")),
+                };
+                let (val, _) = expr(c, &args[1])?;
+                let dst = c.fresh(Ty::U32, "old");
+                c.prog.body.push(Instr::AtomGlobalAddU32 { ptr, val, dst: dst.clone() });
                 Ok((dst, Ty::U32))
             }
             // __shfl_down_sync(mask, var, delta) -> ShflDown. The mask is accepted and ignored: this card's warp is
@@ -809,6 +965,24 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             ))
         }
         Expr::Index(name, idx) => {
+            // A `__shared__` array is not a variable in the register file: it has no base pointer in c.regs, and
+            // its address comes from the shared window instead. Checking here is what keeps the two state spaces
+            // from being confused - a global base would otherwise be added to a shared offset.
+            if let Some(ty) = c.shared_ty.get(name).copied() {
+                let ptr = shared_addr(c, name, idx)?;
+                return match ty {
+                    Ty::U32 => {
+                        let r = c.fresh(Ty::U32, "sv");
+                        c.prog.body.push(Instr::LdSharedU32 { ptr, dst: r.clone() });
+                        Ok((r, Ty::U32))
+                    }
+                    _ => {
+                        let r = c.fresh(Ty::F32, "sv");
+                        c.prog.body.push(Instr::LdShared { ptr, dst: r.clone() });
+                        Ok((r, Ty::F32))
+                    }
+                };
+            }
             let (base, _) = c.var(name)?;
             let (_, ptr) = addr(c, &base, idx)?;
             // The ELEMENT type decides the load class. `int *a` must load as ld.global.u32 into a .b32 register;
@@ -892,8 +1066,92 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
     }
 }
 
+/// Templates, as macros - deliberately the narrowest form that is still a real capability.
+///
+/// `template <typename T>` is stripped and `T` is substituted with `float` throughout the rest of the source, so a
+/// templated kernel compiles as its float instantiation. Everything else about templates is refused BY NAME:
+/// more than one parameter, a non-type parameter (`template <int N>`), and a template that is not `typename`.
+/// A caller wanting another instantiation compiles the source with `-DT=...` instead, which is a separate,
+/// already-tested path.
+///
+/// The reason this is textual rather than a real instantiation: this frontend has no type variables - `Ty` is
+/// resolved while parsing - so there is nothing for a type parameter to bind to. Saying that plainly is better than
+/// pretending to a generality the parser cannot represent.
+fn expand_templates(src: &str) -> Result<String, CuError> {
+    let mut out = String::with_capacity(src.len());
+    let bytes: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut subst: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        let at_word = |i: usize| -> String {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_alphanumeric() || bytes[j] == '_') {
+                j += 1;
+            }
+            bytes[i..j].iter().collect()
+        };
+        if bytes[i].is_alphabetic() || bytes[i] == '_' {
+            let w = at_word(i);
+            if w == "template" {
+                let mut j = i + w.len();
+                while j < bytes.len() && bytes[j].is_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() || bytes[j] != '<' {
+                    return Err(CuError { pos: i, msg: "`template` without a parameter list".into() });
+                }
+                let close = bytes[j..].iter().position(|c| *c == '>').map(|k| j + k);
+                let close = match close {
+                    Some(c) => c,
+                    None => return Err(CuError { pos: j, msg: "unterminated template parameter list".into() }),
+                };
+                let inner: String = bytes[j + 1..close].iter().collect();
+                if inner.contains(',') {
+                    return Err(CuError { pos: j, msg: "unsupported in this subset: a template with more than one parameter".into() });
+                }
+                let inner = inner.trim();
+                let name = match inner.strip_prefix("typename").map(|r| r.trim()) {
+                    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_') => n.to_string(),
+                    _ => return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{inner}` (only `typename X` is accepted)") }),
+                };
+                subst.push(name);
+                i = close + 1;
+                continue;
+            }
+            i += w.len();
+            out.push_str(&w);
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // substitute the remembered type parameters, as whole words, after the headers are removed
+    for name in subst {
+        let mut res = String::with_capacity(out.len());
+        let b: Vec<char> = out.chars().collect();
+        let mut k = 0;
+        while k < b.len() {
+            if b[k].is_alphabetic() || b[k] == '_' {
+                let mut j = k;
+                while j < b.len() && (b[j].is_alphanumeric() || b[j] == '_') {
+                    j += 1;
+                }
+                let w: String = b[k..j].iter().collect();
+                res.push_str(if w == name { "float" } else { &w });
+                k = j;
+            } else {
+                res.push(b[k]);
+                k += 1;
+            }
+        }
+        out = res;
+    }
+    Ok(out)
+}
+
 pub fn compile(src: &str) -> Result<Program, String> {
-    let f = parse(src).map_err(|e| e.to_string())?;
+    let expanded = expand_templates(src).map_err(|e| e.to_string())?;
+    let f = parse(&expanded).map_err(|e| e.to_string())?;
     lower(&f)
 }
 

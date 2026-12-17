@@ -246,6 +246,8 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/bench_wide.c` | Timing for oc_gemm_wide vs oc_gemm_v2 on the same driver path. include <stdio.h> |
 | `tests/cu_ops.cu` | Exercises the .cu frontend additions: float subtraction, register-register integer multiply, `while` with a `<=` condition, and float reassignment. |
 | `tests/cu_ops_test.c` | GPU test for tests/cu_ops.cu, compiled by our ocgen. usage: cu_ops_test <cu_ops.ptx> |
+| `tests/cu_subset_test.c` | B1 gate: the CUDA C subset is DECLARED and ENFORCED, not "whatever happens to work". |
+| `tests/cu_subset_test.sh` | Gate B1: the CUDA C subset ocgen accepts is declared and enforced in both directions. |
 | `tests/cubin_write.c` | cubin_write — otxas stage 1. Emits a loadable cubin from encoded instruction words. Every byte here is either encoded by ocgen/src/sass.rs or measured |
 | `tests/dropin_test.cu` | Drop-in test: this file is written against NVIDIA's headers and calls the vendor API. It is compiled ONCE, linked against the real -lcublas, and never |
 | `tests/embed_ptx.py` | Embed a PTX file as a NUL-terminated C string that oc_module_load can accept. |
@@ -269,6 +271,8 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/gen_gemm_wide_edge_v4_otx.py` | oc_gemm_wide_edge - the 64x64 tile with 8x8 accumulators, for ANY m, n and k. |
 | `tests/gen_gemm_wide_otx.py` | oc_gemm_wide - 64x64 tile, 8x8 accumulators per thread, 64 threads (spec/oc-0022). |
 | `tests/gen_q4k_otx_nored.py` | oc_q4k_matvec_otx - the Q4_K x q8_1 matvec in our own ISA, so the decode path needs no nvcc. |
+| `tests/intrinsics_test.c` | B1 gate, second half: the intrinsics this subset accepts must RUN and MATCH a CPU reference. |
+| `tests/intrinsics_test.sh` | Gate B1 (runtime half): the intrinsics this subset accepts must RUN on hardware and match a CPU reference. Compiling is not the claim; a lowering that |
 | `tests/libocuda_gemm_test.c` | A REAL GEMM THROUGH OUR DRIVER API. |
 | `tests/libocuda_run_test.c` | libocuda EXECUTES: our driver API, a kernel compiled by our compiler, checked against a CPU reference. |
 | `tests/libocuda_test.c` | Proves libocuda answers the measured contract without any NVIDIA library. |

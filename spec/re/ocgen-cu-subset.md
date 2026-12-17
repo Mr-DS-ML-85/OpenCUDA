@@ -35,13 +35,17 @@ This is the pattern the project uses everywhere: a claim is worth what its failu
 | blocks | `{ ... }` |
 | literals | integers (`[0-9]`, `u`/`U` suffix), **floats with fraction, exponent and `f`/`F` suffix** |
 | barrier | `__syncthreads();` → `bar.sync 0` |
+| shared memory | `__shared__ float s[N];`, `__shared__ int t[N];` → `.shared` + `ld.shared.f32/u32` |
+| vectors | `float4 *`, `float4 v = a[i];`, `c[i] = v;` → `ld.global.v4.f32` / `st.global.v4.f32`, **16-byte stride** |
+| atomics | `atomicAdd(ptr, v)` → `atom.global.add.u32` (a call as a statement is supported for atomicAdd) |
+| templates | `template <typename T>` — T substituted as `float`; other forms refused by name |
 | intrinsics | `__dp4a(a,b,c)` → `dp4a`, `__shfl_down_sync(mask,v,delta)` → `shfl.sync.down.b32` |
 | kernel idiom | `threadIdx.x + blockIdx.x * blockDim.x` as one composite expression |
 
 ## What it refuses, and why the refusal is explicit
 
 `else`, `switch`, `do/while`, `break`, `continue`, `goto`, `struct`, `union`, `typedef`, `static`, `extern`,
-`__shared__` (not yet), atomics, any intrinsic not listed above (`__ballot_sync`, …), casts `(float)x`, division `/`, modulo `%`, bitwise `& | ^`, shifts
+any intrinsic not listed above (`__ballot_sync`, …), templates with more than one parameter or a non-type parameter, casts `(float)x`, division `/`, modulo `%`, bitwise `& | ^`, shifts
 `<< >>`, compound assignment outside a for-step.
 
 Each returns an error of the form `unsupported in this subset: <construct> - <what to do instead>`, and the gate
@@ -71,7 +75,24 @@ The element type now travels from the parameter list into codegen, and `int *` e
 *Measured:* `c[i] = __dp4a(a[i], b[i], c[i])` with `int *a,b,c` now emits
 `ld.global.u32 %r1 … dp4a.u32.u32 %r4, %r1, %r2, %r3 … st.global.u32`.
 
-**4. `threadIdx.x` alone is refused, deliberately.** The only `.otx` opcode for thread indexing (`Tidx`) materialises
+**4. `ShAddr` emitted `mov.u64 %r, s;` - a 64-bit move into a 32-bit register.** The JIT rejected the whole module
+with `218 INVALID_PTX` for both shared kernels. A shared address is a 32-bit offset within the block's window; the
+instruction was right and the width was wrong. `mov.u32` fixed it.
+
+**5. `float4` needed a 16-byte stride, and the first version would have used 4.** Address arithmetic had the scalar
+stride baked in (`MulWide imm: 4`). With 4, `a[i]` of a `float4 *` reads the second quarter of element *i-1* - a
+wrong answer rather than a fault. The stride is now a parameter of the address helper. Proven by copy: 0 of 256
+floats wrong, where a 4-byte stride would scramble them.
+
+**6. `atomicAdd(n, 1);` was refused by the *statement* path, not the intrinsic path.** A call with no assignment was
+reported as "the intrinsic `atomicAdd` (used as a statement)" - my own new check caught a construct I had just
+added. Calls with side effects now have a statement form, and only `atomicAdd` uses it.
+
+**7. A vector value is not a scalar, and the assignment path evaluated it as one.** `float4 v = a[i];` then
+`c[i] = v;` failed with "unknown variable `v`" because the right-hand side was evaluated before the target was
+examined. The vector case is now handled **before** the scalar evaluation.
+
+**8. `threadIdx.x` alone is refused, deliberately.** The only `.otx` opcode for thread indexing (`Tidx`) materialises
 the *composite* `blockIdx.x*blockDim.x + threadIdx.x`. Emitting it for an isolated `blockIdx.x` would compute a
 different value than the source asks for. Refusing is the only honest option until an isolated-index opcode exists.
 
@@ -96,18 +117,18 @@ Downstream: the same frontend compiles the kernels in `libocblas` and the reprod
 * **"A parse error is a refusal."** It is not: `unsupported in this subset: division `/`` tells a caller what to do.
   `expected ';', found Punct('.')` does not.
 
-## Open — what still blocks B1 from being complete
+## Open — the honest boundary of B1
 
-The roadmap's B1 target is "the full llama.cpp surface". Four items remain, and this document lists them so the
-layer is not called done early:
+The four items the roadmap listed for B1 are now implemented and gated (`__shared__`, `float4`, atomics,
+templates). What remains outside the subset is stated here rather than left for a caller to discover:
 
-* **`float4`** (vector types and 128-bit loads/stores) — the IR already has `LdGlobal4`/`StGlobal4`/`LdShared4`,
-  the frontend has no vector type.
-* **`__shared__`** — the IR has `SharedDecl`, `LdShared`, `StShared`; the frontend has no array declaration and no
-  shared address model.
-* **atomics** — no `.otx` opcode exists, so this is a gap in the ISA, not only in the frontend.
-* **templates-as-macros** — not started.
-
+* **Templates are macros, not instantiations.** `template <typename T>` substitutes `float` for `T`. A second
+  instantiation needs `-DT=...`, and a template with two parameters or a non-type parameter is refused by name.
+  This frontend resolves types while parsing, so there is nothing for a type parameter to bind to — the limitation
+  is structural and is documented as such.
+* **One atomic op.** `atom.global.add.u32` only; `atomicExch`, `atomicMax`, `atomicCAS` and the 64-bit forms are
+  absent. Each would need its own `.otx` instruction.
+* **`float4` arithmetic is not supported** — only load, store and whole-value moves. `v.x + v.y` is refused.
 * Division and modulo are absent, so integer kernel code that uses them cannot be written in this subset at all.
   `/` would need a real lowering (`div.rn.f32` for float, `div` + `rem` for integer) before it can be accepted.
 * The subset has no `else`, so every guard is written as two `if`s. This is a limitation of the *IR* (a single

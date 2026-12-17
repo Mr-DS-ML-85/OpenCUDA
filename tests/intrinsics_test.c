@@ -176,6 +176,130 @@ int main(void) {
         free(A); free(ref);
     }
 
+    /* ---------------- __shared__: float and int shared arrays ---------------- */
+    printf("  __shared__ float\n");
+    {
+        const char *src =
+            "__global__ void shr(float *a) {\n"
+            "  __shared__ float s[256];\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  s[i] = a[i] * 2.0f;\n"
+            "  __syncthreads();\n"
+            "  a[i] = s[i] + 1.0f;\n"
+            "}\n";
+        float *A = malloc(N * sizeof(float)), *ref = malloc(N * sizeof(float));
+        for (int i = 0; i < N; i++) { A[i] = (float)(i % 29) * 0.5f; ref[i] = A[i] * 2.0f + 1.0f; }
+        oc_devptr dA;
+        ck("shared float buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "shr", args, N / 64, 64) == 0) {
+            ck("shared float d2h", oc_d2h(A, dA, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (fabsf(A[i] - ref[i]) > 1e-6f) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("__shared__ float round-trips through the shared window", wrong == 0);
+        } else fails++;
+        free(A); free(ref);
+    }
+
+    printf("  __shared__ int\n");
+    {
+        const char *src =
+            "__global__ void shi(int *n) {\n"
+            "  __shared__ int t[256];\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  t[i] = n[i] + 3;\n"
+            "  __syncthreads();\n"
+            "  n[i] = t[i] * 2;\n"
+            "}\n";
+        int *A = malloc(N * sizeof(int)), *ref = malloc(N * sizeof(int));
+        for (int i = 0; i < N; i++) { A[i] = i; ref[i] = (A[i] + 3) * 2; }
+        oc_devptr dA;
+        ck("shared int buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "shi", args, N / 64, 64) == 0) {
+            ck("shared int d2h", oc_d2h(A, dA, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (A[i] != ref[i]) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("__shared__ int round-trips (needed the new ld.shared.u32/st.shared.u32)", wrong == 0);
+        } else fails++;
+        free(A); free(ref);
+    }
+
+    /* ---------------- float4: 128-bit copy, 16-byte stride ---------------- */
+    printf("  float4\n");
+    {
+        const char *src =
+            "__global__ void v4c(float4 *a, float4 *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  float4 v = a[i];\n"
+            "  c[i] = v;\n"
+            "}\n";
+        const int NV = 64;                      /* 64 float4 = 256 floats */
+        float *A = malloc(NV * 4 * sizeof(float)), *C = malloc(NV * 4 * sizeof(float)),
+              *ref = malloc(NV * 4 * sizeof(float));
+        for (int i = 0; i < NV * 4; i++) { A[i] = (float)i * 0.25f; C[i] = -7.0f; ref[i] = A[i]; }
+        oc_devptr dA, dC;
+        ck("float4 buffers", oc_alloc(&dA, NV * 16) == 0 && oc_alloc(&dC, NV * 16) == 0
+                             && oc_h2d(dA, A, NV * 16) == 0 && oc_h2d(dC, C, NV * 16) == 0);
+        void *args[] = { &dA, &dC };
+        if (launch(src, "v4c", args, NV / 64, 64) == 0) {
+            ck("float4 d2h", oc_d2h(C, dC, NV * 16) == 0);
+            int wrong = 0;
+            for (int i = 0; i < NV * 4; i++) if (C[i] != ref[i]) wrong++;
+            printf("      %d of %d wrong\n", wrong, NV * 4);
+            ck("float4 copy is exact (a 4-byte stride would read overlapping quarters)", wrong == 0);
+        } else fails++;
+        free(A); free(C); free(ref);
+    }
+
+    /* ---------------- atomicAdd: a race that must not lose updates ---------------- */
+    printf("  atomicAdd\n");
+    {
+        const char *src =
+            "__global__ void cnt(int *n) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  atomicAdd(n, 1);\n"
+            "}\n";
+        int start = 1000, got = 0;
+        oc_devptr dN;
+        ck("atomic buffer", oc_alloc(&dN, 4) == 0 && oc_h2d(dN, &start, 4) == 0);
+        void *args[] = { &dN };
+        if (launch(src, "cnt", args, 4, 64) == 0) {          /* 4 x 64 = 256 increments */
+            ck("atomic d2h", oc_d2h(&got, dN, 4) == 0);
+            printf("      counter %d, expected %d\n", got, start + 256);
+            ck("atomicAdd lost no update across 256 threads", got == start + 256);
+        } else fails++;
+        printf("      limit: this proves the instruction and its atomicity against contended increments;\n"
+               "             it does not measure throughput under contention\n");
+    }
+
+    /* ---------------- template kernel: the float instantiation must run ---------------- */
+    printf("  template <typename T>\n");
+    {
+        const char *src =
+            "template <typename T>\n"
+            "__global__ void tk(T *a) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  a[i] = a[i] * 2.0f;\n"
+            "}\n";
+        float *A = malloc(N * sizeof(float)), *ref = malloc(N * sizeof(float));
+        for (int i = 0; i < N; i++) { A[i] = (float)(i % 11) * 0.5f; ref[i] = A[i] * 2.0f; }
+        oc_devptr dA;
+        ck("template buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "tk", args, N / 64, 64) == 0) {
+            ck("template d2h", oc_d2h(A, dA, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (fabsf(A[i] - ref[i]) > 1e-6f) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("a templated kernel runs as its float instantiation", wrong == 0);
+        } else fails++;
+        printf("      limit: T is substituted as float; another instantiation needs -DT=..., not a second template\n");
+        free(A); free(ref);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }

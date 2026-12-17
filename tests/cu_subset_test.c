@@ -74,6 +74,9 @@ int main(void) {
         {"__syncthreads()",          "c[i] = a[i]; __syncthreads(); c[i] = a[i];", "bar.sync"},
         {"__dp4a",                   "n[i] = __dp4a(n[i], n[i], n[i]);",     "dp4a"},
         {"__shfl_down_sync",         "n[i] = __shfl_down_sync(4294967295u, n[i], 16);", "shfl.sync.down"},
+        {"__shared__ float",         "__shared__ float s[64]; s[i] = a[i]; c[i] = s[i];", "st.shared.f32"},
+        {"__shared__ int",           "__shared__ int t[64]; t[i] = n[i]; n[i] = t[i];",   "st.shared.u32"},
+        {"atomicAdd",                "atomicAdd(n, 1);",                    "atom.global.add.u32"},
     };
     printf("  ACCEPTED constructs (must compile AND lower as stated)\n");
     for (unsigned i = 0; i < sizeof(acc) / sizeof(acc[0]); i++) {
@@ -100,8 +103,6 @@ int main(void) {
         {"switch",          "switch (n[i]) { }",                     "`switch`"},
         {"break",           "while (n[i] < 5) { break; }",           "`break`"},
         {"continue",        "while (n[i] < 5) { continue; }",        "`continue`"},
-        {"__shared__",      "__shared__ float s[4];",                "`__shared__`"},
-        {"atomicAdd",       "atomicAdd(n, 1);",                      "atomics"},
         {"unknown intrinsic","__ballot_sync(4294967295u);",           "`__ballot_sync`"},
         {"compound +=",     "n[i] += 1;",                            "compound assignment"},
     };
@@ -122,6 +123,43 @@ int main(void) {
             printf("    ok    %-16s refused: %s", ref[i].what, log);
         }
         free(ptx); free(log);
+    }
+
+    /* ---------------- full sources: constructs the fixed header cannot express ---------------- */
+    struct { const char *what; const char *src; const char *expect; } full[] = {
+        {"float4 copy",
+         "__global__ void v4(float4 *a, float4 *c) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+         "  c[i] = a[i];\n}\n", "ld.global.v4.f32"},
+        {"template <typename T>",
+         "template <typename T>\n__global__ void tk(T *a) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+         "  a[i] = a[i] * 2.0f;\n}\n", ".target"},
+    };
+    printf("  ACCEPTED full sources\n");
+    for (unsigned i = 0; i < sizeof(full) / sizeof(full[0]); i++) {
+        nvrtcProgram p = NULL;
+        int rc = create_(&p, full[i].src, "k.cu", 0, NULL, NULL);
+        if (!rc) rc = compile_(p, 0, NULL);
+        size_t sz = 0;
+        char *ptx = NULL;
+        if (!rc && ptxsize_(p, &sz) == 0 && sz > 0) { ptx = calloc(1, sz + 1); ptxget_(p, ptx); }
+        if (ptx && strstr(ptx, full[i].expect)) printf("    ok    %-20s -> %s\n", full[i].what, full[i].expect);
+        else { printf("    FAIL  %-20s rc=%d want `%s`\n", full[i].what, rc, full[i].expect); fails++; }
+        free(ptx);
+        destroy_(&p);
+    }
+
+    /* ---------------- template refusals: named, not general ---------------- */
+    {
+        const char *two = "template <typename T, typename U>\n__global__ void t2(T *a) {\n"
+                          "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n  a[i] = a[i];\n}\n";
+        nvrtcProgram p = NULL;
+        int rc = create_(&p, two, "k.cu", 0, NULL, NULL);
+        if (!rc) rc = compile_(p, 0, NULL);
+        size_t lz = 0; char *log = NULL;
+        if (logsize_(p, &lz) == 0 && lz) { log = calloc(1, lz + 1); logget_(p, log); }
+        if (rc != 0 && log && strstr(log, "more than one parameter")) printf("    ok    two-parameter template refused by name\n");
+        else { printf("    FAIL  a two-parameter template was not refused by name: %s\n", log ? log : ""); fails++; }
+        free(log); destroy_(&p);
     }
 
     if (fails) { printf("FAIL B1: %d constructs disagree with the declared subset\n", fails); return 1; }
