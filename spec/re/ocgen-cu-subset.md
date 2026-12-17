@@ -242,3 +242,36 @@ writes "Row reduction kernel template - compute sum (norm=false) or mean (norm=t
 made `mean.cu` fail with "`template` without a parameter list" while every real template in the file was fine. The
 scanner now copies `//`, `/* */` and string literals through untouched before looking for declarations. A text-level
 pass has to know what is text and what is code; this one did not.
+
+## Round: 8 -> 16 of 40, and the one-kernel limit removed
+
+`tests/llamacpp_compile_probe.py` over 40 real files: **16 build end to end (40 %)**, up from 8. Every item below was
+the measured first error of some file at the time it was fixed.
+
+| added | why it mattered |
+|---|---|
+| **several `__global__` kernels per module** | a second kernel used to be a hard error. Each kernel is lowered into its own `Program` and `to_ptx` splices the `.entry` blocks into one module; `tests/two_kernels_test.sh` proves on hardware that **both** resolve and **both** run. |
+| explicit instantiation declarations `template void f<T>(…)` | bookkeeping with no code in it; refusing stopped six files |
+| `template <class T>` | same as `typename`; ggml uses both |
+| `enum class` / `enum struct` | the class-key was read as the enum's tag, so constants never got collected |
+| qualified names `A::f()`, `A<T>::f()`, `enum::VALUE` | the last name is the function; a qualified constant resolves by its last name |
+| named constants as values | `o[0] = V;` said "unknown variable V" because only the *folding* pass could see the table |
+| file-scope `static const int W = 32;` | recorded, so `int s[W]` and `i < W` both fold |
+| `blockIdx.y/z`, `threadIdx.y/z`, `blockDim.y/z`, `gridDim.*` | plain reads of the hardware registers |
+| `(void)(N);` | the unused-value idiom: three files died on a line that exists to silence a warning |
+| a void helper used as a value | yields 0 and records it, instead of failing |
+
+### Two substitution bugs, both caught by reading the expansion
+
+1. **Templates matched inside comments.** ggml writes "Row reduction kernel **template** — …"; the text-level
+   scanner demanded `<` after every occurrence. It now copies comments and string literals through untouched.
+2. **A non-type template parameter rewritten inside a call target.** `dequantize_mxfp4(vx, ib, iqs, v)` became
+   `0(vx, ib, iqs, v)` because the parameter name was bound to 0 file-wide. Substitution now refuses to rename a
+   callee (a name followed by `(`), because a callee is a function, not a value.
+
+### Limits still standing (measured, not guessed)
+
+- C++ **partial specialisations** keyed on a template value (`block_reduce_policy<SUM,T>`), `if constexpr`, packs.
+- local arrays whose length is a template **value** (`float state[head_size]`) — the array is a register file and
+  the length must fold.
+- nested aggregate members (`__fastdiv_c2.fastdiv_values.x`) — one level of member offsets is modelled, not two.

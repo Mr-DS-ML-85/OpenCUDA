@@ -75,6 +75,9 @@ pub enum Instr {
     /// The components of the thread index, separately. `Tidx` is the composite only, so an isolated `blockIdx.x`
     /// had nothing to lower to and was refused. These make each component expressible.
     TidX { dst: String },
+    /// The Y and Z components of the same three builtins: `blockIdx.y` is grid.y and must not be confused
+    /// with the composite thread id.
+    SpReg { name: String, dst: String },
     CtaidX { dst: String },
     NtidX { dst: String },
     Ctaid { dst: String },          // blockIdx.x alone
@@ -204,6 +207,7 @@ pub struct SharedDecl { pub name: String, pub bytes: u32 }
 impl Default for Program {
     fn default() -> Self {
         Program {
+            more: Vec::new(),
             arch: "sm_80".to_string(),
             entry: String::new(),
             params: Vec::new(),
@@ -231,6 +235,10 @@ pub struct Program {
     /// this is that somewhere - the ISA has no immediate for an address.
     pub data: Vec<(String, Vec<u8>)>,
     pub body: Vec<Instr>,
+    /// Additional kernels of the same translation unit. A `__global__` is one entry point, and a module may hold
+    /// several; each is kept as a whole Program so the register allocation and the emitter stay exactly as they
+    /// are, and `to_ptx` splices the entry blocks into one module.
+    pub more: Vec<Program>,
 }
 
 #[derive(Debug)]
@@ -341,6 +349,10 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
 
         let ins = match op {
             "tid.x" => { Instr::TidX { dst: dst(&rhs)? } }
+            "spreg" => {
+                need(1)?;
+                Instr::SpReg { name: args[0].clone(), dst: dst(&rhs)? }
+            }
             "ctaid.x" => { Instr::CtaidX { dst: dst(&rhs)? } }
             "ntid.x" => { Instr::NtidX { dst: dst(&rhs)? } }
             "tidx" => { need(0)?; Instr::Tidx { dst: dst(&rhs)? } }
@@ -610,6 +622,22 @@ fn p_arch_sm(p: &Program) -> u32 {
 }
 
 pub fn to_ptx(p: &Program) -> String {
+    // One module, several entry points: emit the first program in full, then splice in the entry block of each
+    // kernel that follows. Everything a later entry needs - its `.param` list and its `.reg` declarations - is
+    // inside its own `.entry` block, so a splice is valid PTX rather than a concatenation of modules.
+    let mut text = to_ptx_one(p);
+    for extra in &p.more {
+        let e = to_ptx_one(extra);
+        if let Some(k) = e.find(".visible .entry") {
+            if let Some(tail) = text.trim_end().strip_suffix('}') {
+                text = format!("{tail}}}\n{}\n", &e[k..]);
+            }
+        }
+    }
+    text
+}
+
+fn to_ptx_one(p: &Program) -> String {
     // assign PTX register numbers per type class
     let mut counters: BTreeMap<&'static str, u32> = BTreeMap::new();
     let mut name_to_ptx: BTreeMap<String, String> = BTreeMap::new();
@@ -804,6 +832,10 @@ pub fn to_ptx(p: &Program) -> String {
                 s.push_str(&format!("\tatom.global.cas.b32\t{}, [{}], {}, {};\n", r(dst), r(ptr), r(cmp), r(val)));
             }
             Instr::TidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst))),
+            Instr::SpReg { name, dst } => {
+                // name is the PTX special register, e.g. "tid.y" - written by the frontend, never from input
+                s.push_str(&format!("\tmov.u32\t{}, %{};\n", r(dst), name))
+            }
             Instr::CtaidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst))),
             Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
             Instr::NotU32 { src, dst } => s.push_str(&format!("\tnot.b32\t{}, {};\n", r(dst), r(src))),
@@ -1278,6 +1310,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::AtomGlobalMinU32 { ptr, val, dst } => format!("atom.global.min.u32 [{}, {}] -> {}", ptr, val, dst),
             Instr::AtomGlobalCasU32 { ptr, cmp, val, dst } => format!("atom.global.cas.b32 [{}, {}, {}] -> {}", ptr, cmp, val, dst),
             Instr::TidX { dst } => format!("tid.x -> {}", dst),
+            Instr::SpReg { name, dst } => format!("%{} -> {}", name, dst),
             Instr::CtaidX { dst } => format!("ctaid.x -> {}", dst),
             Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
             Instr::NotU32 { src, dst } => format!("not.b32 {} -> {}", src, dst),

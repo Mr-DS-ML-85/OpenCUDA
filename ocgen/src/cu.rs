@@ -385,10 +385,11 @@ fn seed_vector_types(t: &mut TypeTable) {
     }
 }
 
-fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
+fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
     let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
+    let mut kernels: Vec<Fn> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut table = TypeTable::default();
     seed_vector_types(&mut table);
@@ -557,8 +558,12 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
         };
         match f.kind {
             FnKind::Kernel => {
+                // One module, several entry points. The first kernel becomes the module's primary entry and the
+                // rest are emitted after it; before this a second `__global__` was a hard error, which stopped
+                // files that merely happen to define two kernels.
+                kernels.push(f.clone());
                 if kernel.is_some() {
-                    return err(p.pos(), "more than one __global__ kernel in one unit is not supported");
+                    continue;
                 }
                 kernel = Some(f);
             }
@@ -573,13 +578,13 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
     table.ptr_structs.extend(p.types.ptr_structs.clone());
     table.consts.extend(p.types.consts.clone());
     match kernel {
-        Some(k) => Ok((helpers, k, table)),
+        Some(k) => Ok((helpers, kernels, table)),
         // A .cu file with no kernel is a HOST-ONLY translation unit, and llama.cpp has several (`sum.cu` is pure
         // host plumbing around a library call). nvrtc accepts such a file and produces an empty module, so refusing
         // it was our rule, not theirs. The module is empty and says so; nothing is claimed about a kernel.
         None => Ok((
             helpers,
-            Fn {
+            vec![Fn {
                 name: String::new(),
                 kind: FnKind::Kernel,
                 ret: None,
@@ -588,7 +593,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
                 elem: Vec::new(),
                 vec4: Vec::new(),
                 ftypes: Vec::new(),
-            },
+            }],
             table,
         )),
     }
@@ -835,6 +840,18 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         } else {
             break;
         }
+    }
+    // `(void)(N);` - the idiom for "this value is deliberately unused". It evaluates and discards, which is exactly
+    // what an expression statement does, so the cast-to-void is dropped and the operand kept. Without this, three
+    // files died on a line that exists only to silence a warning.
+    if p.peek() == &Tok::Punct('(')
+        && p.t.get(p.i + 1).map(|(t, _)| matches!(t, Tok::Ident(w) if w == "void")).unwrap_or(false)
+        && p.t.get(p.i + 2).map(|(t, _)| t == &Tok::Punct(')')).unwrap_or(false)
+    {
+        p.i += 3;
+        let inner = parse_arg(p)?;
+        p.expect_punct(';')?;
+        return Ok(Stmt::ExprStmt(inner));
     }
     // block
     if p.peek() == &Tok::Punct('{') {
@@ -2065,6 +2082,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         agg_offsets: table.agg_offsets.clone(),
         local_arrays: std::collections::BTreeMap::new(),
         prog: Program {
+            more: Vec::new(),
             arch: "sm_80".into(),
             entry: f.name.clone(),
             params: Vec::new(),
@@ -2976,7 +2994,20 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             other => match c.helpers.get(other).cloned() {
                 // A `__device__` helper: inline it. This is what makes llama.cpp's sources reachable - most of their
                 // code is `static __device__ __forceinline__` helper functions, not operators.
-                Some(h) => inline_call(c, h, args),
+                Some(h) => {
+                    let is_void = h.ret.is_none() || matches!(h.ret, Some(Ty::Bytes(_)));
+                    match inline_call(c, h, args) {
+                        // `ggml_unused_vars_impl(...)` is declared void but appears on the right of a comma
+                        // expression. There is no value to give, so give zero and say so rather than fail.
+                        Err(e) if is_void && e.contains("void") => {
+                            c.prog.notes.push(format!("`{other}` has no value; used where one was expected, so 0"));
+                            let d = c.fresh(Ty::U32, "voidv");
+                            c.prog.body.push(Instr::SetImm { dst: d.clone(), imm: 0 });
+                            Ok((d, Ty::U32))
+                        }
+                        r => r,
+                    }
+                }
                 None => Err(format!("unsupported in this subset: the intrinsic `{other}`")),
             },
         },
@@ -2994,6 +3025,14 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 "threadIdx.x" => c.prog.body.push(Instr::TidX { dst: dst.clone() }),
                 "blockIdx.x" => c.prog.body.push(Instr::CtaidX { dst: dst.clone() }),
                 "blockDim.x" => c.prog.body.push(Instr::NtidX { dst: dst.clone() }),
+                // The remaining components are plain reads of the hardware's own registers.
+                "threadIdx.y" | "threadIdx.z" | "blockIdx.y" | "blockIdx.z" | "blockDim.y" | "blockDim.z"
+                | "gridDim.y" | "gridDim.z" => {
+                    let reg = b.replace(".x", ".").replace("threadIdx", "tid").replace("blockIdx", "ctaid")
+                        .replace("blockDim", "ntid").replace("gridDim", "nctaid");
+                    c.prog.body.push(Instr::SpReg { name: reg, dst: dst.clone() });
+                }
+                "gridDim.x" => c.prog.body.push(Instr::SpReg { name: "nctaid.x".into(), dst: dst.clone() }),
                 other => return Err(format!("unsupported in this subset: the builtin `{other}`")),
             }
             Ok((dst, Ty::U32))
@@ -3316,7 +3355,23 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     j += 1;
                 }
                 if j >= bytes.len() || bytes[j] != '<' {
-                    return Err(CuError { pos: i, msg: "`template` without a parameter list".into() });
+                    // `template void f<T>(...)` (and `template struct S<T>;`) is an EXPLICIT INSTANTIATION
+                    // declaration: it asks the compiler to emit something that the definitions already determine.
+                    // For an inliner it is bookkeeping with no effect, so skip the declaration to its `;` and
+                    // record it - refusing here stopped six real files over a line that carries no code.
+                    let mut k = i;
+                    while k < bytes.len() && bytes[k] != ';' {
+                        out.push(bytes[k]);
+                        k += 1;
+                    }
+                    if k < bytes.len() {
+                        out.push(bytes[k]);
+                        k += 1;
+                    }
+                    let decl: String = bytes[i..k].iter().take(70).collect();
+                    out_notes.push(format!("explicit instantiation skipped: `{}`", decl.replace('\n', " ")));
+                    i = k;
+                    continue;
                 }
                 let close = bytes[j..].iter().position(|c| *c == '>').map(|k| j + k);
                 let close = match close {
@@ -3340,6 +3395,15 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     if pn.is_empty() {
                         return Err(CuError { pos: j, msg: "empty template parameter".into() });
                     }
+                    // `class T` and `typename T` mean the same thing in a template parameter list, and ggml uses
+                    // both (`template <class T>` in clamp.cu). Only `typename` was accepted, so those files failed
+                    // with "expected a parameter type" on the next declaration.
+                    let pn_norm = if let Some(rest) = pn.strip_prefix("class ") {
+                        format!("typename {}", rest)
+                    } else {
+                        pn.to_string()
+                    };
+                    let pn = pn_norm.as_str();
                     if let Some(rest) = pn.strip_prefix("typename") {
                         let n = rest.trim().trim_start_matches("...").trim();
                         let is_type = matches!(n, "int" | "unsigned" | "float" | "void");
@@ -3390,7 +3454,15 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                 let span: String = bytes[close + 1..(body_end + 1).min(bytes.len())].iter().collect();
                 let mut rewritten = span.clone();
                 for (n, v) in &local {
-                    rewritten = pp_replace_word(&rewritten, n, v);
+                    // NEVER rewrite a CALL TARGET. A non-type template parameter is bound to 0 because we do not
+                    // instantiate; doing that to a name that is being called turned
+                    // `dequantize_mxfp4(vx, ib, iqs, v)` into `0(vx, ib, iqs, v)` and broke three files. A
+                    // callee is a function, not a value, so the substitution cannot apply to it.
+                    if v == "0" {
+                        rewritten = replace_word_except_calls(&rewritten, n);
+                    } else {
+                        rewritten = pp_replace_word(&rewritten, n, v);
+                    }
                 }
                 for n in &unresolved {
                     out_notes.push(format!("template parameter `{n}` had no -D value and was bound to 0"));
@@ -3548,8 +3620,14 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
     if let Some(path) = std::env::var_os("OC_CU_DUMP") {
         let _ = std::fs::write(&path, &expanded);
     }
-    let (helpers, kernel, table) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
-    let mut prog = lower(&kernel, &helpers, &table)?;
+    let (helpers, kernels, table) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
+    let mut prog = lower(&kernels[0], &helpers, &table)?;
+    for k in kernels.iter().skip(1) {
+        let sub = lower(k, &helpers, &table)?;
+        if !sub.entry.is_empty() {
+            prog.more.push(sub);
+        }
+    }
     prog.notes = report;
     Ok(prog)
 }
@@ -3569,7 +3647,8 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
 
     #[test]
     fn parses_vadd_signature() {
-        let (_, f, _) = parse_unit(VADD).expect("parse");
+        let (_, ks, _) = parse_unit(VADD).expect("parse");
+        let f = ks[0].clone();
         assert_eq!(f.name, "vadd");
         assert_eq!(f.params.len(), 4);
         assert_eq!(f.params[0], ("a".to_string(), Ty::U64));
@@ -4124,6 +4203,33 @@ fn nvidia_source(text: &str) -> Option<String> {
     // NOT a `__nv_` check: llama.cpp's own `convert.cuh` uses `__nv_bfloat16` and would be refused for mentioning
     // a vendor type - the gate has to test ownership, not vocabulary.
     None
+}
+
+/// Replace a whole word everywhere EXCEPT where it is immediately followed by `(` - i.e. never rename a callee.
+fn replace_word_except_calls(src: &str, name: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_alphabetic() || b[i] == '_' {
+            let mut j = i;
+            while j < b.len() && (b[j].is_alphanumeric() || b[j] == '_') {
+                j += 1;
+            }
+            let w: String = b[i..j].iter().collect();
+            let mut k = j;
+            while k < b.len() && b[k].is_whitespace() {
+                k += 1;
+            }
+            let is_call = k < b.len() && b[k] == '(';
+            out.push_str(if w == name && !is_call { "0" } else { &w });
+            i = j;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Cut a preprocessor directive at its comment, respecting string and character literals.
