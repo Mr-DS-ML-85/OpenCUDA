@@ -503,3 +503,10 @@ A2 needs an admission test per instruction: "does this encoding decode on this G
 The first half is now a table, produced in 256 launches per operand pattern and reproducible in one command. The
 second half still needs an observation channel that works — the write channel exists (`build/launch_params --buf`)
 and an observation kernel that writes is still the missing piece.
+
+> **CORRECTION (later, and better evidence).** The line "opcode bits 8–15, dest bits 0–7" in this document is
+> wrong about the low byte. A kernel whose source we wrote, compiled by the driver and read out of
+> `~/.nv/ComputeCache`, shows `79 4d` = EXIT, `79 18` = NOP, `79 47` = BRA and `79 86` = STG: they share bits 8–15
+> and differ in bits 0–7, and `0x86` is not a register number. The discriminator is 16 bits (`w0 & 0xffff`) and the
+> destination register is elsewhere. See `spec/re/sass-ground-truth-compute-cache.md`, which also proves the store
+> by patching it out of a live kernel. The original text is kept above, per R9.
