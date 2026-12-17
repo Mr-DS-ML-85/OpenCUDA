@@ -92,6 +92,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sass80_effect_probe.sh` | classify an instruction word by what it does to a faulting kernel |
 | `tests/sass80_harvest_words.py` | one real .text instruction word per opcode, with frequencies |
 | `tests/sass80_write_probe.py` | substitute words into a completing kernel and watch a device buffer for writes |
+| `tests/sm80_terminator_form_test.sh` | the terminator's exact form, with the near-miss forms refuted |
 | `tests/sass80_family_census.py` | occurrence and target statistics for the control-transfer opcode families |
 | `tests/sass80_unguard.py` | map which instructions execute, by corrupting one at a time, and remove guards |
 | `tests/spec_re_index_test.sh` | R13: every spec/re document is indexed and states method + evidence |

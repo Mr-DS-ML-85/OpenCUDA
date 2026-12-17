@@ -245,6 +245,20 @@ either folded into the ALU ops with a predicate destination or are not adjacent 
 destination in the predicate range **75.4 %** of the time, but its destination takes only **four values in 2 889
 occurrences** (6 → 2 178), so it is a fixed-purpose instruction, not general arithmetic.
 
+**Terminator form pinned** (`tests/sm80_terminator_form_test.sh`): `word0 0x0000794d`, `word1 0`, `word2
+0x03800000`, control `0x000fea00` — with `word2 = 0` it does **not** terminate, so that field is required and is not
+an offset. Flipping control bits one at a time from a working baseline shows **30 of 32 bits are ignored** and only
+bits 14–15 (must be 1) and 16 (must be 0) gate acceptance; violating them gives `719 LAUNCH_FAILED` rather than a
+wrong result.
+
+**Correction recorded**: this project wrote hex *bytes* and read them as *word values*, which produced the
+nonexistent instruction name "`0x094d`". The terminator is `0x0000794d` — opcode `0x79`, destination byte `0x4d`.
+
+**New methods from the literature** (read, not invoked): CuAssembler's probe-it-automatically loop, EoSS's
+generate-encode-execute fuzzing at scale, Citadel's control-word field vocabulary, and nvdisasm-re's route — the
+encodings are *data* embedded in the vendor tooling, extractable as an artefact. The last is the most valuable and
+is flagged as a decision (reading an artefact, never invoking a tool) rather than adopted silently.
+
 **Negative with its mechanism:** our own module cannot yet test a *conditional* branch. Built as
 `[branch][0xFF…][terminator]` and swept over eight offsets, every run answered `715`: no offset skipped the bad
 word, because at kernel entry no predicate exists to make a predicated branch fire. The prerequisite is a compare

@@ -388,3 +388,79 @@ So either `0x7b` does not set the predicate that `0x7919` tests, or `0x7919` doe
 nothing. Recorded because it removes a hypothesis with a measurement instead of leaving it standing, and because it
 names what would settle it: a harness that can *observe a predicate*, which means first encoding a data-producing
 comparison in our own module.
+
+## CORRECTION: I had been reading hex BYTES as if they were WORD values
+
+Two ways of writing the same instruction crept into this project's notes:
+
+* as **bytes in the image**: `4d 79 00 00 | 00 00 00 00 | 00 00 80 03 | 00 ea 0f 00`
+* as **word values**: `word0 = 0x0000794d, word1 = 0, word2 = 0x03800000, control = 0x000fea00`
+
+Writing "`0x094d`" mixes them: it is the first two *bytes* `4d 79` read as a word, which is nothing. The same string
+also appeared in one place as an "opcode 0x09" instruction. **Both were my labelling, and both were wrong; the bytes
+were right.** The opcode of the terminator is `(0x0000794d >> 8) & 0xff = 0x79`, and its low byte `0x4d` is a
+destination field.
+
+Every table in this document that names an opcode reads it as bits 8–15 of `word0`, which is the measurement; the
+mistake was only in prose and in test arguments, and `tests/sm80_terminator_form_test.sh` now pins the form so it
+cannot drift again.
+
+## The terminator's exact form, and which fields are required
+
+The probe is `[candidate] [0xFF…FF]`: `synchronize 0` means the kernel ended before the bad word, `715` means
+execution reached it. Against that probe, the terminator is pinned to:
+
+```
+word0 = 0x0000794d      word1 = 0      word2 = 0x03800000      control = 0x000fea00
+```
+
+| variation | result | what it establishes |
+|---|---|---|
+| the form above | **0** | it terminates |
+| `word2 = 0` | `715` | **word2 is required**; it is not an offset and not padding |
+| `0x00007918` (padding) | `715` | padding does not terminate, confirming the earlier finding |
+| `0x00007919` (branch) | `715` | the same opcode with a different destination byte is a branch |
+| control `0x000fc000` | **0** | more than one control word works |
+
+### Which control bits matter
+
+Flipping each of the 32 bits of the control word, one at a time, from a **working** baseline:
+
+* **30 of 32 bits are ignored** — every flip still terminates;
+* **bit 15 cleared, or bit 16 set, breaks it**;
+* equivalently: bits **14 and 15 must be 1** and bit **16 must be 0**.
+
+Control words that violate this do not merely fail to terminate, they make the *launch* fail with `719
+LAUNCH_FAILED` (`0x000e2400`, `0x000e2200`, `0x00000000`), while control `0x000fc000` and `0x000fc400` terminate
+normally. So the field gates whether the instruction is accepted at launch at all.
+
+**The earlier version of this experiment was worthless and is retracted.** It flipped bits from a baseline of
+`word2 = 0` — a form that never terminates — so every variant "failing" proved nothing about the control word. A
+probe whose baseline does not work cannot detect what breaks it, which is R3 applied to a probe rather than to a
+comparison.
+
+## Methods taken from the literature (read, not used as dependencies)
+
+The instruction-set work here follows the same shape as published approaches, and three of them are better than
+what this project was doing ad hoc:
+
+| method | source | what this project can take from it |
+|---|---|---|
+| probe instruction encodings automatically rather than transcribe them | CuAssembler (cloudcores) — <https://github.com/cloudcores/CuAssembler> | confirms the "harvest a real word, then test its effect" loop that `sass80_effect_probe.sh` already uses |
+| extract the **machine description embedded in the vendor tooling** — an encrypted, compressed blob per architecture — instead of guessing the encoding | nvdisasm-re — <https://github.com/edmcman/nvdisasm-re>, DocumentSASS — <https://github.com/0xD0GF00D/DocumentSASS> | the encodings are *data*, not a secret; reading that data out of a shipped binary is RE of an artefact, which is what this project already does for error tables and cubin layouts |
+| generate encodings, execute them on real hardware by binary patching, and classify by behaviour at scale (instruction fuzzing) | EoSS, ASPLOS '27 — <https://engineering.purdue.edu/tgrogers/publication/avalos-asplos-2027/avalos-asplos-2027.pdf> | this is exactly the method used here (patch a section, launch, classify), and it validates scaling it up |
+| the 128-bit control word carries stall, yield, barrier and reuse fields | Citadel microbenchmarking (Jia et al., arXiv 1804.06826 / 1903.07486), used by maxas, TuringAs, CuAssembler | explains why bits 14–16 gate acceptance and gives the vocabulary for naming the rest |
+
+**What this project will not do**, per R1: invoke any of those tools to produce or validate our output. The
+machine-description route is the most valuable and it is *reading*, not invoking — it is recorded here as the
+planned next method, with the decision to be made explicitly rather than slipped in.
+
+### Plan this unlocks
+
+1. **Fuzz by opcode** in our own module: one valid terminator after a candidate word, classify every word as
+   `term` / `no-op` / `fault` / `reject-at-launch`. That is cheap, parallel in principle, and it produces the
+   validity table the encoder needs.
+2. **Extract the embedded machine description** as an artefact (decision required), which would answer the opcode
+   table directly instead of one fuzz sample at a time.
+3. **Name the control-word fields** by the same bit-flip method, now that a valid baseline exists for each
+   instruction form worth mapping.
