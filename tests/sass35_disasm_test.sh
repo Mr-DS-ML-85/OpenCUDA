@@ -17,12 +17,12 @@ set -u
 cd "$(dirname "$0")/.."
 BIN=target/debug/ocgen
 [ -x "$BIN" ] || { cargo build -q -p ocgen 2>/dev/null || { echo "SKIP: cannot build ocgen"; exit 3; }; }
-CACHE=${OC_CUBIN_CACHE:-.cache/vendor-cubins}
+CACHE=${OC_CUBIN_CACHE:-.cache/own}   # R16: our own artefacts only
 
 fail=0
 out=$("$BIN" disasm --vectors 2>&1)
 echo "$out" | grep -q "PASS: 5/5 vectors decode and re-encode byte-identically" \
-    && echo "  PASS  the measured vendor words round-trip (5/5)" \
+    && echo "  PASS  the five encodings transcribed in spec/re/crossarch-isen.md round-trip (5/5)" \
     || { echo "  FAIL  vectors did not round-trip"; echo "$out" | tail -3; fail=1; }
 
 if [ -f "$CACHE/cubin_sm35_5_952B.bin" ]; then

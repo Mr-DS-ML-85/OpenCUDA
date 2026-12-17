@@ -119,6 +119,33 @@ for r in $roots; do
 done
 [ "$bad_root" = 0 ] && ok "no probe include root points into an NVIDIA installation" || bad "a probe include root points at NVIDIA"
 
+echo "  4. vendor artefacts: local RE input only, never part of the tree"
+# Vendor images may sit in .cache/ as read-only reverse-engineering input. What must never happen is one entering
+# the repository, the build, or a test's success: without them every such test must REFUSE (exit 3), not fail and
+# not silently pass.
+if git ls-files | grep -q "\.cache/"; then
+    bad "a .cache file is tracked: vendor artefacts must never be committed"
+else
+    ok ".cache is not tracked"
+fi
+if grep -q "^\.cache\|/^\.cache" .gitignore 2>/dev/null; then
+    ok ".cache is gitignored"
+else
+    bad ".cache is not in .gitignore, so a vendor image could be committed by accident"
+fi
+# every test that names the corpus must refuse rather than fail when it is absent
+missing_guard=""
+for f in $(grep -rln "vendor-cubins" --include="*.sh" --include="*.py" tests/*.sh tests/*.py 2>/dev/null | grep -v no_nvidia_headers_test); do
+    if ! grep -q "exit 3\|sys.exit(3)" "$f"; then
+        missing_guard="$missing_guard $f"
+    fi
+done
+if [ -n "$missing_guard" ]; then
+    bad "these expect a corpus but cannot refuse without one:$missing_guard"
+else
+    ok "everything that wants a vendor image refuses (exit 3) when it is missing"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "PASS: this tree reads no NVIDIA code and no NVIDIA header"

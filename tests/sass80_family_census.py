@@ -16,12 +16,25 @@ import sys
 from collections import defaultdict
 
 
+def _r16_refusal():
+    sys.stderr.write(
+        "REFUSED: no corpus to measure.\n"
+        "  Vendor images are allowed only as LOCAL RE INPUT in .cache/ (gitignored, never committed,\n"
+        "  never a build dependency). Supply them with tests/fetch_vendor_cubins.sh, or point\n"
+        "  OC_CUBIN_CACHE at our own artefacts from tests/make_own_cubin.sh. Nothing is measured\n"
+        "  and nothing is claimed until then.\n")
+    sys.exit(3)
+
+
 def main(argv):
     d_in = argv[1] if len(argv) > 1 else os.environ.get('OC_CUBIN_CACHE', '.cache/vendor-cubins')
     ops = [int(x, 16) for x in (argv[2] if len(argv) > 2 else '09,79,89,b9').split(',')]
     per = defaultdict(lambda: {'n': 0, 'zero': 0, 'offs': [], 'pos': []})
     total = 0
-    for f in sorted(glob.glob(os.path.join(d_in, '*.bin'))):
+    corpus = sorted(glob.glob(os.path.join(d_in, '*.bin')))
+    if not corpus:
+        _r16_refusal()
+    for f in corpus:
         d = open(f, 'rb').read()
         if d[:4] != b'\x7fELF':
             continue

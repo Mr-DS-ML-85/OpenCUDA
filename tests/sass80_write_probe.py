@@ -63,6 +63,16 @@ def run(path, kern):
     return sy, bf, val
 
 
+def _r16_refusal():
+    sys.stderr.write(
+        "REFUSED: no corpus to measure.\n"
+        "  Vendor images are allowed only as LOCAL RE INPUT in .cache/ (gitignored, never committed,\n"
+        "  never a build dependency). Supply them with tests/fetch_vendor_cubins.sh, or point\n"
+        "  OC_CUBIN_CACHE at our own artefacts from tests/make_own_cubin.sh. Nothing is measured\n"
+        "  and nothing is claimed until then.\n")
+    sys.exit(3)
+
+
 def main(argv):
     cubin = argv[1] if len(argv) > 1 else CUBIN
     positions = [int(x) for x in (argv[2] if len(argv) > 2 else '0,8,16').split(',')]
@@ -72,7 +82,7 @@ def main(argv):
         print('SKIP: no harness at %s - bash tests/build_launch_params.sh' % LOADER)
         return 3
     if not os.path.exists(cubin):
-        print('SKIP: no vendor cubin at %s - bash tests/fetch_vendor_cubins.sh' % cubin)
+        print('REFUSED (R16): no cubin at %s - this tree will not read NVIDIA\'s; build one with tests/make_own_cubin.sh' % cubin)
         return 3
     if not subprocess.run(['sh', '-c', 'command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q .']).returncode == 0:
         print('SKIP: no GPU visible')

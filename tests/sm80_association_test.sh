@@ -18,10 +18,15 @@
 set -u
 cd "$(dirname "$0")/.."
 
-VENDOR=${OC_VENDOR_CUBIN:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_117_1169256B.bin}
+# R16: no vendor artefacts. See the refusal below.
+VENDOR=${OC_CUBIN:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_117_1169256B.bin}   # local RE input, gitignored
 LOADER=${OC_LAUNCH_PARAMS:-build/launch_params}
 
-[ -f "$VENDOR" ] || { echo "SKIP: no vendor cubin at $VENDOR - run: bash tests/fetch_vendor_cubins.sh"; exit 3; }
+[ -f "$VENDOR" ] || { echo "SKIP: no cubin at $VENDOR" >&2
+    echo "  RE input, not a build dependency: it lives in .cache/, gitignored and never committed." >&2
+    echo "  Supply one with: bash tests/fetch_vendor_cubins.sh   (or OC_CUBIN=<path>)" >&2
+    echo "  Nothing here fails without it: the measurement is recorded in spec/re/." >&2
+    exit 3; }
 [ -x "$LOADER" ] || { echo "SKIP: no loader at $LOADER (a load/resolve/attribute/launch harness)"; exit 3; }
 command -v nvidia-smi >/dev/null || { echo "SKIP: no GPU on this host"; exit 3; }
 nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }

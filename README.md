@@ -114,7 +114,8 @@ bash tests/q8_1_otx_test.sh                    # quantiser byte-identical over 5
 bash tests/libocuda_gemm.sh                    # GEMM through our driver API only
 
 bash tests/build_launch_params.sh              # the driver harness, dlopen only: no CUDA toolkit
-bash tests/fetch_vendor_cubins.sh              # vendor images to measure; says so honestly when it cannot
+bash tests/fetch_vendor_cubins.sh              # vendor images as local RE input (.cache/, gitignored)
+bash tests/make_own_cubin.sh                   # or build a corpus from this tree alone
 bash tests/sm80_minkernel_test.sh              # our own sm_80 module: load, resolve, launch, sync 0
 bash tests/sm80_exit_silicon_test.sh           # which word terminates a kernel, decided by probe not by frequency
 bash tests/sm80_onekernel_test.sh              # a single-kernel module we assemble, running our instruction

@@ -176,3 +176,38 @@ work order is whatever the files stop on. That order was, this round:
 
 `template` without a parameter list (7 files). `goto` (0 uses in 305 files, so it costs nothing).
 Everything the frontend does not understand is **dropped and recorded** in `Program.notes`, never silently.
+
+## Round: real files compile (first ever), and the R16 corpus decision
+
+`tests/llamacpp_compile_probe.py` on 40 real `ggml-cuda` files: **4 build end to end** (acc, arange, argmax, fill).
+Before this round the number was 0. The first file to pass was `argmax.cu`, whose kernel walks 265 kB of expanded
+source; the process below is what it took, and each item was the *measured* first error at the time.
+
+| added | what it means | lowering / evidence |
+|---|---|---|
+| `switch` fall-through forms, `?:` after a comparison inside parens | control flow complete enough for real code | runtime `10 20 40 40`, 0/256 wrong |
+| `&&` / `||` in condition, value and parenthesised positions | `or.pred` / `and.pred`, `selp` to 0/1 | gate: `(a == b && c)` parses |
+| value comparisons, casts `(T)x` and `(const T *)p`, `((cast))[i]` | `selp`, `cvt.rn.f32.s32`, `cvt.rni.s32.f32`, no instruction for ptr↔int | PTX asserted per form |
+| `floorf ceilf truncf rintf fminf fmaxf sqrtf fabsf expf logf` | `cvt.{rmi,rpi,rzi,rni}.f32.f32`, `min.f32`, `max.f32`, `sqrt.rn.f32`, `ex2(x·log2e)`, `lg2(x)·ln2` | compiles to those opcodes |
+| unions and small structs as registers; `&local` + `memcpy(&a,&b,4)` punning | `mov.b32` between register classes | `fp32_from_bits` / `bf16` paths compile |
+| struct-by-value params and returns ≤ 8 bytes | one register, member map for `h.bits` | refused by name above 8 bytes, with the size |
+| local arrays (`int idxs[32]`) | a register per element, **constant index only** | non-constant index refused by name: no local memory in the ISA |
+| `++`/`--` prefix and postfix, all compound assignments, `for`-step forms (`++i`, `off >>= 1`, `x *= 2`) | normalised to `v = v op e` | token trail found the additive tier eating the `+` of `x++` |
+| hex literals to 64 bits, `<cfloat>`/`<stdint.h>` constants (`FLT_MAX`, `UINT32_C`) | lexer and predefined macros | `0xff000000000000ff` was a `bad hex literal` |
+| `shfl.sync.bfly.b32` with the lane mask in a **register** | the reduction loops pass `offset` as a variable | `ggml_cuda_shfl_xor` maps to the instruction its wrapper inlines |
+| unparseable non-kernel helpers | skipped **and recorded**, kernel errors stay fatal | `std::initializer_list<…>` params no longer stop a unit |
+
+### Defect found by the token trail
+
+`x++` failed as `unexpected token Punct('+')`. The new diagnostic prints the seven tokens preceding a failed atom,
+which showed `Ident(ue4m3_exp) Punct('+') Punct('+')`: the additive tier had consumed the first `+` as a binary
+operator. The guard is one token of lookahead — the same guard the multiplicative tier already had.
+
+### R16 and the corpus: the settled rule
+
+Vendor **headers and source** never enter this tree (they are refused before they are read, by identity: a path
+under a vendor installation, or NVIDIA's own copyright line — never by file name, because llama.cpp ships its own
+`ggml-cuda/vendors/cuda.h`). Vendor **images** (cubins) are permitted for one purpose only: read-only RE input in
+`.cache/vendor-cubins/`, gitignored, never committed and never a build or test dependency — every gate that wants
+one refuses with exit 3 and says so, and `tests/make_own_cubin.sh` can build a corpus from this tree alone.
+`tests/no_nvidia_headers_test.sh` enforces all four parts.

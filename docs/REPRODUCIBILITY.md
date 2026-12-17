@@ -93,7 +93,9 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sm80_extract_kernel.py` | cut one kernel out of a cubin and re-emit a complete single-kernel module |
 | `tests/helpers/launch_params.c` | the load/resolve/attribute/launch harness; dlopen, no CUDA toolkit |
 | `tests/build_launch_params.sh` | build that harness into build/launch_params |
-| `tests/fetch_vendor_cubins.sh` | populate .cache/vendor-cubins; refuses honestly on CUDA 13 (compressed) |
+| `tests/make_own_cubin.sh` | build a corpus from this tree with otxas, no vendor images needed |
+| `tests/fetch_vendor_cubins.sh` | vendor images as local RE input in .cache/ (gitignored, never committed) |
+| `tests/no_nvidia_headers_test.sh` | R16: no vendor header is read, no vendor image is a dependency |
 | `tests/write_channel_test.sh` | device memory filled, passed as parameters and read back (the write channel) |
 | `tests/fixtures/rel16_zero.bin` | a 16-byte empty .nv.rel.action: its presence is load-critical, its content is not |
 | `tests/sm80_onekernel_test.sh` | a module WE assemble loads, launches and syncs 0 with our instruction in it |
@@ -299,6 +301,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/opencuda_escape_test.c` | Layout assertion for the OpenCUDA kernel escape parameter block. |
 | `tests/otx_fault_bisect.c` | Same sequence as the failing test, step by step, with a DtoH after each stage. include <stdio.h> |
 | `tests/pipeline_test.c` | THE WHOLE CHAIN, END TO END, WITH NO NVIDIA COMPILER ANYWHERE: |
+| `tests/probe_one.py` | Compile ONE real .cu through libonvrtc and print the first error with its source text. |
 | `tests/prop_layout_test.c` | Does OUR cudaDeviceProp agree with NVIDIA's, field for field? |
 | `tests/q4k_bench.c` | Q4_K GEMV throughput vs an fp32 GEMV, using our runtime only. include <stdio.h> |
 | `tests/q4k_gen.c` | Deterministic block generator + OUR dequantisation (libocblas/ocquant.h). Writes raw block bytes to argv[1] and prints our float bits to stdout. |

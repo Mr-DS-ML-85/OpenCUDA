@@ -17,9 +17,14 @@
 set -u
 cd "$(dirname "$0")/.."
 LOADER=${OC_LAUNCH_PARAMS:-build/launch_params}
-CUBIN=${OC_VENDOR_CUBIN:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_97_539624B.bin}
+# R16: no vendor artefacts. See the refusal below.
+CUBIN=${OC_CUBIN:-${OC_CUBIN_CACHE:-.cache/vendor-cubins}/cubin_sm80_97_539624B.bin}   # local RE input, gitignored
 [ -x "$LOADER" ] || { echo "SKIP: no harness at $LOADER - bash tests/build_launch_params.sh"; exit 3; }
-[ -f "$CUBIN" ] || { echo "SKIP: no vendor cubin at $CUBIN - bash tests/fetch_vendor_cubins.sh"; exit 3; }
+[ -f "$CUBIN" ] || { echo "SKIP: no cubin at $CUBIN" >&2
+    echo "  RE input, not a build dependency: it lives in .cache/, gitignored and never committed." >&2
+    echo "  Supply one with: bash tests/fetch_vendor_cubins.sh   (or OC_CUBIN=<path>)" >&2
+    echo "  Nothing here fails without it: the measurement is recorded in spec/re/." >&2
+    exit 3; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L 2>/dev/null | grep -q . || { echo "SKIP: no GPU visible"; exit 3; }
 
 # a kernel that completes with zeroed parameters: the probe body must not fault, or the readback is meaningless

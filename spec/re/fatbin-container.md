@@ -78,7 +78,7 @@ The extractor therefore returns `total 0 distinct cubins` on CUDA 13 and that is
 method, not a failure of it.
 
 **Consequence for the hardware gates.** The cubins they measure come from a machine with an older toolkit
-(CUDA 11.x, or a 12.x library whose images are not compressed). `tests/fetch_vendor_cubins.sh` says exactly that
+(CUDA 11.x, or a 12.x library whose images are not compressed). `tests/fetch_vendor_cubins.sh` says exactly that. Under R16 those images are local RE input only: they live in `.cache/vendor-cubins/`, are gitignored, never committed and never a build dependency, so a machine without them refuses these gates with exit 3 instead of failing
 instead of reporting success, and the gates that need such an image exit 3 — "cannot check here" — rather than
 passing quietly.
 

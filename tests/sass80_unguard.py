@@ -95,6 +95,16 @@ def reached(cubin, text, pos, buf):
     return sy != '0'
 
 
+def _r16_refusal():
+    sys.stderr.write(
+        "REFUSED: no corpus to measure.\n"
+        "  Vendor images are allowed only as LOCAL RE INPUT in .cache/ (gitignored, never committed,\n"
+        "  never a build dependency). Supply them with tests/fetch_vendor_cubins.sh, or point\n"
+        "  OC_CUBIN_CACHE at our own artefacts from tests/make_own_cubin.sh. Nothing is measured\n"
+        "  and nothing is claimed until then.\n")
+    sys.exit(3)
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)

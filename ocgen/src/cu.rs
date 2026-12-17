@@ -228,6 +228,9 @@ enum Stmt {
     DeclVec4(String, Option<Expr>),
     /// `union { uint32_t as_bits; float as_value; } fp32;` - one register, reinterpreted per member.
     DeclUnion(String, Vec<(String, FType)>),
+    /// `int idxs[32];` - a local array. There is no local memory in the ISA, so a small array becomes a register
+    /// file: an index the compiler can fold addresses one register, and anything else is refused by name.
+    DeclArray(String, Ty, u32),
     /// `__shared__ float s[N];` - a shared-memory array, declared in the module rather than allocated per thread.
     SharedDecl { name: String, ty: Ty, count: u32 },
     Decl(String, Option<Expr>),
@@ -426,12 +429,57 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
             }
             p.i = save;
         }
-        let f = match parse_fn(&mut p, &table)? {
-            Some(f) => f,
-            None => {
+        // If a function body fails to parse, SAY WHERE IT STARTED. The offset alone is useless in a 100 kB
+        // expansion: this function compiled fine on its own, and the fault was in the construct before it, which
+        // had left the cursor inside this one.
+        let fn_start = p.pos();
+        // Is this declaration a kernel? A helper this frontend cannot parse (C++ template parameter types such as
+        // `std::initializer_list<enum ggml_op>`) can be SKIPPED AND RECORDED as long as no kernel calls it - the
+        // call site will refuse by name if one does. A kernel is different: it is the thing being compiled.
+        let is_kernel_decl = {
+            let mut k = p.i;
+            let mut found = false;
+            while k < p.t.len() {
+                match &p.t[k].0 {
+                    Tok::Ident(w) if w == "__global__" => { found = true; break; }
+                    Tok::Punct('(') | Tok::Punct(';') | Tok::Eof => break,
+                    _ => k += 1,
+                }
+            }
+            found
+        };
+        let f = match parse_fn(&mut p, &table).map_err(|e| {
+            let from = fn_start.saturating_sub(1);
+            let text: String = src[from..].chars().take(110).collect();
+            CuError {
+                pos: e.pos,
+                msg: format!("{} — inside the declaration starting at byte {from}: `{}`", e.msg, text.replace('\n', " ")),
+            }
+        }) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
                 skipped.push("prototype".to_string());
                 continue;
             }
+            Err(e) if !is_kernel_decl => {
+                // skip the unparseable helper's body and say so in the program log
+                while p.peek() != &Tok::Punct('{') && p.peek() != &Tok::Eof {
+                    p.i += 1;
+                }
+                if p.peek() == &Tok::Punct('{') {
+                    let mut d = 0i32;
+                    while p.peek() != &Tok::Eof {
+                        match p.peek() {
+                            Tok::Punct('{') => { d += 1; p.i += 1; }
+                            Tok::Punct('}') => { d -= 1; p.i += 1; if d <= 0 { break; } }
+                            _ => p.i += 1,
+                        }
+                    }
+                }
+                skipped.push(format!("a helper this subset cannot parse ({})", e.msg.chars().take(80).collect::<String>()));
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         match f.kind {
             FnKind::Kernel => {
@@ -496,6 +544,14 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
             Some(FType::F32) => Some(Ty::F32),
             Some(FType::U8) | Some(FType::S32) | Some(FType::U32) => Some(Ty::U32),
             Some(FType::U64) => Some(Ty::U64),
+            Some(FType::Struct(sn)) => match table.structs.get(&sn) {
+                Some(def) if def.size <= 4 => Some(Ty::U32),
+                Some(def) if def.size <= 8 => Some(Ty::U64),
+                Some(def) => {
+                    return err(p.pos(), format!("return type `{other}` is {} bytes by value", def.size))
+                }
+                None => return err(p.pos(), format!("unsupported return type `{other}`")),
+            },
             _ => return err(p.pos(), format!("unsupported return type `{other}`")),
         },
     };
@@ -554,7 +610,37 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                     Some(FType::U8) | Some(FType::S32) | Some(FType::U32) => Ty::U32,
                     Some(FType::U64) => Ty::U64,
                     Some(FType::Ptr) | Some(FType::PtrStruct(_)) => Ty::U64,
-                    Some(FType::Struct(_)) => return err(p.pos(), format!("a `{b}` parameter must be a pointer")),
+                    Some(FType::Struct(sn)) => {
+                        // A small aggregate BY VALUE: the ABI passes it in a register, and so do we. `ggml_bf16_t`
+                        // and `ggml_fp16_t`-like wrappers arrive this way (`{ uint16_t bits; }`). Anything wider
+                        // than one register pair still has to be a pointer - refusing that is honest, silently
+                        // reading the wrong bytes is not.
+                        let before = p.pos();
+                        match table.structs.get(&sn) {
+                            Some(def) if def.size <= 8 => {
+                                // remember the members so `h.bits` resolves on the parameter itself
+                                let fields: std::collections::BTreeMap<String, FType> = def
+                                    .fields
+                                    .iter()
+                                    .filter(|(_, _, off)| *off == 0)
+                                    .map(|(n, ft, _)| (n.clone(), ft.clone()))
+                                    .collect();
+                                if let Some(pn) = p.t.get(p.i.wrapping_sub(1)).map(|(t, _)| t.clone()) {
+                                    if let Tok::Ident(pn) = pn {
+                                        p.types.unions.insert(pn, fields);
+                                    }
+                                }
+                                if def.size > 4 { Ty::U64 } else { Ty::U32 }
+                            }
+                            Some(def) => {
+                                return err(before, format!(
+                                    "a `{b}` parameter is {} bytes by value: pass it by pointer",
+                                    def.size
+                                ))
+                            }
+                            None => return err(before, format!("a `{b}` parameter must be a pointer")),
+                        }
+                    }
                     Some(FType::Arr(..)) | None => {
                         // Say what the table knows, so a missing typedef can be told apart from a type this
                         // subset has no register class for.
@@ -632,8 +718,10 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
     // Leading storage/qualifier words: `const uint32_t w = ...;`, `static const float k = ...;`. They change
     // nothing about the value, and leaving them in place made the declaration look like an assignment to a
     // variable called `const` ("expected '=', found Ident "uint32_t"").
+    let mut saw_const = false;
     while let Tok::Ident(w) = p.peek().clone() {
         if matches!(w.as_str(), "const" | "volatile" | "static" | "register" | "constexpr" | "mutable") {
+            if w == "const" || w == "constexpr" { saw_const = true; }
             p.i += 1;
         } else {
             break;
@@ -671,37 +759,62 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             p.expect_punct(';')?;
             let cond = parse_cmp(p)?;
             p.expect_punct(';')?;
+            // The step comes FIRST in C's own order: `++i` puts the increment operator before the variable.
+            // Parsing the variable first made `for (...; ...; ++i)` fail with "expected identifier, found '+'".
+            let mut pre_inc: i64 = 0;
+            if (p.peek() == &Tok::Punct('+') || p.peek() == &Tok::Punct('-'))
+                && p.t.get(p.i + 1).map(|(t, _)| *t == p.peek0()).unwrap_or(false)
+            {
+                pre_inc = if p.peek() == &Tok::Punct('+') { 1 } else { -1 };
+                p.i += 2;
+            }
             let _v = p.expect_ident()?; // repeat var
+            if pre_inc != 0 {
+                p.expect_punct(')')?;
+                let body = Box::new(parse_stmt(p)?);
+                let step = Expr::Bin(
+                    if pre_inc > 0 { '+' } else { '-' },
+                    Box::new(Expr::Var(var.clone())),
+                    Box::new(Expr::Num(1)),
+                );
+                return Ok(Stmt::For { var, init: Box::new(init), cond, step: Box::new(step), body });
+            }
             // The step is lowered as a full expression that is evaluated and
             // then MovU32'd back into the loop variable. So `i += n` must
             // become `i + n`, NOT just `n` — otherwise the loop variable is
             // reset to `n` every iteration, producing an infinite loop.
             // `i++` / `i--` are also accepted here (they were advertised in
             // the old error message but not actually parsed).
-            let step = if p.eat_punct('+') {
-                if p.eat_punct('=') {
-                    // i += n  ->  i + n
-                    let rhs = parse_expr(p)?;
-                    Expr::Bin('+', Box::new(Expr::Var(var.clone())), Box::new(rhs))
-                } else if p.eat_punct('+') {
-                    // i++  ->  i + 1
-                    Expr::Bin('+', Box::new(Expr::Var(var.clone())), Box::new(Expr::Num(1)))
-                } else {
-                    return err(p.pos(), "expected `=` or `+` after `+` in for-loop step");
+            // Any compound assignment or increment: `i++`, `i += n`, `off >>= 1`, `x *= 2`. Each is lowered to the
+            // binary the operator means, applied to the loop variable itself - so the variable is not reset to the
+            // right-hand side every iteration.
+            let step = {
+                let mut op: Option<char> = None;
+                let mut bump: i64 = 0;
+                let tk = p.peek().clone();
+                let nx = p.t.get(p.i + 1).map(|(t, _)| t.clone());
+                let nx2 = p.t.get(p.i + 2).map(|(t, _)| t.clone());
+                match (&tk, &nx, &nx2) {
+                    (Tok::Punct(c @ ('+' | '-')), Some(Tok::Punct(c2)), _) if c == c2 => {
+                        bump = if *c == '+' { 1 } else { -1 };
+                        p.i += 2;
+                    }
+                    (Tok::Punct(a @ ('<' | '>')), Some(Tok::Punct(b)), Some(Tok::Punct('='))) if a == b => {
+                        op = Some(if *a == '<' { 'S' } else { 'R' });
+                        p.i += 3;
+                    }
+                    (Tok::Punct(c @ ('+' | '-' | '*' | '/' | '%' | '&' | '|' | '^')), Some(Tok::Punct('=')), _) => {
+                        op = Some(*c);
+                        p.i += 2;
+                    }
+                    _ => return err(p.pos(), "unsupported for-loop step: write `i++`, `i += n`, `x *= 2` or `off >>= 1`"),
                 }
-            } else if p.eat_punct('-') {
-                if p.eat_punct('=') {
-                    // i -= n  ->  i - n
-                    let rhs = parse_expr(p)?;
-                    Expr::Bin('-', Box::new(Expr::Var(var.clone())), Box::new(rhs))
-                } else if p.eat_punct('-') {
-                    // i--  ->  i - 1
-                    Expr::Bin('-', Box::new(Expr::Var(var.clone())), Box::new(Expr::Num(1)))
+                if bump != 0 {
+                    Expr::Bin(if bump > 0 { '+' } else { '-' }, Box::new(Expr::Var(var.clone())), Box::new(Expr::Num(1)))
                 } else {
-                    return err(p.pos(), "expected `=` or `-` after `-` in for-loop step");
+                    let rhs = parse_expr(p)?;
+                    Expr::Bin(op.unwrap(), Box::new(Expr::Var(var.clone())), Box::new(rhs))
                 }
-            } else {
-                return err(p.pos(), "only `i++` / `i--` / `i += n` / `i -= n` loop steps are supported");
             };
             p.expect_punct(')')?;
             let body = Box::new(parse_stmt(p)?);
@@ -804,7 +917,6 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // tells the caller nothing, and a silently accepted construct would be worse still.
         const REFUSED_STMT: &[(&str, &str)] = &[
             ("goto", "`goto` is not in this subset"),
-            ("struct", "`struct` is not in this subset"),
             ("typedef", "`typedef` is not in this subset"),
             ("__shared__", "`__shared__` memory is not in this subset"),
             ("static", "`static` storage is not in this subset"),
@@ -820,9 +932,17 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             };
             let name = p.expect_ident()?;
             p.expect_punct('[')?;
-            let count = match parse_expr(p)? {
-                Expr::Num(n) if n > 0 && n <= 48 * 1024 => n as u32,
-                _ => return err(p.pos(), "a __shared__ array needs a positive literal length"),
+            let len_expr = parse_expr(p)?;
+            let consts = p.types.consts.clone();
+            let count = match fold_const(&len_expr, &consts) {
+                Some(n) if n > 0 && n <= 48 * 1024 => n as u32,
+                Some(n) => return err(p.pos(), format!("a __shared__ array of {n} elements is out of range")),
+                None => {
+                    return err(
+                        p.pos(),
+                        "a __shared__ array needs a length known at compile time (a literal or a const local)",
+                    )
+                }
             };
             p.expect_punct(']')?;
             p.expect_punct(';')?;
@@ -846,6 +966,90 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                 return Ok(decl);
             }
         }
+        // `const struct ggml_tensor * node = cgraph->nodes[i];` - a tagged type: `struct X *p`, `union U u`.
+        // The tag was previously left to the expression path, which read `struct` as a variable and then died on
+        // the next identifier with "expected '='".
+        if matches!(s.as_str(), "struct" | "union" | "enum") {
+            let save = p.i;
+            p.i += 1;
+            let tag = match p.peek().clone() {
+                Tok::Ident(t) => { p.i += 1; t }
+                _ => { p.i = save; String::new() }
+            };
+            let mut stars = 0usize;
+            while p.peek() == &Tok::Punct('*') { stars += 1; p.i += 1; }
+            if !tag.is_empty() {
+                if let Tok::Ident(var) = p.peek().clone() {
+                    p.i += 1;
+                    let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+                    if p.peek() == &Tok::Punct(';') {
+                        p.i += 1;
+                        if stars > 0 {
+                            // any pointer-typed local is one 64-bit register
+                            p.types.ptr_structs.insert(var.clone(), tag.clone());
+                            return Ok(Stmt::Decl(var, init));
+                        }
+                        // by value: only a small aggregate can live in a register
+                        if let Some(def) = p.types.structs.get(&tag).cloned() {
+                            if def.size <= 8 {
+                                let fields: std::collections::BTreeMap<String, FType> = def
+                                    .fields
+                                    .iter()
+                                    .filter(|(_, _, off)| *off == 0)
+                                    .map(|(n, ft, _)| (n.clone(), ft.clone()))
+                                    .collect();
+                                p.types.unions.insert(var.clone(), fields.clone());
+                                let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect())];
+                                if let Some(e) = init {
+                                    if let Some((fname, _)) = fields.iter().next() {
+                                        out.push(Stmt::Assign(
+                                            Expr::UnionMember(var, fname.clone()),
+                                            e,
+                                        ));
+                                    }
+                                }
+                                return Ok(Stmt::Block(out));
+                            }
+                        }
+                    }
+                }
+            }
+            p.i = save;
+        }
+        // `ggml_bf16_t h;` - a local whose type is a small aggregate. One register holds it and the aggregate's
+        // members let `h.bits` read it, exactly as for a union declaration.
+        if let Some(FType::Struct(sn)) = resolve_type(&s, 0, &p.types.clone()) {
+            if let Some(def) = p.types.structs.get(&sn).cloned() {
+                if def.size <= 8 {
+                    p.i += 1;
+                    let var = p.expect_ident()?;
+                    let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+                    p.expect_punct(';')?;
+                    let fields: std::collections::BTreeMap<String, FType> = def
+                        .fields
+                        .iter()
+                        .filter(|(_, _, off)| *off == 0)
+                        .map(|(n, ft, _)| (n.clone(), ft.clone()))
+                        .collect();
+                    p.types.unions.insert(var.clone(), fields.clone());
+                    if init.is_some() {
+                        // assign through a member name so the value lands in the register
+                        if let Some((fname, fty)) = fields.iter().next() {
+                            let target = if matches!(fty, FType::U32 | FType::U8 | FType::S32) {
+                                Expr::UnionMember(var.clone(), fname.clone())
+                            } else {
+                                Expr::UnionMember(var.clone(), fname.clone())
+                            };
+                            return Ok(Stmt::Block(vec![
+                                Stmt::DeclUnion(var, fields.into_iter().collect()),
+                                Stmt::Assign(target, init.unwrap()),
+                            ]));
+                        }
+                    }
+                    return Ok(Stmt::DeclUnion(var, fields.into_iter().collect()));
+                }
+            }
+        }
         // declaration: `float4 v = a4[i];` - the vector form is separate because it is four registers, not one.
         if s == "float4" {
             p.i += 1;
@@ -866,10 +1070,45 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             | "int32_t" | "uint32_t" | "char" | "long" | "short" | "double")
             || resolve_type(&s, 0, &TypeTable::default()).is_some()
         {
+            let ty_word = s.clone();
             p.i += 1;
+            // `const float * rowx = ...` - a POINTER local. Stars before the name were not consumed, so the
+            // declaration parser asked for an identifier and found `*`.
+            let mut ptr = 0usize;
+            while p.peek() == &Tok::Punct('*') { ptr += 1; p.i += 1; }
             let var = p.expect_ident()?;
+            if ptr > 0 {
+                let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
+                p.expect_punct(';')?;
+                p.types.ptr_structs.insert(var.clone(), ty_word.clone());
+                return Ok(Stmt::Decl(var, init));
+            }
+            // `int idxs[32];` - a local array
+            if p.peek() == &Tok::Punct('[') {
+                p.i += 1;
+                let n = match parse_expr(p)? {
+                    Expr::Num(v) if v > 0 && v <= 1024 => v as u32,
+                    _ => return err(p.pos(), "a local array needs a positive literal length"),
+                };
+                p.expect_punct(']')?;
+                p.expect_punct(';')?;
+                let ty = match resolve_type(&s, 0, &p.types.clone()) {
+                    Some(FType::F32) => Ty::F32,
+                    Some(FType::U64) => Ty::U64,
+                    _ => Ty::U32,
+                };
+                return Ok(Stmt::DeclArray(var, ty, n));
+            }
             let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
             p.expect_punct(';')?;
+            if saw_const {
+                if let Some(e) = &init {
+                    let consts = p.types.consts.clone();
+                    if let Some(v) = fold_const(e, &consts) {
+                        p.types.consts.insert(var.clone(), v);
+                    }
+                }
+            }
             return Ok(Stmt::Decl(var, init));
         }
     }
@@ -1134,15 +1373,17 @@ fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
             _ => {}
         }
         match p.peek() {
-            Tok::Punct('+') => {
+            Tok::Punct(ref o @ ('+' | '-')) => {
+                let o = *o;
+                // `x++` and `x--` are statements, not sums: `+` followed by `+` must stop here, or this tier eats
+                // the first `+` and parse_atom then meets the second one ("unexpected token Punct('+')"). The
+                // token trail found it: Ident(ue4m3_exp) Punct('+') Punct('+') at the failure point.
+                if p.t.get(p.i + 1).map(|(t, _)| *t == Tok::Punct(o)).unwrap_or(false) {
+                    break;
+                }
                 p.i += 1;
                 let r = parse_term(p)?;
-                l = Expr::Bin('+', Box::new(l), Box::new(r));
-            }
-            Tok::Punct('-') => {
-                p.i += 1;
-                let r = parse_term(p)?;
-                l = Expr::Bin('-', Box::new(l), Box::new(r));
+                l = Expr::Bin(o, Box::new(l), Box::new(r));
             }
             _ => break,
         }
@@ -1285,7 +1526,9 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             // parse_arg, not parse_expr: `(a == b)` is a condition and appears inside parentheses all the time,
             // as in `if (!((m & (m - 1)) == 0))`.
-            let e = parse_arg(p)?;
+            // parse_cmp, not parse_arg: a parenthesised GROUP can contain `&&` and `||` as well as a comparison,
+            // as in `(fraction == 0.5f && (value & 1))`.
+            let e = parse_cmp(p)?;
             p.expect_punct(')')?;
             Ok(suffix(p, e))
         }
@@ -1353,7 +1596,17 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             Ok(Expr::Str(t))
         }
-        other => err(p.pos(), format!("unexpected token {other:?}")),
+        other => {
+            // Show the tokens that CAME BEFORE the failure: an operand expected at a `+` almost always means an
+            // earlier construct swallowed the operator or left the cursor mid-statement, and the surrounding
+            // tokens say which one.
+            let lo = p.i.saturating_sub(7);
+            let trail: Vec<String> = p.t[lo..=p.i.min(p.t.len() - 1)]
+                .iter()
+                .map(|(t, pos)| format!("{t:?}@{pos}"))
+                .collect();
+            err(p.pos(), format!("unexpected token {other:?} after [{}]", trail.join(" ")))
+        }
     }
 }
 
@@ -1370,6 +1623,8 @@ struct Ctx {
     /// Local aggregates (unions/small structs) as one register, with their member types, so `u.as_value` and
     /// `u.as_bits` read the same bytes as different types.
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
+    /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
+    local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
     /// (break label, continue label) for each enclosing loop, innermost last.
     loops: Vec<(String, String)>,
     /// `__device__` helpers, inlined at their call sites.
@@ -1431,7 +1686,7 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
     const INTRINSICS: &[&str] = &[
         "atomicAdd", "atomicExch", "atomicMax", "atomicMin", "atomicCAS",
         "__dp4a", "__shfl_down_sync", "__shfl_down", "__ballot_sync", "__syncthreads",
-        "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync",
+        "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync", "ggml_cuda_shfl_xor", "ggml_cuda_shfl_down",
     ];
     INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
@@ -1579,12 +1834,14 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
         Stmt::Continue => Stmt::Continue,
         Stmt::Barrier => Stmt::Barrier,
         Stmt::DeclUnion(n, m) => Stmt::DeclUnion(format!("{pfx}{n}"), m.clone()),
+        Stmt::DeclArray(n, ty, k) => Stmt::DeclArray(format!("{pfx}{n}"), *ty, *k),
     }
 }
 
 fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     let mut c = Ctx {
-        unions: std::collections::BTreeMap::new(),
+        unions: table.unions.clone(),
+        local_arrays: std::collections::BTreeMap::new(),
         prog: Program {
             arch: "sm_80".into(),
             entry: f.name.clone(),
@@ -1628,6 +1885,21 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
         // A local aggregate: ONE register holding its bytes, plus the member table so each access can pick a type.
         // Every member is at offset 0 (a union) or in one register (a small struct), which is what the punning
         // helpers in llama.cpp need; anything wider would need local memory and is refused by its own name later.
+        Stmt::DeclArray(name, ty, n) => {
+            if *n > 64 {
+                return Err(format!("local array `{name}[{n}]` is larger than 64 registers"));
+            }
+            let mut regs = Vec::with_capacity(*n as usize);
+            for _ in 0..*n {
+                let r = c.fresh(*ty, name);
+                if *ty != Ty::F32 {
+                    c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
+                }
+                regs.push(r);
+            }
+            c.local_arrays.insert(name.clone(), (regs, *ty));
+            Ok(())
+        }
         Stmt::DeclUnion(name, members) => {
             let bytes: usize = members.iter().map(|(_, ft)| ft.size(&TypeTable::default())).max().unwrap_or(4);
             if bytes > 8 {
@@ -1767,6 +2039,23 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 }
             }
             let (val, vt) = expr(c, rhs)?;
+            // `idxs[i] = n;` - a write into a register-file local array, constant index only.
+            if let Expr::Index(name, idx) = lhs {
+                if let Some((regs, ty)) = c.local_arrays.get(name).cloned() {
+                    let k = fold_const(idx, &std::collections::BTreeMap::new()).ok_or_else(|| {
+                        format!("`{name}[...]` needs a constant index: the ISA has no local memory")
+                    })?;
+                    if k < 0 || k as usize >= regs.len() {
+                        return Err(format!("`{name}[{k}]` is outside the declared length {}", regs.len()));
+                    }
+                    let dst = regs[k as usize].clone();
+                    match ty {
+                        Ty::F32 => c.prog.body.push(Instr::MovF32 { dst, src: val }),
+                        _ => c.prog.body.push(Instr::MovU32 { dst, src: val }),
+                    }
+                    return Ok(());
+                }
+            }
             // `v.x = expr;` writes one register of a vector local.
             if let Expr::VecComp(name, k) = lhs {
                 return match c.vec4_locals.get(name).cloned() {
@@ -2310,6 +2599,33 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 c.prog.body.push(Instr::ShflDown { src, delta, dst: dst.clone() });
                 Ok((dst, Ty::U32))
             }
+            // llama.cpp's own wrappers around a single shuffle instruction. Emitting the instruction is exactly
+            // what inlining the wrapper would produce: the wrapper is one line and passes the warp mask and width
+            // through to the intrinsic. The upstream `template<typename T>` form cannot be instantiated by our
+            // frontend yet, and refusing here would fail kernels that only ever wanted the instruction.
+            "__shfl_xor_sync" | "__shfl_xor" | "ggml_cuda_shfl_xor" => {
+                // arities: (value, lane_mask[, width[, mask]]) or (mask, value, lane_mask[, width])
+                let (vi, di) = match args.len() {
+                    2 if name == "ggml_cuda_shfl_xor" => (0usize, 1usize),
+                    2 => (0usize, 1usize),
+                    _ => (1usize, 2usize),
+                };
+                let (src, _) = expr(c, &args[vi])?;
+                let dst = c.fresh(Ty::U32, "shflx");
+                match fold_const(&args[di], &std::collections::BTreeMap::new()) {
+                    Some(v) if (0..32).contains(&v) => {
+                        c.prog.body.push(Instr::ShflXor { src, delta: v as u32, dst: dst.clone() });
+                    }
+                    // A mask that is only known at run time (the reduction loops pass `offset`) goes in a register:
+                    // `shfl.sync.bfly.b32 d, a, b, 0x1f, mask` takes b as an operand, so this is exact, not a
+                    // relaxation.
+                    _ => {
+                        let (delta, _) = expr(c, &args[di])?;
+                        c.prog.body.push(Instr::ShflXorV { src, delta, dst: dst.clone() });
+                    }
+                }
+                Ok((dst, Ty::U32))
+            }
             // `memcpy(&dst, &src, sizeof(T))` on two locals: a bit copy, which is exactly what it means and what
             // `mov.b32` does. This is how ggml reinterprets bits without a union. Anything else - a pointer target,
             // a size beyond one register pair - is refused by name rather than approximated.
@@ -2358,6 +2674,30 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             }
             // The float maths every kernel uses. expf/logf are built from the base-2 forms, which is what CUDA
             // does: expf(x) = ex2(x*log2 e), logf(x) = lg2(x)*ln2.
+            "floorf" | "ceilf" | "truncf" | "rintf" | "fminf" | "fmaxf" => {
+                let (x, _) = expr(c, &args[0])?;
+                let d = c.fresh(Ty::F32, "m");
+                match name.as_str() {
+                    "fminf" | "fmaxf" => {
+                        let (y, _) = expr(c, &args[1])?;
+                        if name == "fminf" {
+                            c.prog.body.push(Instr::MinF32 { a: x, b: y, dst: d.clone() });
+                        } else {
+                            c.prog.body.push(Instr::MaxF32 { a: x, b: y, dst: d.clone() });
+                        }
+                    }
+                    _ => {
+                        let mode = match name.as_str() {
+                            "floorf" => "rmi",
+                            "ceilf" => "rpi",
+                            "truncf" => "rzi",
+                            _ => "rni",
+                        };
+                        c.prog.body.push(Instr::CvtRoundF32 { mode: mode.to_string(), src: x, dst: d.clone() });
+                    }
+                }
+                Ok((d, Ty::F32))
+            }
             "sqrtf" | "fabsf" | "expf" | "logf" => {
                 if args.len() != 1 {
                     return Err(format!("{name} takes one argument"));
@@ -2407,6 +2747,15 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             Ok((dst, Ty::U32))
         }
         Expr::Index(name, idx) => {
+            // A local array lives in registers, so the index must fold to a constant at compile time.
+            if let Some((regs, ty)) = c.local_arrays.get(name).cloned() {
+                let k = fold_const(idx, &std::collections::BTreeMap::new())
+                    .ok_or_else(|| format!("`{name}[...]` needs a constant index: the ISA has no local memory"))?;
+                if k < 0 || k as usize >= regs.len() {
+                    return Err(format!("`{name}[{k}]` is outside the declared length {}", regs.len()));
+                }
+                return Ok((regs[k as usize].clone(), ty));
+            }
             // A `__shared__` array is not a variable in the register file: it has no base pointer in c.regs, and
             // its address comes from the shared window instead. Checking here is what keeps the two state spaces
             // from being confused - a global base would otherwise be added to a shared offset.
@@ -2868,6 +3217,13 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
         ("__FILE__", "\"input.cu\""),
         ("__LINE__", "0"),
         ("NULL", "0"),
+        // <cfloat> and <math.h>, which are dropped as system headers but whose constants are used directly.
+        ("FLT_MAX", "3.402823466e+38f"), ("FLT_MIN", "1.175494351e-38f"),
+        ("FLT_EPSILON", "1.192092896e-07f"), ("FLT_MIN_EXP", "(-125)"), ("FLT_MAX_EXP", "128"),
+        ("DBL_MAX", "1.7976931348623157e+308"), ("DBL_EPSILON", "2.220446049250313e-16"),
+        ("INFINITY", "__int_as_float(0x7f800000)"),
+        ("NAN", "__int_as_float(0x7fc00000)"),
+        ("M_PI", "3.14159265358979323846"),
     ] {
         defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
     }
@@ -3466,9 +3822,8 @@ fn nvidia_source(text: &str) -> Option<String> {
             return Some(format!("it carries the marker `{mark}`"));
         }
     }
-    if head.contains("#error this file is for cuda") || head.contains("__nv_") {
-        return Some("it is NVIDIA's CUDA C++ surface (`__nv_` macros)".into());
-    }
+    // NOT a `__nv_` check: llama.cpp's own `convert.cuh` uses `__nv_bfloat16` and would be refused for mentioning
+    // a vendor type - the gate has to test ownership, not vocabulary.
     None
 }
 
@@ -3748,6 +4103,10 @@ struct TypeTable {
     enums: std::collections::BTreeSet<String>,
     /// Local aggregates by variable name, with their member types.
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
+    /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
+    local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
+    /// Pointer locals declared as `struct X *p`, so `p->f` knows the struct without a parameter list.
+    ptr_structs: std::collections::BTreeMap<String, String>,
 }
 
 impl FType {

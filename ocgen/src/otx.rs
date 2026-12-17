@@ -128,9 +128,12 @@ pub enum Instr {
     // Without this, a reduction has to go through shared memory with bar.sync between steps; the CUDA Q4_K
     // kernel uses shfl and is 1.4x faster for exactly that reason.
     ShflDown { src: String, delta: u32, dst: String },
-    ShflXor { src: String, delta: u32, dst: String },   // butterfly: every lane sees the whole-warp result
+    ShflXor { src: String, delta: u32, dst: String },
+    /// `shfl.sync.bfly.b32` with the lane mask in a REGISTER: upstream reduction loops pass `offset` as a variable.
+    ShflXorV { src: String, delta: String, dst: String },   // butterfly: every lane sees the whole-warp result
     AbsF32 { src: String, dst: String },
     MaxF32 { a: String, b: String, dst: String },
+    MinF32 { a: String, b: String, dst: String },
     CvtRniS32 { src: String, dst: String },             // f32 -> s32, round to nearest (lrintf)
     SetF32 { dst: String, bits: u32 },                  // float literal as raw bits: no type punting needed
     DivF32 { a: String, b: String, dst: String },       // div.rn.f32, the same rounding CUDA's `/` uses
@@ -157,6 +160,8 @@ pub enum Instr {
     NotPred { src: String, dst: String },
     /// `mov.b32` - a pure bit copy between register classes. This is how a union member is read as the other type.
     MovBits { dst: String, src: String },
+    /// `cvt.<mode>.f32.f32` - round toward -inf, +inf, zero or nearest, which is floorf/ceilf/truncf/rintf.
+    CvtRoundF32 { mode: String, src: String, dst: String },
     SqrtF32 { src: String, dst: String },
     /// Base-2 exponential and logarithm. `expf` and `logf` are built from them, which is what CUDA's own
     /// implementations do: expf(x) = ex2(x*log2(e)), logf(x) = lg2(x)*ln(2).
@@ -433,10 +438,20 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "st.u64" => { need(2)?; Instr::StU64 { ptr: args[0].clone(), val: args[1].clone() } }
             "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "cvt.rmi.f32.f32" | "cvt.rpi.f32.f32" | "cvt.rzi.f32.f32" | "cvt.rni.f32.f32" => {
+                need(1)?;
+                let mode = lhs.trim_start_matches("cvt.").trim_end_matches(".f32.f32").to_string();
+                Instr::CvtRoundF32 { mode, src: args[0].clone(), dst: dst(&rhs)? }
+            }
             "sqrt.rn.f32" => { need(1)?; Instr::SqrtF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "ex2.approx.f32" => { need(1)?; Instr::Ex2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "lg2.approx.f32" => { need(1)?; Instr::Lg2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "and.pred" => { need(2)?; Instr::AndPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
+            "shfl.sync.bfly.b32" => {
+                // (dst, src, delta, clamp, mask) - the clamp and member mask are fixed by the 32-lane warp
+                if args.len() != 3 { need(3)?; }
+                Instr::ShflXorV { src: args[1].clone(), delta: args[2].clone(), dst: dst(&rhs)? }
+            }
             "mov.b32" => { need(1)?; Instr::MovBits { dst: dst(&rhs)?, src: args[0].clone() } }
             "not.pred" => { need(1)?; Instr::NotPred { src: args[0].clone(), dst: dst(&rhs)? } }
             "or.pred" => { need(2)?; Instr::OrPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
@@ -462,6 +477,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 }
                 Instr::ShflXor { src: args[0].clone(), delta, dst: dst(&rhs)? }
             }
+            "min.f32" => { need(2)?; Instr::MinF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "div.u32" => { need(2)?; Instr::DivU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
@@ -775,6 +791,9 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::Ex2F32 { src, dst } => s.push_str(&format!("\tex2.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::Lg2F32 { src, dst } => s.push_str(&format!("\tlg2.approx.f32\t{}, {};\n", r(dst), r(src))),
             Instr::AndPred { a, b, p } => s.push_str(&format!("\tand.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
+            Instr::CvtRoundF32 { mode, src, dst } => {
+                s.push_str(&format!("\tcvt.{mode}.f32.f32\t{}, {};\n", r(dst), r(src)))
+            }
             Instr::MovBits { dst, src } => s.push_str(&format!("\tmov.b32\t{}, {};\n", r(dst), r(src))),
             Instr::NotPred { src, dst } => s.push_str(&format!("\tnot.pred\t{}, {};\n", pr(dst), pr(src))),
             Instr::OrPred { a, b, p } => s.push_str(&format!("\tor.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
@@ -863,12 +882,21 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::OrU32 { a, b, dst } => {
                 s.push_str(&format!("\tor.b32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
+            Instr::ShflXorV { src, delta, dst } => {
+                s.push_str(&format!(
+                    "\tshfl.sync.bfly.b32\t{}, {}, {}, 0x1f, 0xffffffff;\n",
+                    r(dst), r(src), r(delta)
+                ));
+            }
             Instr::ShflXor { src, delta, dst } => {
                 s.push_str(&format!("\tshfl.sync.bfly.b32\t{}, {}, {}, 0x1f, 0xffffffff;\n",
                                     r(dst), r(src), delta));
             }
             Instr::AbsF32 { src, dst } => {
                 s.push_str(&format!("\tabs.f32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::MinF32 { a, b, dst } => {
+                s.push_str(&format!("\tmin.f32\t{}, {}, {};\n", r(dst), r(a), r(b)))
             }
             Instr::MaxF32 { a, b, dst } => {
                 s.push_str(&format!("\tmax.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
@@ -1224,6 +1252,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::OrPred { a, b, p } => format!("or.pred {}, {} -> {}", a, b, p),
             Instr::NotPred { src, dst } => format!("not.pred {} -> {}", src, dst),
             Instr::MovBits { dst, src } => format!("mov.b32 {} <- {}", dst, src),
+            Instr::CvtRoundF32 { mode, src, dst } => format!("cvt.{mode}.f32.f32 {} -> {}", src, dst),
             Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
             Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),
             Instr::Lg2F32 { src, dst } => format!("lg2.approx.f32 {} -> {}", src, dst),
@@ -1257,6 +1286,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::ShflDown { src, delta, dst } => format!("shfl.down {}, {} -> {}", src, delta, dst),
             Instr::ShflXor { src, delta, dst } => format!("shfl.xor {}, {} -> {}", src, delta, dst),
             Instr::MaxF32 { a, b, dst } => format!("max.f32 {}, {} -> {}", a, b, dst),
+            Instr::MinF32 { a, b, dst } => format!("min.f32 {}, {} -> {}", a, b, dst),
             Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
             Instr::SetF32 { dst, bits } => format!("setf {} -> {}", f32::from_bits(*bits), dst),
             Instr::DivF32 { a, b, dst } => format!("div.f32 {}, {} -> {}", a, b, dst),

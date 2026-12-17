@@ -38,6 +38,16 @@ def load(path):
     return sm, k
 
 
+def _r16_refusal():
+    sys.stderr.write(
+        "REFUSED: no corpus to measure.\n"
+        "  Vendor images are allowed only as LOCAL RE INPUT in .cache/ (gitignored, never committed,\n"
+        "  never a build dependency). Supply them with tests/fetch_vendor_cubins.sh, or point\n"
+        "  OC_CUBIN_CACHE at our own artefacts from tests/make_own_cubin.sh. Nothing is measured\n"
+        "  and nothing is claimed until then.\n")
+    sys.exit(3)
+
+
 def main(argv):
     d_in = argv[1] if len(argv) > 1 and not argv[1].startswith('--') else os.environ.get('OC_CUBIN_CACHE',
                                                                                          '.cache/vendor-cubins')
@@ -46,8 +56,13 @@ def main(argv):
     else:
         archs = [70, 75, 80]
 
+    corpus = sorted(glob.glob(os.path.join(d_in, '*.bin')))
+    if not corpus:
+        # An empty corpus used to print "0 kernels built" and return 2, which reads like a result. It is a refusal:
+        # nothing was measured. Say so, and say why the corpus cannot be NVIDIA's any more (R16).
+        _r16_refusal()
     per = defaultdict(dict)
-    for f in sorted(glob.glob(os.path.join(d_in, '*.bin'))):
+    for f in corpus:
         r = load(f)
         if not r:
             continue
