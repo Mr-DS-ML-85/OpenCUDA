@@ -73,9 +73,57 @@ int main(int argc, char** argv) {
           printf("    %-32s %d%s\n", nm[a], v, rcc ? "  (query failed)" : ""); } }
     static unsigned long long params[128];            // zeroed parameter space
     void* args[1] = { params };
-    if (argc > 5 && atoi(argv[5]) == 0) args[0] = NULL;   // some kernels declare no parameters at all
-    unsigned bs = (argc > 3) ? (unsigned)atoi(argv[3]) : 32;
-    unsigned shm = (argc > 4) ? (unsigned)atoi(argv[4]) : 0;
+    unsigned bs = 32, shm = 0, bufbytes = 0;
+    int nullargs = 0, argidx = 0, ptrfill = 1;
+    unsigned long long argpos = 0, argval = 0;
+    /* Flags. The positional form (threads, shared, params-flag) still works, because every earlier measurement
+     * was taken with it and a harness that silently changes meaning invalidates its own history. */
+    for (int a = 3; a < argc; a++) {
+        if (!strcmp(argv[a], "--buf") && a + 1 < argc) { bufbytes = (unsigned)strtoul(argv[++a], NULL, 0); }
+        else if (!strcmp(argv[a], "--threads") && a + 1 < argc) { bs = (unsigned)atoi(argv[++a]); }
+        else if (!strcmp(argv[a], "--nullargs")) { nullargs = 1; }
+        else if (!strcmp(argv[a], "--fill") && a + 1 < argc) { ptrfill = strcmp(argv[++a], "cd") != 0; }
+        else if (!strcmp(argv[a], "--arg") && a + 1 < argc) { argpos = argidx++; argval = strtoull(argv[++a], NULL, 0); }
+        else if (a == 3) bs = (unsigned)atoi(argv[a]);
+        else if (a == 4) shm = (unsigned)atoi(argv[a]);
+        else if (a == 5 && atoi(argv[a]) == 0) nullargs = 1;
+    }
+
+    /* THE WRITE CHANNEL. A device buffer is allocated, filled with a known pattern and passed as parameter 0,
+     * then read back after synchronize. Without it a probe can only see whether a kernel returned - which cannot
+     * distinguish an add from a load from a no-op. With it, "what did this instruction do to memory" becomes a
+     * measurement. The pattern is 0xCD per byte on purpose: it is not a plausible result of anything. */
+    void* dbuf = NULL;
+    unsigned char* fill = NULL;
+    { typedef int (*fn_alloc)(void**, size_t); typedef int (*fn_cpy)(void*, const void*, size_t);
+      fn_alloc cuMemAlloc = (fn_alloc)dlsym(h, "cuMemAlloc_v2");
+      fn_cpy cuMemcpyHtoD = (fn_cpy)dlsym(h, "cuMemcpyHtoD_v2");
+      fn_cpy cuMemcpyDtoH = (fn_cpy)dlsym(h, "cuMemcpyDtoH_v2");
+      if (bufbytes) {
+          rc = cuMemAlloc(&dbuf, bufbytes);
+          if (rc) { printf("cuMemAlloc %d %s\n", rc, en(rc)); return 2; }
+          /* The fill pattern matters more than it looks. Filling with 0xCD makes every pointer the kernel reads
+           * OUT OF the buffer a garbage address, so a struct-of-pointers kernel faults before writing anything -
+           * which is exactly what happened. Filling every 8-byte slot with the buffer's own address makes those
+           * pointers point back at valid memory, so a kernel can walk one level of indirection. --fill cd asks
+           * for the old pattern, which is still the clearest way to see whether anything was written. */
+          fill = malloc(bufbytes);
+          for (unsigned i = 0; i + 8 <= bufbytes; i += 8) {
+              unsigned long long self = (unsigned long long)(size_t)dbuf;
+              memcpy(fill + i, &self, 8);
+          }
+          if (ptrfill == 0) memset(fill, 0xCD, bufbytes);
+          rc = cuMemcpyHtoD(dbuf, fill, bufbytes);
+          if (rc) { printf("cuMemcpyHtoD %d %s\n", rc, en(rc)); return 2; }
+          /* EVERY parameter slot gets the buffer address, not just the first. These kernels take a STRUCT of
+           * pointers (SparseTensorsParams and friends), so filling slot 0 alone leaves the others null and the
+           * kernel faults on the first field it touches - which is what the first version measured. */
+          for (int i = 0; i < 32; i++) params[i] = (unsigned long long)(size_t)dbuf;
+          if (argidx) params[argpos < 32 ? (int)argpos : 0] = argval;   // an explicit override, if asked for
+          printf("write channel   %u-byte device buffer at %p, filled %s\n", bufbytes, dbuf,
+                 ptrfill ? "with its own address (so pointer fields point back at valid memory)" : "0xCD");
+      }
+      (void)cuMemcpyDtoH; }
     // opt in to large dynamic shared memory, as applications do for these kernels
     { typedef int (*fn_setattr)(void*, int, int);
       fn_setattr cuFuncSetAttribute = (fn_setattr)dlsym(h, "cuFuncSetAttribute");
@@ -85,6 +133,31 @@ int main(int argc, char** argv) {
     printf("launch          %3d %s\n", rc, en(rc)); if (rc) return 1;
     rc = cuCtxSynchronize();
     printf("synchronize     %3d %s\n", rc, en(rc));
+
+    if (bufbytes && dbuf) {
+        typedef int (*fn_cpy)(void*, const void*, size_t);
+        fn_cpy cuMemcpyDtoH = (fn_cpy)dlsym(h, "cuMemcpyDtoH_v2");
+        unsigned char* got = malloc(bufbytes);
+        memset(got, 0, bufbytes);
+        int r2 = cuMemcpyDtoH(got, dbuf, bufbytes);
+        if (r2) { printf("readback       %3d %s\n", r2, en(r2)); }
+        else {
+            int changed = memcmp(got, fill, bufbytes) != 0;
+            printf("buffer         %s\n", changed ? "CHANGED by the kernel" : "unchanged (matches the fill pattern)");
+            printf("readback[0..31]");
+            for (unsigned i = 0; i < 32 && i < bufbytes; i++) printf(" %02x", got[i]);
+            printf("\n");
+            /* the first word that differs, and its value: this is the number an encoder test compares */
+            for (unsigned i = 0; i + 8 <= bufbytes; i += 8) {
+                unsigned long long v; memcpy(&v, got + i, 8);
+                if (v != 0xCDCDCDCDCDCDCDCDULL && memcmp(got + i, fill + i, 8) != 0) {
+                    printf("first non-pattern u64 at byte %u: 0x%016llx (%llu)\n", i, v, v);
+                    break;
+                }
+            }
+        }
+        free(got);
+    }
     printf("%s\n", rc ? "FAIL (kernel faulted)" : "PASS (our instructions ran)");
     return rc ? 1 : 0;
 }

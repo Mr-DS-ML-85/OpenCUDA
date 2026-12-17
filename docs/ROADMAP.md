@@ -101,6 +101,31 @@ A refusal or a dead end goes into the spec with the exact measurement that produ
 next step: "patched vendor `.text` answers 715 ILLEGAL_INSTRUCTION on all 27 kernels, so a patched kernel cannot
 be the harness" is what redirected the work to building our own module.
 
+### 9. The write channel — observe memory, not just return codes
+
+`build/launch_params <cubin> <kernel> --buf <bytes>` allocates a device buffer, fills it, passes its address as
+**every** parameter slot, launches, and copies the buffer back:
+
+```
+write channel   4096-byte device buffer at 0x1000a400000, filled with its own address
+synchronize       0 SUCCESS
+buffer         unchanged (matches the fill pattern)
+readback[0..31] 00 00 40 0a 00 01 00 00 ...
+```
+
+Two details are the whole value of it. **Fill every slot**, because these kernels take a *struct of pointers* and a
+null neighbour faults before anything is written. And **fill with the buffer's own address**, because filling with
+`0xCD` makes every pointer the kernel reads out of the buffer a garbage address — the first version did that and
+every kernel faulted `700`, which looked like the kernel refusing to run rather than the fill being wrong.
+
+Why it exists: a probe that only sees "did the kernel return" cannot tell an add from a load from a no-op. This
+makes "what did this instruction do to memory" a measurement instead of an inference. `--fill cd` is still the
+clearest way to see whether anything was written at all.
+
+Gate: `tests/write_channel_test.sh`. It asserts the round trip and **does not** assert that a kernel wrote
+anything: no store instruction can be encoded yet, and the library kernels here need real tensor descriptors
+rather than pointers into a scratch buffer. That boundary is printed by the gate itself.
+
 ### The tools, by question
 
 | question | tool |
@@ -112,6 +137,8 @@ be the harness" is what redirected the work to building our own module.
 | what is the instruction format? | `tests/sass80_survey.sh`, `sass80_fields.py`, `sass80_anchors.py` |
 | will the driver load it? | `tests/cubin_load.c`, `/tmp/launch_params.c` pattern (load → resolve → attributes → launch) |
 | build our own module | `tests/sm80_minkernel.py` (sm_80), `otxas/` (sm_35) |
+| did a kernel write to memory? | `build/launch_params … --buf N` (the write channel) |
+| what does a word do? | `tests/sass80_effect_probe.sh` (behaviour, not frequency) |
 
 ## Current state (verified, with the command that proves it)
 

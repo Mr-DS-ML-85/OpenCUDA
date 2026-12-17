@@ -69,6 +69,7 @@ GROUPS = [
         ('tests/helpers/launch_params.c', 'the load/resolve/attribute/launch harness; dlopen, no CUDA toolkit'),
         ('tests/build_launch_params.sh', 'build that harness into build/launch_params'),
         ('tests/fetch_vendor_cubins.sh', 'populate .cache/vendor-cubins; refuses honestly on CUDA 13 (compressed)'),
+        ('tests/write_channel_test.sh', 'device memory filled, passed as parameters and read back (the write channel)'),
         ('tests/fixtures/rel16_zero.bin', 'a 16-byte empty .nv.rel.action: its presence is load-critical, its content is not'),
         ('tests/sm80_onekernel_test.sh', 'a module WE assemble loads, launches and syncs 0 with our instruction in it'),
         ('tests/sass80_effect_probe.sh', 'classify an instruction word by what it does to a faulting kernel'),

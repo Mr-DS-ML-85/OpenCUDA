@@ -204,8 +204,21 @@ The first harvest scanned every `SHT_PROGBITS` section, which includes `.nv.cons
 so most of its words came back `715 invalid` and the table classified nothing. Harvesting must be restricted to
 `.text.` sections **by name**, and the script now does that.
 
-### Limit of this method
+### Limit of this method, and the channel that lifts part of it
 
 It cannot name an arithmetic effect. "No-op-like" means only "does not transfer control"; the word may add, load,
-or shuffle registers and this probe cannot tell. That requires a write channel: a device buffer passed as a
-parameter, filled with a known pattern, read back after the launch.
+or shuffle registers and this probe cannot tell.
+
+The write channel now exists (`build/launch_params … --buf N`, gate `tests/write_channel_test.sh`): a device
+buffer is filled, passed as every parameter slot, and copied back after the launch. Two measured details make the
+difference between it working and appearing to fail:
+
+* **every** slot must point at the buffer — these kernels take a struct of pointers, and one null neighbour faults
+  before anything is written;
+* the fill must be the buffer's **own address**, not `0xCD` — with `0xCD` every pointer the kernel reads out of the
+  buffer is a garbage address, so every kernel answered `700` and the fill, not the kernel, was at fault.
+
+What remains unproven is the case that matters for the encoder: **a kernel writing a value of our choosing**. That
+needs a store instruction we cannot encode yet, and the library kernels available here need real tensor
+descriptors rather than pointers into a scratch buffer. `tests/write_channel_test.sh` prints that boundary as
+`OPEN` rather than implying it is done.
