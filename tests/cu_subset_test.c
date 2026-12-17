@@ -80,6 +80,10 @@ int main(void) {
         {"compound +=",              "n[i] += 5;",                           "add.s32"},
         {"compound *=",              "n[i] *= 2;",                           "mul.lo.s32"},
         {"__ballot_sync",            "n[i] = __ballot_sync(4294967295u, n[i] < 4);", "vote.sync.ballot"},
+        {"switch",                   "switch (n[i]) { case 1: n[i] = 2; break; default: n[i] = 3; }", "bra"},
+        {"cast int->float",          "c[i] = (float)n[i];",                 "cvt.rn.f32.s32"},
+        {"cast float->int",          "n[i] = (int)a[i];",                   "cvt.rni.s32.f32"},
+        {"ternary",                  "c[i] = (a[i] > 1.0f) ? a[i] : b[i];", "bra"},
         {"isolated threadIdx.x",     "n[i] = threadIdx.x;",                 "%tid.x"},
         {"isolated blockIdx.x",      "n[i] = blockIdx.x;",                  "%ctaid.x"},
         {"isolated blockDim.x",      "n[i] = blockDim.x;",                  "%ntid.x"},
@@ -117,9 +121,9 @@ int main(void) {
 
     /* ---------------- REFUSED: construct -> the word its error must name ---------------- */
     struct { const char *what; const char *body; const char *names; } ref[] = {
-        {"cast (float)",    "c[i] = (float)n[i];",                  "cast `(float)`"},
-        {"switch",          "switch (n[i]) { }",                     "`switch`"},
-        {"unknown intrinsic","__ballot_sync(4294967295u);",           "`__ballot_sync`"},
+        // a call STATEMENT to an undefined function is dropped and recorded (diagnostic paths like ggml_abort);
+        // a call whose VALUE is needed cannot be dropped, so it must fail and name the function
+        {"unknown intrinsic","n[i] = __frobnicate(1);",                "__frobnicate"},
     };
     printf("  REFUSED constructs (must fail AND name the construct)\n");
     for (unsigned i = 0; i < sizeof(ref) / sizeof(ref[0]); i++) {

@@ -672,6 +672,41 @@ int main(void) {
         } else fails++;
     }
 
+    /* ---------------- switch: arms, break and default ---------------- */
+    printf("  switch\n");
+    {
+        const char *src =
+            "__global__ void sw(int *n) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  int v = n[i] % 4;\n"
+            "  switch (v) {\n"
+            "    case 0: n[i] = 10; break;\n"
+            "    case 1: n[i] = 20; break;\n"
+            "    case 2: n[i] = 30;\n"
+            "    default: n[i] = 40; break;\n"
+            "  }\n"
+            "}\n";
+        int *A = malloc(N * sizeof(int)), *ref = malloc(N * sizeof(int));
+        for (int i = 0; i < N; i++) {
+            A[i] = i;
+            int v = i % 4;
+            /* case 2 falls through to default, exactly as C specifies */
+            ref[i] = (v == 0) ? 10 : (v == 1) ? 20 : 40;
+        }
+        oc_devptr dA;
+        ck("switch buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "sw", args, N / 64, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0;
+            for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      %d of %d wrong; first four: %d %d %d %d (expected %d %d %d %d)\n",
+                   w, N, A[0], A[1], A[2], A[3], ref[0], ref[1], ref[2], ref[3]);
+            ck("switch picks the right arm and falls through like C", w == 0);
+        } else fails++;
+        free(A); free(ref);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }

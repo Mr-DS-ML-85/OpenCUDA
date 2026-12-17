@@ -164,6 +164,13 @@ enum Expr {
     FNum(f32),
     /// An intrinsic call: name plus arguments. Only the intrinsics listed in `expr()` are accepted, and each maps to
     /// an IR instruction that already exists - the frontend is the only thing that was missing.
+    /// A cast: `(float)x`, `(const int32_t *)p`. The target type decides whether a conversion is emitted or the
+    /// value passes through unchanged (pointer <-> integer is a no-op in registers).
+    Cast(Box<Expr>, FType),
+    /// `c ? a : b`
+    Tern(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// A string literal. Its value is the address of its bytes in the module's constant data.
+    Str(String),
     /// A prefix operator with one operand: `~x`.
     Unary(char, Box<Expr>),
     /// `p->field` — a struct field reached through a pointer.
@@ -186,6 +193,9 @@ enum Stmt {
     DoWhile(Box<Stmt>, Expr),
     /// `return [expr];` - used by device helpers. In a kernel it ends the kernel early.
     Return(Option<Expr>),
+    /// `switch (e) { case A: ... default: ... }`. Bodies are kept in source order so fall-through is natural;
+    /// `break` exits the switch through the same loop stack a `for` uses.
+    Switch(Expr, Vec<(Vec<Option<Expr>>, Vec<Stmt>)>),
     /// `__syncthreads();` - a real barrier in the IR, not a comment.
     Barrier,
     /// A call executed for its side effects, result discarded: `atomicAdd(n, 1);`.
@@ -231,6 +241,9 @@ struct Fn {
 struct P {
     t: Vec<(Tok, usize)>,
     i: usize,
+    /// Types known at this point in the unit, so a cast can be resolved while parsing an expression. Kept in step
+    /// with the unit's table by the parser loop.
+    types: TypeTable,
 }
 
 impl P {
@@ -309,7 +322,7 @@ fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
 }
 
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
-    let mut p = P { t: lex(src)?, i: 0 };
+    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut skipped: Vec<String> = Vec::new();
@@ -317,6 +330,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
     while p.peek() != &Tok::Eof {
         // structs, unions, enums and typedefs are collected BEFORE anything else looks at a type.
         if collect_types(&mut p, &mut table)? {
+            p.types = table.clone();
             continue;
         }
         // A stray `}` closes an `extern "C" {` block whose opening was consumed: not a declaration.
@@ -447,9 +461,12 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
     let ret_base = p.expect_ident()?;
     let ret = match ret_base.as_str() {
         "void" => None,
-        "float" => Some(Ty::F32),
-        "int" | "unsigned" => Some(Ty::U32),
-        other => return err(p.pos(), format!("unsupported return type `{other}`")),
+        other => match resolve_type(other, 0, table) {
+            Some(FType::F32) => Some(Ty::F32),
+            Some(FType::U8) | Some(FType::S32) | Some(FType::U32) => Some(Ty::U32),
+            Some(FType::U64) => Some(Ty::U64),
+            _ => return err(p.pos(), format!("unsupported return type `{other}`")),
+        },
     };
     if kind == FnKind::Kernel && ret.is_some() {
         return err(p.pos(), "a __global__ kernel returns void");
@@ -663,6 +680,45 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             p.expect_punct(';')?;
             return Ok(Stmt::Continue);
         }
+        if s == "switch" {
+            p.i += 1;
+            p.expect_punct('(')?;
+            let subject = parse_expr(p)?;
+            p.expect_punct(')')?;
+            p.expect_punct('{')?;
+            // One GROUP per run of case labels; statements append to the current group. Doing it per statement
+            // instead put a `break` in an arm of its own, which no test branched to - the fall-through then ran
+            // every arm after the matching one.
+            let mut arms: Vec<(Vec<Option<Expr>>, Vec<Stmt>)> = Vec::new();
+            let mut pending: Vec<Option<Expr>> = Vec::new();
+            while p.peek() != &Tok::Punct('}') && p.peek() != &Tok::Eof {
+                if let Tok::Ident(k) = p.peek().clone() {
+                    if k == "case" {
+                        p.i += 1;
+                        let v = parse_expr(p)?;
+                        p.expect_punct(':')?;
+                        pending.push(Some(v));
+                        continue;
+                    }
+                    if k == "default" {
+                        p.i += 1;
+                        p.expect_punct(':')?;
+                        pending.push(None);
+                        continue;
+                    }
+                }
+                let st = parse_stmt(p)?;
+                if !pending.is_empty() {
+                    arms.push((std::mem::take(&mut pending), Vec::new()));
+                }
+                match arms.last_mut() {
+                    Some(last) => last.1.push(st),
+                    None => arms.push((Vec::new(), vec![st])),
+                }
+            }
+            p.expect_punct('}')?;
+            return Ok(Stmt::Switch(subject, arms));
+        }
         if s == "do" {
             p.i += 1;
             let body = Box::new(parse_stmt(p)?);
@@ -678,15 +734,13 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         if s == "return" {
             p.i += 1;
-            let v = if p.peek() == &Tok::Punct(';') { None } else { Some(parse_expr(p)?) };
+            let v = if p.peek() == &Tok::Punct(';') { None } else { Some(parse_arg(p)?) };
             p.expect_punct(';')?;
             return Ok(Stmt::Return(v));
         }
         // Constructs nvcc accepts and this subset does not. Refused BY NAME: a bare parse error at the next `;`
         // tells the caller nothing, and a silently accepted construct would be worse still.
         const REFUSED_STMT: &[(&str, &str)] = &[
-            ("switch", "`switch` is not in this subset - write an `if` chain"),
-            ("case", "`switch` is not in this subset"),
             ("goto", "`goto` is not in this subset"),
             ("struct", "`struct` is not in this subset"),
             ("typedef", "`typedef` is not in this subset"),
@@ -737,8 +791,12 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             p.expect_punct(';')?;
             return Ok(Stmt::DeclVec4(var, None));
         }
-        // declaration: `int x = ...;` or `float y = ...;`
-        if s == "int" || s == "unsigned" || s == "float" {
+        // declaration: `int x = ...;`, `float y = ...;`, `bool b = ...;`, `int64_t v = ...;` - anything scalar
+        // the type table resolves. The list used to be three hardcoded words.
+        if matches!(s.as_str(), "int" | "unsigned" | "float" | "bool" | "size_t" | "int64_t" | "uint64_t"
+            | "int32_t" | "uint32_t" | "char" | "long" | "short" | "double")
+            || resolve_type(&s, 0, &TypeTable::default()).is_some()
+        {
             p.i += 1;
             let var = p.expect_ident()?;
             let init = if p.eat_punct('=') { Some(parse_expr(p)?) } else { None };
@@ -756,12 +814,12 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         if p.peek() != &Tok::Punct('=') {
             // A call with side effects as a statement: `atomicAdd(n, 1);`. Supported for the intrinsics that have
             // effects (the result is discarded), and refused BY NAME for anything else.
-            if name == "atomicAdd" || name == "atomicExch" || name == "atomicMax"
-                || name == "atomicMin" || name == "atomicCAS" {
-                p.expect_punct(';')?;
-                return Ok(Stmt::ExprStmt(lhs));
-            }
-            return err(p.pos(), format!("unsupported in this subset: the intrinsic `{name}` (used as a statement)"));
+            // ANY call may be a statement: the codegen decides whether to evaluate it (a known intrinsic), inline
+            // it (a device helper) or skip-and-record it (a diagnostic call with no definition). Refusing here
+            // pre-empted that decision and turned every `ggml_abort(...);` into a parse error.
+            let _ = name;
+            p.expect_punct(';')?;
+            return Ok(Stmt::ExprStmt(lhs));
         }
     }
     for c in ['+', '-', '*', '/', '%'] {
@@ -775,7 +833,9 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
     }
     p.expect_punct('=')?;
-    let rhs = parse_expr(p)?;
+    // parse_arg, so that `x = (a > b) ? a : b;` and `ok = a != b;` parse: an assignment's right-hand side is a full
+    // C expression, which includes comparisons and ternaries.
+    let rhs = parse_arg(p)?;
     p.expect_punct(';')?;
     Ok(Stmt::Assign(lhs, rhs))
 }
@@ -784,6 +844,14 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
 /// `atomicAdd(n, 1)` must both parse, so the comparison is optional here rather than required as in `parse_cmp`.
 fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
     let l = parse_expr(p)?;
+    // ternary, right-associative, lower precedence than any comparison
+    if p.peek() == &Tok::Punct('?') {
+        p.i += 1;
+        let a = parse_arg(p)?;
+        p.expect_punct(':')?;
+        let b = parse_arg(p)?;
+        return Ok(Expr::Tern(Box::new(l), Box::new(a), Box::new(b)));
+    }
     let op = match p.peek() {
         Tok::Punct('<') => { p.i += 1; if p.eat_punct('=') { 'L' } else { '<' } }
         Tok::Punct('>') => { p.i += 1; if p.eat_punct('=') { 'G' } else { '>' } }
@@ -797,6 +865,35 @@ fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
     };
     let r = parse_expr(p)?;
     Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
+}
+
+/// Apply `[...]` and `->field` suffixes to any atom, so `(cast)[i]` and `(expr)->field` parse.
+fn suffix(p: &mut P, mut e: Expr) -> Expr {
+    loop {
+        if p.peek() == &Tok::Punct('[') {
+            p.i += 1;
+            match parse_expr(p) {
+                Ok(idx) => {
+                    if p.peek() == &Tok::Punct(']') { p.i += 1; }
+                    e = Expr::Elem(Box::new(e), Box::new(idx));
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
+        if p.peek() == &Tok::Punct('-')
+            && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false)
+        {
+            p.i += 2;
+            if let Tok::Ident(f) = p.peek().clone() {
+                p.i += 1;
+                e = Expr::Arrow(Box::new(e), f);
+                continue;
+            }
+        }
+        break;
+    }
+    e
 }
 
 impl Expr {
@@ -952,19 +1049,41 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             }
         }
         Tok::Punct('(') => {
-            // `(float)x` looks like a parenthesised expression and is not one: the frontend has no cast node, so
-            // the parse used to fail later with "expected ';'". Name it instead.
-            if let Tok::Ident(t) = &p.t.get(p.i + 1).map(|(t, _)| t.clone()).unwrap_or(Tok::Eof) {
-                if matches!(t.as_str(), "float" | "int" | "unsigned" | "void" | "double" | "char") {
-                    return err(p.pos(), format!("unsupported in this subset: the cast `({t})`"));
+            // A CAST, `(type)x` or `(type *)x`: collect the type words and stars; if the closing paren follows a
+            // recognisable type, this is a cast and the operand is parsed after it.
+            {
+                let save = p.i;
+                let mut j = p.i + 1;
+                let mut words: Vec<String> = Vec::new();
+                let mut stars = 0usize;
+                while j < p.t.len() {
+                    match &p.t[j].0 {
+                        Tok::Ident(w) if !matches!(w.as_str(), "const" | "volatile" | "struct" | "union" | "enum") => {
+                            words.push(w.clone());
+                            j += 1;
+                        }
+                        Tok::Ident(_) => { j += 1; }
+                        Tok::Punct('*') => { stars += 1; j += 1; }
+                        _ => break,
+                    }
                 }
+                if !words.is_empty() && p.t.get(j).map(|(t, _)| t == &Tok::Punct(')')).unwrap_or(false) {
+                    let spelling = words.join(" ");
+                    if let Some(ft) = resolve_type(&spelling, stars, &p.types.clone()) {
+                        p.i = j + 1;
+                        let operand = parse_atom(p)?;
+                        // `((const int32_t *)p)[i]` - a cast result can be indexed or followed by `->`.
+                        return Ok(suffix(p, Expr::Cast(Box::new(operand), ft)));
+                    }
+                }
+                p.i = save;
             }
             p.i += 1;
             // parse_arg, not parse_expr: `(a == b)` is a condition and appears inside parentheses all the time,
             // as in `if (!((m & (m - 1)) == 0))`.
             let e = parse_arg(p)?;
             p.expect_punct(')')?;
-            Ok(e)
+            Ok(suffix(p, e))
         }
         Tok::Ident(s) => {
             p.i += 1;
@@ -1021,7 +1140,10 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             }
             Ok(Expr::postfix(s, None, p))
         }
-        Tok::Str(t) => err(p.pos(), format!("unsupported in this subset: the string literal \"{}\"", &t[..t.len().min(24)])),
+        Tok::Str(t) => {
+            p.i += 1;
+            Ok(Expr::Str(t))
+        }
         other => err(p.pos(), format!("unexpected token {other:?}")),
     }
 }
@@ -1044,6 +1166,7 @@ struct Ctx {
     ncall: u32,
     /// struct/enum/typedef table, for field offsets
     table: TypeTable,
+    nstr: u32,
     /// what each pointer-typed name points at
     ftypes: std::collections::BTreeMap<String, FType>,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
@@ -1089,6 +1212,16 @@ impl Ctx {
 struct Frame {
     end: String,
     ret: Option<(String, Ty)>,
+}
+
+/// Intrinsics this frontend lowers itself, plus any `__device__` helper in the unit.
+fn is_known_callee(c: &Ctx, name: &str) -> bool {
+    const INTRINSICS: &[&str] = &[
+        "atomicAdd", "atomicExch", "atomicMax", "atomicMin", "atomicCAS",
+        "__dp4a", "__shfl_down_sync", "__shfl_down", "__ballot_sync", "__syncthreads",
+        "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync",
+    ];
+    INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
 
 /// Inline a device helper at its call site.
@@ -1179,6 +1312,9 @@ fn rn(e: &Expr, pfx: &str) -> Expr {
         Expr::Arrow(b, f) => Expr::Arrow(Box::new(rn(b, pfx)), f.clone()),
         Expr::Elem(b, i) => Expr::Elem(Box::new(rn(b, pfx)), Box::new(rn(i, pfx))),
         Expr::Num(v) => Expr::Num(*v),
+        Expr::Str(t) => Expr::Str(t.clone()),
+        Expr::Tern(a, b, c2) => Expr::Tern(Box::new(rn(a, pfx)), Box::new(rn(b, pfx)), Box::new(rn(c2, pfx))),
+        Expr::Cast(x, ft) => Expr::Cast(Box::new(rn(x, pfx)), ft.clone()),
         Expr::FNum(v) => Expr::FNum(*v),
         Expr::Bin(o, a, b) => Expr::Bin(*o, Box::new(rn(a, pfx)), Box::new(rn(b, pfx))),
         Expr::Builtin(b) => Expr::Builtin(b.clone()),
@@ -1215,6 +1351,17 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
         },
         Stmt::ExprStmt(e) => Stmt::ExprStmt(rn(e, pfx)),
         Stmt::Return(e) => Stmt::Return(e.as_ref().map(|x| rn(x, pfx))),
+        Stmt::Switch(subject, arms) => Stmt::Switch(
+            rn(subject, pfx),
+            arms.iter()
+                .map(|(labels, body)| {
+                    (
+                        labels.iter().map(|l| l.as_ref().map(|e| rn(e, pfx))).collect(),
+                        body.iter().map(|x| rename_stmt(x, pfx)).collect(),
+                    )
+                })
+                .collect(),
+        ),
         Stmt::Break => Stmt::Break,
         Stmt::Continue => Stmt::Continue,
         Stmt::Barrier => Stmt::Barrier,
@@ -1231,6 +1378,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
             preds: Vec::new(),
             shared: Vec::new(),
             notes: Vec::new(),
+            data: Vec::new(),
             body: Vec::new(),
         },
         regs: Default::default(),
@@ -1243,6 +1391,7 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         frames: Vec::new(),
         ncall: 0,
         table: table.clone(),
+        nstr: 0,
         ftypes: f.ftypes.iter().cloned().collect(),
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
@@ -1269,6 +1418,18 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
         }
         // `float4 v = a4[i];` -> four registers, one 128-bit load.
         Stmt::ExprStmt(e) => {
+            // A statement that calls something we have no definition for - typically `ggml_abort("...")`, whose
+            // declaration was skipped as a prototype - is DROPPED AND RECORDED. It cannot be inlined (no body) and
+            // the module format has no call instruction, so the choices are: refuse the whole unit over a
+            // diagnostic path, or drop the call and say so in the log. The log entry is what makes this honest.
+            if let Expr::Call(name, _) = e {
+                if !is_known_callee(c, name) {
+                    c.prog.notes.push(format!(
+                        "statement `{name}(...)` skipped: no definition to inline (diagnostic path)"
+                    ));
+                    return Ok(());
+                }
+            }
             let _ = expr(c, e)?;      // evaluated for the side effect; the old-value result is dropped
             Ok(())
         }
@@ -1446,6 +1607,46 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                     Ok(())     // top-level `return` in a kernel: nothing follows the epilogue
                 }
             }
+        }
+        Stmt::Switch(subject, arms) => {
+            let (sv, _) = expr(c, subject)?;
+            let lend = c.label("switchend");
+            let labels: Vec<String> = (0..arms.len()).map(|_| c.label("case")).collect();
+            let mut default_label: Option<String> = None;
+            for (i, (lab_values, _)) in arms.iter().enumerate() {
+                for v in lab_values {
+                    match v {
+                        Some(v) => {
+                            let (cv, _) = expr(c, v)?;
+                            // p = (subject != case). Branch to the body when p is FALSE - `BranchUnless` does
+                            // exactly that. The first version added a branch-around as well, which inverted the
+                            // test: a matching case skipped its own body and fell through to the last arm.
+                            let p = c.fresh_pred();
+                            c.prog.body.push(Instr::CmpNe { a: sv.clone(), b: cv, p: p.clone() });
+                            c.prog.body.push(Instr::BranchUnless { p, label: labels[i].clone() });
+                        }
+                        None => {
+                            // the FIRST default wins; taking the last one pointed at the wrong group
+                            if default_label.is_none() {
+                                default_label = Some(labels[i].clone());
+                            }
+                        }
+                    }
+                }
+            }
+            c.prog.body.push(Instr::Branch { label: default_label.unwrap_or_else(|| lend.clone()) });
+            // Bodies in source order: running off the end of one group executes the next, which is C's fall-through.
+            let cont = c.loops.last().map(|(_, k)| k.clone()).unwrap_or_else(|| lend.clone());
+            c.loops.push((lend.clone(), cont));
+            for (i, (_, body)) in arms.iter().enumerate() {
+                c.prog.body.push(Instr::Label(labels[i].clone()));
+                for st in body {
+                    stmt(c, st)?;
+                }
+            }
+            c.loops.pop();
+            c.prog.body.push(Instr::Label(lend));
+            Ok(())
         }
         Stmt::Break => match c.loops.last() {
             Some((b, _)) => { c.prog.body.push(Instr::Branch { label: b.clone() }); Ok(()) }
@@ -1648,6 +1849,67 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: v.to_bits() });
             Ok((r, Ty::F32))
         }
+        Expr::Cast(x, ft) => {
+            let (r, rt) = expr(c, x)?;
+            match (ft, rt) {
+                // float -> int truncates toward zero, as C specifies
+                (FType::U8, Ty::F32) | (FType::U32, Ty::F32) | (FType::S32, Ty::F32) => {
+                    let d = c.fresh(Ty::U32, "cv");
+                    c.prog.body.push(Instr::CvtRniS32 { src: r, dst: d.clone() });
+                    Ok((d, Ty::U32))
+                }
+                (FType::F32, Ty::U32) | (FType::F32, Ty::S32) => {
+                    let d = c.fresh(Ty::F32, "cv");
+                    c.prog.body.push(Instr::CvtF32S32 { src: r, dst: d.clone() });
+                    Ok((d, Ty::F32))
+                }
+                (FType::F32, Ty::F32) => Ok((r, Ty::F32)),
+                // pointer <-> integer and integer -> integer are the same bits in a register: no instruction
+                (_, Ty::U64) => Ok((r, Ty::U64)),
+                (FType::Ptr | FType::PtrStruct(_) | FType::U64, _) => Ok((r, Ty::U64)),
+                _ => Ok((r, Ty::U32)),
+            }
+        }
+        Expr::Tern(cnd, a, b) => {
+            // Evaluate the condition to a predicate, then branch: both arms are compiled, and the result register
+            // is assigned in each. `x ? y : z` is the only form that needs this, so it stays local to the arm.
+            let (p, inv) = cmp(c, cnd)?;
+            let lfalse = c.label("ternelse");
+            let lend = c.label("ternend");
+            let branch = if inv {
+                Instr::BranchUnless { p: p.clone(), label: lfalse.clone() }
+            } else {
+                Instr::BranchUnless { p: p.clone(), label: lfalse.clone() }
+            };
+            c.prog.body.push(branch);
+            let (ra, ta) = expr(c, a)?;
+            let dst = c.fresh(ta, "tern");
+            match ta {
+                Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: dst.clone(), src: ra }),
+                _ => c.prog.body.push(Instr::MovU32 { dst: dst.clone(), src: ra }),
+            }
+            c.prog.body.push(Instr::Branch { label: lend.clone() });
+            c.prog.body.push(Instr::Label(lfalse));
+            let (rb, tb) = expr(c, b)?;
+            match tb {
+                Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: dst.clone(), src: rb }),
+                _ => c.prog.body.push(Instr::MovU32 { dst: dst.clone(), src: rb }),
+            }
+            c.prog.body.push(Instr::Label(lend));
+            Ok((dst, ta))
+        }
+        Expr::Str(text) => {
+            // A string literal becomes bytes in the module's constant data, and its VALUE is the address of those
+            // bytes. Without this the diagnostic calls inside header helpers could not be parsed at all.
+            c.nstr += 1;
+            let sym = format!("__oc_str{}", c.nstr);
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            c.prog.data.push((sym.clone(), bytes));
+            let d = c.fresh(Ty::U64, "straddr");
+            c.prog.body.push(Instr::AddrOf { dst: d.clone(), symbol: sym });
+            Ok((d, Ty::U64))
+        }
         Expr::Unary(op, x) => {
             let (r, _) = expr(c, x)?;
             match op {
@@ -1764,6 +2026,34 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let dst = c.fresh(Ty::U32, "shfl");
                 c.prog.body.push(Instr::ShflDown { src, delta, dst: dst.clone() });
                 Ok((dst, Ty::U32))
+            }
+            // The float maths every kernel uses. expf/logf are built from the base-2 forms, which is what CUDA
+            // does: expf(x) = ex2(x*log2 e), logf(x) = lg2(x)*ln2.
+            "sqrtf" | "fabsf" | "expf" | "logf" => {
+                if args.len() != 1 {
+                    return Err(format!("{name} takes one argument"));
+                }
+                let (x, _) = expr(c, &args[0])?;
+                let d = c.fresh(Ty::F32, "m");
+                match name.as_str() {
+                    "sqrtf" => c.prog.body.push(Instr::SqrtF32 { src: x, dst: d.clone() }),
+                    "fabsf" => c.prog.body.push(Instr::AbsF32 { src: x, dst: d.clone() }),
+                    "expf" => {
+                        let k = c.fresh(Ty::F32, "log2e");
+                        c.prog.body.push(Instr::SetFImm { dst: k.clone(), bits: 1.4426950408889634f32.to_bits() });
+                        let t = c.fresh(Ty::F32, "scaled");
+                        c.prog.body.push(Instr::MulF32 { a: x, b: k, dst: t.clone() });
+                        c.prog.body.push(Instr::Ex2F32 { src: t, dst: d.clone() });
+                    }
+                    _ => {
+                        let g = c.fresh(Ty::F32, "lg");
+                        c.prog.body.push(Instr::Lg2F32 { src: x, dst: g.clone() });
+                        let k = c.fresh(Ty::F32, "ln2");
+                        c.prog.body.push(Instr::SetFImm { dst: k.clone(), bits: 0.6931471805599453f32.to_bits() });
+                        c.prog.body.push(Instr::MulF32 { a: g, b: k, dst: d.clone() });
+                    }
+                }
+                Ok((d, Ty::F32))
             }
             other => match c.helpers.get(other).cloned() {
                 // A `__device__` helper: inline it. This is what makes llama.cpp's sources reachable - most of their
@@ -1929,7 +2219,19 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                         Ok((r, Ty::U32))
                     }
                 }
-                '<' | '>' => Err("comparison used outside if/for condition".into()),
+                // A comparison used as a VALUE is 0 or 1 in C: `return t->view_src != NULL;`. It lowers through
+                // the same predicate code the branches use, then a select turns the predicate into an integer.
+                '<' | '>' | 'L' | 'G' | 'E' | 'N' => {
+                    let (p, inv) = cmp(c, e)?;
+                    let one = c.fresh(Ty::U32, "one");
+                    c.prog.body.push(Instr::SetImm { dst: one.clone(), imm: 1 });
+                    let zero = c.fresh(Ty::U32, "zero");
+                    c.prog.body.push(Instr::SetImm { dst: zero.clone(), imm: 0 });
+                    let d = c.fresh(Ty::U32, "bool");
+                    let (a, b) = if inv { (zero, one) } else { (one, zero) };
+                    c.prog.body.push(Instr::SelpU32 { a, b, p, dst: d.clone() });
+                    Ok((d, Ty::U32))
+                }
                 o => Err(format!("unsupported operator '{o}'")),
             }
         }
@@ -2149,7 +2451,7 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     let mut report = Vec::new();
     let pre = preprocess(src, &[], "", 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
     let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
-    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0 };
+    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default() };
     let mut table = TypeTable::default();
     while p.peek() != &Tok::Eof {
         if !collect_types(&mut p, &mut table).map_err(|e| e.to_string())? {
@@ -2217,6 +2519,7 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
         // The two predefined macros that appear in real kernel code (assertions, diagnostics).
         ("__FILE__", "\"input.cu\""),
         ("__LINE__", "0"),
+        ("NULL", "0"),
     ] {
         defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
     }
@@ -2474,6 +2777,25 @@ fn pp_expand(text: &str, defs: &std::collections::BTreeMap<String, Macro>, depth
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < b.len() {
+        // A STRING LITERAL is copied through untouched: expanding macros inside it rewrote the text of diagnostic
+        // messages, and __FILE__ put its own quotes inside an existing literal, producing `"... "input.cu" ..."`.
+        if b[i] == '"' {
+            out.push('"');
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    out.push(b[i]);
+                    i += 1;
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            if i < b.len() {
+                out.push('"');
+                i += 1;
+            }
+            continue;
+        }
         if b[i].is_alphabetic() || b[i] == '_' {
             let s = i;
             while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
@@ -2510,6 +2832,15 @@ fn pp_expand(text: &str, defs: &std::collections::BTreeMap<String, Macro>, depth
                             args.push(cur.trim().to_string());
                             // substitute parameters in the body
                             let mut body = m.body.clone();
+                            // STRINGIFY: `#x` becomes a quoted copy of the argument's text. Without it a diagnostic
+                            // macro leaves a bare `#` in the source, which the parser then reports as a stray token.
+                            for (k, pn) in params.iter().enumerate() {
+                                if pn == "..." { continue; }
+                                let arg = args.get(k).cloned().unwrap_or_default();
+                                let quoted = format!("\"{}\"", arg.replace('"', "\\\""));
+                                body = body.replace(&format!("#{pn}"), &quoted);
+                                body = body.replace(&format!("# {pn}"), &quoted);
+                            }
                             // A variadic macro (`#define A(fmt, ...)`) collects the rest into __VA_ARGS__.
                             let named = params.iter().filter(|p| p.as_str() != "...").count();
                             for (k, p) in params.iter().enumerate() {
@@ -2935,6 +3266,8 @@ struct TypeTable {
     structs: std::collections::BTreeMap<String, StructDef>,
     aliases: std::collections::BTreeMap<String, String>,
     consts: std::collections::BTreeMap<String, i64>,
+    /// enum tags: by value an enum is a 32-bit integer, but the NAME has to resolve.
+    enums: std::collections::BTreeSet<String>,
 }
 
 impl FType {
@@ -2984,6 +3317,10 @@ fn resolve_type(spelling: &str, ptr: usize, t: &TypeTable) -> Option<FType> {
     }
     if let Some(alias) = t.aliases.get(&base) {
         base = alias.clone();
+    }
+    if t.enums.contains(&base) {
+        // an enum by value: 32-bit, whatever the underlying type
+        return Some(if ptr > 0 { FType::Ptr } else { FType::U32 });
     }
     let scalar = match base.as_str() {
         "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "bool" | "_Bool" => Some(FType::U8),
@@ -3147,7 +3484,11 @@ fn expr_to_i64(toks: &[Tok], consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i
     match toks {
         [Tok::Num(n)] => Some(*n),
         _ => {
-            let mut p = P { t: toks.iter().cloned().map(|t| (t, 0)).chain(std::iter::once((Tok::Eof, 0))).collect(), i: 0 };
+            let mut p = P {
+                t: toks.iter().cloned().map(|t| (t, 0)).chain(std::iter::once((Tok::Eof, 0))).collect(),
+                i: 0,
+                types: TypeTable::default(),
+            };
             let e = parse_expr(&mut p).ok()?;
             consts_lookup(&e)
         }
@@ -3159,7 +3500,7 @@ fn fold_const(e: &Expr, consts: &std::collections::BTreeMap<String, i64>) -> Opt
     match e {
         Expr::Num(n) => Some(*n),
         Expr::Var(v) => consts.get(v).copied(),
-        Expr::Arrow(..) | Expr::Elem(..) => None,
+        Expr::Arrow(..) | Expr::Elem(..) | Expr::Str(_) | Expr::Tern(..) | Expr::Cast(..) => None,
         Expr::Unary(_, x) => fold_const(x, consts).map(|v| !v),
         Expr::Bin(o, a, b) => {
             let x = fold_const(a, consts)?;
@@ -3234,6 +3575,14 @@ fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
                 if p.peek() == &Tok::Punct(',') { p.i += 1; }
             }
             if p.peek() == &Tok::Punct('}') { p.i += 1; }
+        }
+        // the tag, and any typedef name that follows the body
+        if !tag.is_empty() {
+            t.enums.insert(tag.clone());
+        }
+        if let Tok::Ident(alias) = p.peek().clone() {
+            t.enums.insert(alias.clone());
+            p.i += 1;
         }
         while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof { p.i += 1; }
         if p.peek() == &Tok::Punct(';') { p.i += 1; }

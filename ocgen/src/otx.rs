@@ -109,6 +109,8 @@ pub enum Instr {
     BranchIf { p: String, label: String },
     MulWide { src: String, imm: i64, dst: String },
     AddPtr { base: String, off: String, dst: String },
+    /// Address of a module-level symbol: `mov.u64 %rd, symbol;`
+    AddrOf { dst: String, symbol: String },
     LoadF32 { ptr: String, dst: String },
     StoreF32 { ptr: String, val: String },
     AddF32 { a: String, b: String, dst: String },
@@ -146,6 +148,14 @@ pub enum Instr {
     OrU32 { a: String, b: String, dst: String },
     XorU32 { a: String, b: String, dst: String },
     NotU32 { src: String, dst: String },
+    /// `selp.b32 d, a, b, p` - select, which is how a predicate becomes the 0/1 value C gives a comparison used
+    /// as an expression (`return a != b;`).
+    SelpU32 { a: String, b: String, p: String, dst: String },
+    SqrtF32 { src: String, dst: String },
+    /// Base-2 exponential and logarithm. `expf` and `logf` are built from them, which is what CUDA's own
+    /// implementations do: expf(x) = ex2(x*log2(e)), logf(x) = lg2(x)*ln(2).
+    Ex2F32 { src: String, dst: String },
+    Lg2F32 { src: String, dst: String },
     ShlU32 { a: String, b: String, dst: String },
     /// `vote.ballot.b32` - the lane mask of a predicate across the warp (__ballot_sync).
     VoteBallot { pred: String, dst: String },
@@ -182,6 +192,7 @@ impl Default for Program {
             regs: Vec::new(),
             preds: Vec::new(),
             notes: Vec::new(),
+            data: Vec::new(),
             shared: Vec::new(),
             body: Vec::new(),
         }
@@ -198,6 +209,9 @@ pub struct Program {
     /// Things the frontend did that a caller should know about: a template parameter bound to 0, a declaration
     /// skipped, a system include dropped. Not errors - a boundary made audible.
     pub notes: Vec<String>,
+    /// Constant bytes in the module's global space: (symbol, bytes). A string literal needs somewhere to live, and
+    /// this is that somewhere - the ISA has no immediate for an address.
+    pub data: Vec<(String, Vec<u8>)>,
     pub body: Vec<Instr>,
 }
 
@@ -400,6 +414,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 let imm: i64 = args[1].parse().map_err(|_| ParseError { line: ln, msg: "immediate must be an integer".into() })?;
                 Instr::MulWide { src: args[0].clone(), imm, dst: dst(&rhs)? }
             }
+            "addr.of" => { need(1)?; Instr::AddrOf { dst: dst(&rhs)?, symbol: format!("{:?}", args[0]) } }
             "add.ptr" => { need(2)?; Instr::AddPtr { base: args[0].clone(), off: args[1].clone(), dst: dst(&rhs)? } }
             "load.f32" => { need(1)?; Instr::LoadF32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "store.f32" => { need(2)?; Instr::StoreF32 { ptr: args[0].clone(), val: args[1].clone() } }
@@ -412,6 +427,10 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "st.u64" => { need(2)?; Instr::StU64 { ptr: args[0].clone(), val: args[1].clone() } }
             "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "sqrt.rn.f32" => { need(1)?; Instr::SqrtF32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "ex2.approx.f32" => { need(1)?; Instr::Ex2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "lg2.approx.f32" => { need(1)?; Instr::Lg2F32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "selp.b32" => { need(3)?; Instr::SelpU32 { a: args[0].clone(), b: args[1].clone(), p: args[2].clone(), dst: dst(&rhs)? } }
             "not.b32" => { need(1)?; Instr::NotU32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "xor.b32" => { need(2)?; Instr::XorU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "shl.b32" => { need(2)?; Instr::ShlU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
@@ -433,7 +452,6 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 }
                 Instr::ShflXor { src: args[0].clone(), delta, dst: dst(&rhs)? }
             }
-            "abs.f32" => { need(1)?; Instr::AbsF32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "div.u32" => { need(2)?; Instr::DivU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
@@ -590,6 +608,14 @@ pub fn to_ptx(p: &Program) -> String {
     s.push_str(".address_size 64\n\n");
 
     // entry signature
+    // Constant data goes before the entry: a string literal needs bytes somewhere in the module, and this is where
+    // they live. Emitted as `.global` so a kernel can take its address.
+    for (sym, bytes) in &p.data {
+        s.push_str(&format!(".visible .global .align 1 .b8 {}[{}] = {{", sym, bytes.len()));
+        let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+        s.push_str(&list.join(", "));
+        s.push_str("};\n");
+    }
     s.push_str(&format!(".visible .entry {}(", p.entry));
     for (i, (n, t)) in p.params.iter().enumerate() {
         if i > 0 {
@@ -735,6 +761,12 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::CtaidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst))),
             Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
             Instr::NotU32 { src, dst } => s.push_str(&format!("\tnot.b32\t{}, {};\n", r(dst), r(src))),
+            Instr::SqrtF32 { src, dst } => s.push_str(&format!("\tsqrt.rn.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::Ex2F32 { src, dst } => s.push_str(&format!("\tex2.approx.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::Lg2F32 { src, dst } => s.push_str(&format!("\tlg2.approx.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::SelpU32 { a, b, p, dst } => {
+                s.push_str(&format!("\tselp.b32\t{}, {}, {}, {};\n", r(dst), r(a), r(b), pr(p)));
+            }
             Instr::XorU32 { a, b, dst } => s.push_str(&format!("\txor.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::ShlU32 { a, b, dst } => s.push_str(&format!("\tshl.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::VoteBallot { pred, dst } => {
@@ -770,6 +802,9 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::MulWide { src, imm, dst } => {
                 s.push_str(&format!("\tmul.wide.s32\t{}, {}, {};\n", r(dst), r(src), imm));
+            }
+            Instr::AddrOf { dst, symbol } => {
+                s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), symbol));
             }
             Instr::AddPtr { base, off, dst } => {
                 s.push_str(&format!("\tadd.s64\t{}, {}, {};\n", r(dst), r(base), r(off)));
@@ -1170,6 +1205,10 @@ pub fn to_otx(p: &Program) -> String {
             Instr::CtaidX { dst } => format!("ctaid.x -> {}", dst),
             Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
             Instr::NotU32 { src, dst } => format!("not.b32 {} -> {}", src, dst),
+            Instr::SelpU32 { a, b, p, dst } => format!("selp.b32 {}, {}, {} -> {}", a, b, p, dst),
+            Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
+            Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),
+            Instr::Lg2F32 { src, dst } => format!("lg2.approx.f32 {} -> {}", src, dst),
             Instr::XorU32 { a, b, dst } => format!("xor.b32 {}, {} -> {}", a, b, dst),
             Instr::ShlU32 { a, b, dst } => format!("shl.b32 {}, {} -> {}", a, b, dst),
             Instr::VoteBallot { pred, dst } => format!("vote.ballot {} -> {}", pred, dst),
@@ -1182,6 +1221,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::BranchUnless { p, label } => format!("branch.unless {}, {}", p, label),
             Instr::Branch { label } => format!("branch {}", label),
             Instr::MulWide { src, imm, dst } => format!("mul.wide {}, {} -> {}", src, imm, dst),
+            Instr::AddrOf { dst, symbol } => format!("addr.of {} -> {}", symbol, dst),
             Instr::AddPtr { base, off, dst } => format!("add.ptr {}, {} -> {}", base, off, dst),
             Instr::LoadF32 { ptr, dst } => format!("load.f32 {} -> {}", ptr, dst),
             Instr::StoreF32 { ptr, val } => format!("store.f32 {}, {}", ptr, val),
@@ -1198,7 +1238,6 @@ pub fn to_otx(p: &Program) -> String {
             Instr::Dp4a { a, b, acc, dst } => format!("dp4a {}, {}, {} -> {}", a, b, acc, dst),
             Instr::ShflDown { src, delta, dst } => format!("shfl.down {}, {} -> {}", src, delta, dst),
             Instr::ShflXor { src, delta, dst } => format!("shfl.xor {}, {} -> {}", src, delta, dst),
-            Instr::AbsF32 { src, dst } => format!("abs.f32 {} -> {}", src, dst),
             Instr::MaxF32 { a, b, dst } => format!("max.f32 {}, {} -> {}", a, b, dst),
             Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
             Instr::SetF32 { dst, bits } => format!("setf {} -> {}", f32::from_bits(*bits), dst),

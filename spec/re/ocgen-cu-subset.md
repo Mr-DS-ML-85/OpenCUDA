@@ -141,3 +141,38 @@ templates). What remains outside the subset is stated here rather than left for 
   conditional body), not of the parser, and it is the next thing to add if kernel sources in the wild need it.
 * Coverage of real-world `.cu` files is not measured here. The honest statement is: this subset compiles the kernels
   in this repository, and nothing is claimed about sources it has never seen.
+
+## Round: enum types, `switch`, ternaries, casts, maths (measured, not guessed)
+
+The scope of this round was decided by `tests/llamacpp_compile_probe.py`, not by reading the headers.
+The probe compiles each real `ggml-cuda` file through `libonvrtc` and classifies the **first** error, so the
+work order is whatever the files stop on. That order was, this round:
+
+`type enum ggml_op` (33 files) → `construct switch` (33) → `expected ';'` at `return a != b;` (33) →
+`expected ';'` at a ternary (33) → `expected ')'` at `(const int32_t *)` (33) → `expected ';'` at
+`((cast))[i]` → `expected ';'` on the next construct.
+
+| added | lowering | evidence |
+|---|---|---|
+| `enum` tags and typedef aliases resolve by value as 32-bit | none needed; the name only had to resolve | 33 files moved past the type error |
+| `switch` / `case` / `default` | compare chain + per-group label, natural fall-through | runtime: `10 20 40 40`, 0 of 256 wrong |
+| comparison as a value (`return a != b;`) | `cmp` → `selp.b32 d, 1, 0, p` | 256 booleans match C |
+| `c ? a : b` | predicate + branch, result register written in both arms | `bra`, verified in the gate |
+| `(float)x`, `(int)x`, `(const int32_t *)p`, `((cast))[i]` | `cvt.rn.f32.s32` / `cvt.rni.s32.f32` / no instruction (registers already agree) | PTX asserted per cast |
+| `sqrtf`, `fabsf`, `expf`, `logf` | `sqrt.rn.f32`, `abs.f32`, `ex2(x*log2 e)`, `lg2(x)*ln2` | compiles to those exact opcodes |
+| `NULL` | predefined macro `0` | the view-src helper now compiles |
+
+### Two defects found by the `switch` runtime gate
+
+1. **The parser grouped statements per statement instead of per case label.** A `break` after a case body
+   became an arm of its own, which no test ever branched to, so the fall-through ran every later arm.
+   Now one group per *run of labels*, statements appended to the current group.
+2. **The case test was inverted.** `setp.ne` gives `p = (subject != case)`, so the body must be entered
+   when `p` is **false**; the first version also emitted a branch-around, which made a *matching* case skip
+   its own body. The observed output was `20 10 10 10` where `10 20 40 40` was expected — a wrong answer,
+   not a crash. `BranchUnless` alone is the whole test.
+
+### Still refused, by name
+
+`template` without a parameter list (7 files). `goto` (0 uses in 305 files, so it costs nothing).
+Everything the frontend does not understand is **dropped and recorded** in `Program.notes`, never silently.
