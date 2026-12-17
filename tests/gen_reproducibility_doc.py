@@ -23,6 +23,8 @@ GROUPS = [
     ("Build and run the shipped libraries", [
         ('tests/llamacpp_compile_probe.py', 'feeds real llama.cpp CUDA files to libonvrtc and classifies where each stops'),
         ('tests/llamacpp_scope_census.py', 'counts what llama.cpp CUDA sources actually use, so the subset boundary is measured'),
+        ('tests/struct_layout_test.sh', 'GATE: our struct field offsets must equal gcc offsetof for the same header'),
+        ('tests/fixtures/ggml_tensor_probe.h', 'the ggml_tensor-shaped struct both sides of the layout gate measure'),
         ('tests/cu_subset_test.c', 'B1: 55 constructs - accepted ones checked against the PTX they must produce, refused ones against the message'),
         ('tests/cu_subset_test.sh', 'B1 gate: builds libonvrtc and runs the subset conformance table'),
         ('tests/intrinsics_test.c', 'B1 runtime: shared, vectors, atomics, shuffles, ballot, division and control flow vs a CPU reference'),

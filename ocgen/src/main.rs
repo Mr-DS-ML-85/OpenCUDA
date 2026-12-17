@@ -47,6 +47,30 @@ fn main() {
             };
             print!("{text}");
         }
+        // `ocgen layout <file.cu>` - print the struct layouts this frontend computes, so they can be compared with
+        // `offsetof` from the same header. A guessed offset compiles cleanly and reads the wrong number, so this
+        // dump exists to be checked, not to be trusted.
+        "layout" => {
+            let path = a.get(1).map(|s| s.as_str()).unwrap_or_else(|| usage());
+            let src = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ocgen: {path}: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match ocgen::cu::layout_report(&src) {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{l}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ocgen: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "disasm" => {
             // B2 gate: decode what we support, re-encode it, and COUNT what we do not rather than skipping it.
             // A disassembler that silently ignores instructions it cannot read is worse than none: it makes an

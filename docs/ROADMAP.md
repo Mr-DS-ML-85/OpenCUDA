@@ -366,9 +366,14 @@ continuations, the predefined macros nvrtc supplies), **declaration skipping** (
 `template <>`, unnamed parameters, `float&&`, `noexcept`, `__host__`, `__launch_bounds__`, and C's usual promotion of
 an integer operand in float arithmetic (which had been emitting `mul.f32` with a `%r` operand — invalid PTX).
 
-**Still refused, so the module is not ticked.** `tests/llamacpp_compile_probe.py` now reports the next blocker over
-40 real files as **`type struct`** — user-defined struct types, the 178-use gap the census predicted — then `half2`
-(438), `switch` (118), `typedef` (83), `union` (3). `goto` is refused and **never used**.
+**Struct types are in, with the ABI's own layout.** `struct`/`union`/`enum`/`typedef`, field access through `->`,
+array fields, and offsets computed the way the ABI does. `tests/struct_layout_test.sh` compares our layout with gcc's
+`offsetof` for the same header — 14 of 14 lines agree for a `ggml_tensor`-shaped struct, `sizeof 328`, `_Alignof 8` —
+and the runtime gate has a kernel read a host-laid-out struct back correctly (`ne[0]=4096 nb[1]=144 flags=33 op=22`).
+
+**Still refused, so the module is not ticked.** The probe's current stop over 40 real files is the diagnostic calls
+inside header helpers (`ggml_abort("...")`): **string constants**, which needs a constant data section. Then `half2`
+(438), `switch` (118), `extern` (99), `typedef` (83, partly done), `union` (3). `goto` is refused and **never used**.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 

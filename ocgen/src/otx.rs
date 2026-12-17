@@ -117,6 +117,8 @@ pub enum Instr {
     LdGlobalU16 { ptr: String, dst: String },   // half-precision element load
     CvtF32F16 { src: String, dst: String },     // widen u16 half bits to f32
     LdGlobalU32 { ptr: String, dst: String },   // raw u32 word load (bit patterns)
+    LdGlobalU64 { ptr: String, dst: String },   // 64-bit load: size_t / int64_t fields and pointers
+    StU64 { ptr: String, val: String },
     CvtF32U32 { src: String, dst: String },     // u32 -> f32 numeric conversion
     CvtF32S32 { src: String, dst: String },     // s32 -> f32 numeric conversion (dp4a sums go negative)
     Dp4a { a: String, b: String, acc: String, dst: String },  // four int8 multiply-adds in one instruction
@@ -137,10 +139,13 @@ pub enum Instr {
     /// `cvt.rzi.f32.f32` - float truncation toward zero. Needed to build the float remainder without going through
     /// an integer round trip, which would lose precision above 2^24.
     CvtRziF32 { src: String, dst: String },
+    /// `cvt.u64.u32` - widen a 32-bit value for a 64-bit store. PTX will not accept a `.b32` operand in `st.u64`.
+    CvtU64U32 { src: String, dst: String },
     CmpGtF32 { a: String, b: String, p: String },
     ShflIdx { src: String, lane: String, dst: String },  // gather an arbitrary lane
     OrU32 { a: String, b: String, dst: String },
     XorU32 { a: String, b: String, dst: String },
+    NotU32 { src: String, dst: String },
     ShlU32 { a: String, b: String, dst: String },
     /// `vote.ballot.b32` - the lane mask of a predicate across the warp (__ballot_sync).
     VoteBallot { pred: String, dst: String },
@@ -403,8 +408,11 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "sub.f32" => { need(2)?; Instr::SubF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "ld.global.u16" => { need(1)?; Instr::LdGlobalU16 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.f16" => { need(1)?; Instr::CvtF32F16 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "ld.global.u64" => { need(1)?; Instr::LdGlobalU64 { ptr: args[0].clone(), dst: dst(&rhs)? } }
+            "st.u64" => { need(2)?; Instr::StU64 { ptr: args[0].clone(), val: args[1].clone() } }
             "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "not.b32" => { need(1)?; Instr::NotU32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "xor.b32" => { need(2)?; Instr::XorU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "shl.b32" => { need(2)?; Instr::ShlU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "vote.ballot" => { need(1)?; Instr::VoteBallot { pred: args[0].clone(), dst: dst(&rhs)? } }
@@ -433,6 +441,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "rem.u32" => { need(2)?; Instr::RemU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "rem.s32" => { need(2)?; Instr::RemS32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rzi.f32.f32" => { need(1)?; Instr::CvtRziF32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "cvt.u64.u32" => { need(1)?; Instr::CvtU64U32 { src: args[0].clone(), dst: dst(&rhs)? } }
             "div.f32" => { need(2)?; Instr::DivF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cmp.gt.f32" => { need(2)?; Instr::CmpGtF32 { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
             "shfl.idx" => { need(2)?; Instr::ShflIdx { src: args[0].clone(), lane: args[1].clone(), dst: dst(&rhs)? } }
@@ -725,6 +734,7 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::TidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst))),
             Instr::CtaidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst))),
             Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
+            Instr::NotU32 { src, dst } => s.push_str(&format!("\tnot.b32\t{}, {};\n", r(dst), r(src))),
             Instr::XorU32 { a, b, dst } => s.push_str(&format!("\txor.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::ShlU32 { a, b, dst } => s.push_str(&format!("\tshl.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::VoteBallot { pred, dst } => {
@@ -785,6 +795,8 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::CvtF32F16 { src, dst } => {
                 s.push_str(&format!("\tcvt.f32.f16\t{}, {};\n", r(dst), r(src)));
             }
+            Instr::LdGlobalU64 { ptr, dst } => s.push_str(&format!("\tld.global.u64\t{}, [{}];\n", r(dst), r(ptr))),
+            Instr::StU64 { ptr, val } => s.push_str(&format!("\tst.global.u64\t[{}], {};\n", r(ptr), r(val))),
             Instr::LdGlobalU32 { ptr, dst } => {
                 s.push_str(&format!("\tld.global.u32\t{}, [{}];\n", r(dst), r(ptr)));
             }
@@ -821,6 +833,7 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::RemU32 { a, b, dst } => s.push_str(&format!("\trem.u32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::RemS32 { a, b, dst } => s.push_str(&format!("\trem.s32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::CvtRziF32 { src, dst } => s.push_str(&format!("\tcvt.rzi.f32.f32\t{}, {};\n", r(dst), r(src))),
+            Instr::CvtU64U32 { src, dst } => s.push_str(&format!("\tcvt.u64.u32\t{}, {};\n", r(dst), r(src))),
             Instr::DivF32 { a, b, dst } => {
                 s.push_str(&format!("\tdiv.rn.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
@@ -1156,6 +1169,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::TidX { dst } => format!("tid.x -> {}", dst),
             Instr::CtaidX { dst } => format!("ctaid.x -> {}", dst),
             Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
+            Instr::NotU32 { src, dst } => format!("not.b32 {} -> {}", src, dst),
             Instr::XorU32 { a, b, dst } => format!("xor.b32 {}, {} -> {}", a, b, dst),
             Instr::ShlU32 { a, b, dst } => format!("shl.b32 {}, {} -> {}", a, b, dst),
             Instr::VoteBallot { pred, dst } => format!("vote.ballot {} -> {}", pred, dst),
@@ -1176,6 +1190,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::SubF32 { a, b, dst } => format!("sub.f32 {}, {} -> {}", a, b, dst),
             Instr::LdGlobalU16 { ptr, dst } => format!("ld.global.u16 {} -> {}", ptr, dst),
             Instr::CvtF32F16 { src, dst } => format!("cvt.f32.f16 {} -> {}", src, dst),
+            Instr::LdGlobalU64 { ptr, dst } => format!("ld.global.u64 {} -> {}", ptr, dst),
+            Instr::StU64 { ptr, val } => format!("st.u64 {}, {}", ptr, val),
             Instr::LdGlobalU32 { ptr, dst } => format!("ld.global.u32 {} -> {}", ptr, dst),
             Instr::CvtF32U32 { src, dst } => format!("cvt.f32.u32 {} -> {}", src, dst),
             Instr::CvtF32S32 { src, dst } => format!("cvt.f32.s32 {} -> {}", src, dst),
@@ -1192,6 +1208,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::RemU32 { a, b, dst } => format!("rem.u32 {}, {} -> {}", a, b, dst),
             Instr::RemS32 { a, b, dst } => format!("rem.s32 {}, {} -> {}", a, b, dst),
             Instr::CvtRziF32 { src, dst } => format!("cvt.rzi.f32.f32 {} -> {}", src, dst),
+            Instr::CvtU64U32 { src, dst } => format!("cvt.u64.u32 {} -> {}", src, dst),
             Instr::CmpGtF32 { a, b, p } => format!("cmp.gt.f32 {}, {} -> {}", a, b, p),
             Instr::ShflIdx { src, lane, dst } => format!("shfl.idx {}, {} -> {}", src, lane, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),

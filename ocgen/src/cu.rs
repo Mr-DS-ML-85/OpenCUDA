@@ -45,6 +45,9 @@ fn err<T>(pos: usize, msg: impl Into<String>) -> Result<T, CuError> {
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
+    /// A string literal, kept whole. This subset has no string constants in its ISA, so the parser refuses them by
+    /// name where they cannot be represented instead of letting a quote fail the whole unit with a stray-token error.
+    Str(String),
     Num(i64),
     FNum(f32),
     Punct(char),
@@ -62,6 +65,20 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
             continue;
         }
         // comments
+        if c == '"' {
+            // One token for a whole string literal, so the parser can say "string literals" instead of failing on
+            // a stray quote somewhere inside a diagnostic call.
+            let st = i;
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                i += 1;
+            }
+            if i < b.len() { i += 1; }
+            let text: String = b[st + 1..(i.saturating_sub(1)).max(st + 1)].iter().collect();
+            out.push((Tok::Str(text), st));
+            continue;
+        }
         if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
             while i < b.len() && b[i] != '\n' {
                 i += 1;
@@ -147,6 +164,12 @@ enum Expr {
     FNum(f32),
     /// An intrinsic call: name plus arguments. Only the intrinsics listed in `expr()` are accepted, and each maps to
     /// an IR instruction that already exists - the frontend is the only thing that was missing.
+    /// A prefix operator with one operand: `~x`.
+    Unary(char, Box<Expr>),
+    /// `p->field` — a struct field reached through a pointer.
+    Arrow(Box<Expr>, String),
+    /// Indexing something that is not a bare name: `p->ne[0]`.
+    Elem(Box<Expr>, Box<Expr>),
     /// `v.x` on a `float4` local. The lexer folds the dot into the identifier, so this arrives as one name.
     VecComp(String, usize),
     Call(String, Vec<Expr>),
@@ -197,6 +220,8 @@ struct Fn {
     /// Pointer parameters whose element type is `float4`. Kept apart from `elem` because a vector is not one
     /// register: it widens to four, and pretending a single Ty covers both is how a silent miscompile starts.
     vec4: Vec<String>,
+    /// What a struct-pointer parameter points at, so `p->field` can be resolved.
+    ftypes: Vec<(String, FType)>,
     /// Element type behind each pointer parameter. It used to be dropped here, which is why `int *a` loaded as
     /// `ld.global.f32`: the load class was chosen by the register, not by the source's element type.
     elem: Vec<(String, Ty)>, // pointers are Ty::U64
@@ -283,12 +308,22 @@ fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
     Ok(())
 }
 
-fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
+fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
     let mut p = P { t: lex(src)?, i: 0 };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut skipped: Vec<String> = Vec::new();
+    let mut table = TypeTable::default();
     while p.peek() != &Tok::Eof {
+        // structs, unions, enums and typedefs are collected BEFORE anything else looks at a type.
+        if collect_types(&mut p, &mut table)? {
+            continue;
+        }
+        // A stray `}` closes an `extern "C" {` block whose opening was consumed: not a declaration.
+        if p.peek() == &Tok::Punct('}') {
+            p.i += 1;
+            continue;
+        }
         // Declarations this frontend does not implement are skipped and recorded rather than failing the unit.
         if let Tok::Ident(k) = p.peek().clone() {
             if k == "typedef" || k == "using" || k == "namespace" || k == "class" || k == "enum"
@@ -312,12 +347,8 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
                 // `extern "C" { ... }` is a declaration block, not a definition.
                 let save = p.i;
                 p.i += 1;
-                if let Tok::Punct('"') = p.peek() {
+                if let Tok::Str(_) = p.peek() {
                     p.i += 1;
-                    if let Tok::Ident(c) = p.peek().clone() {
-                        if c == "C" { p.i += 1; }
-                    }
-                    if let Tok::Punct('"') = p.peek() { p.i += 1; }
                     if p.peek() == &Tok::Punct('{') {
                         p.i += 1;
                         continue;
@@ -350,7 +381,13 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
             }
             p.i = save;
         }
-        let f = parse_fn(&mut p)?;
+        let f = match parse_fn(&mut p, &table)? {
+            Some(f) => f,
+            None => {
+                skipped.push("prototype".to_string());
+                continue;
+            }
+        };
         match f.kind {
             FnKind::Kernel => {
                 if kernel.is_some() {
@@ -362,12 +399,12 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
         }
     }
     match kernel {
-        Some(k) => Ok((helpers, k)),
+        Some(k) => Ok((helpers, k, table)),
         None => err(0, "no __global__ kernel found in the source"),
     }
 }
 
-fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
+fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
     let mut kind = FnKind::Device;
     let mut saw_kernel = false;
     // qualifiers: `static`, `inline`, `__device__`, `__global__`, `__forceinline__`, `extern "C"`
@@ -398,7 +435,8 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
                     }
                 }
             }
-            Tok::Punct('"') => p.i += 1,
+            // `extern "C"`: the linkage string is one token now
+            Tok::Str(_) => p.i += 1,
             Tok::Ident(s) if s == "C" => p.i += 1,
             _ => break,
         }
@@ -422,49 +460,77 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
     let mut params = Vec::new();
     let mut elem: Vec<(String, Ty)> = Vec::new();
     let mut vec4: Vec<String> = Vec::new();
+    let mut ftypes: Vec<(String, FType)> = Vec::new();
     if p.peek() != &Tok::Punct(')') {
         loop {
-            let mut base = String::new();
-            let mut ptr = 0;
+            // A parameter's type is any spelling the table can resolve: `struct T *`, `int64_t`, `size_t`,
+            // `unsigned long long`, a typedef. The earlier version accepted a hardcoded word list and failed on
+            // everything else with "expected a parameter type".
+            let mut words: Vec<String> = Vec::new();
+            let mut ptr = 0usize;
             loop {
                 match p.peek().clone() {
-                    Tok::Ident(s) if s == "const" => { p.i += 1; }
-                    Tok::Ident(s) if s == "float" || s == "int" || s == "unsigned" || s == "void" || s == "float4" => {
-                        if !base.is_empty() { ptr += 0; }
-                        base = s;
+                    Tok::Ident(s) if s == "const" || s == "volatile" || s == "restrict" || s == "__restrict__" => {
+                        p.i += 1;
+                    }
+                    Tok::Ident(s) => {
+                        // the NAME is the ident followed by ',', ')' or '[' once a type word has been seen
+                        let ends = matches!(
+                            p.t.get(p.i + 1).map(|(t, _)| t),
+                            Some(Tok::Punct(',')) | Some(Tok::Punct(')')) | Some(Tok::Punct('['))
+                        );
+                        if ends && !words.is_empty() {
+                            break;
+                        }
+                        words.push(s);
                         p.i += 1;
                     }
                     Tok::Punct('*') => { ptr += 1; p.i += 1; }
-                    // `T&` / `T&&` references: a reference parameter is passed like a pointer, but this frontend has
-                    // no reference type, so the `&` is consumed and the parameter keeps its value type. A callee
-                    // that writes through it would not be honoured, which is why helpers taking references are
-                    // reported by the arity/type checks rather than silently treated as copies.
                     Tok::Punct('&') => { p.i += 1; }
                     _ => break,
                 }
             }
-            if base.is_empty() {
+            if words.is_empty() {
                 return err(p.pos(), "expected a parameter type");
             }
-            // An UNNAMED parameter (`float&&`, `const char*`) is legal in a declaration. It gets a synthetic name so
-            // the rest of the frontend can treat it like any other; a body that never refers to it is unaffected.
+            let base = words.join(" ");
             let pname = if p.peek() == &Tok::Punct(',') || p.peek() == &Tok::Punct(')') {
                 format!("__unnamed{}", params.len())
             } else {
                 p.expect_ident()?
             };
             let ty = match (base.as_str(), ptr) {
-                ("float", 0) => Ty::F32,
-                ("int", 0) | ("unsigned", 0) => Ty::U32,
                 ("float4", 1) => { vec4.push(pname.clone()); Ty::U64 }
-                (_, 1) => {
-                    elem.push((pname.clone(), if base == "float" { Ty::F32 } else { Ty::U32 }));
-                    Ty::U64
-                }
-                (b, n) => return err(p.pos(), format!("unsupported parameter type `{b}` with {n} '*'")),
+                (b, n) => match resolve_type(b, n, table) {
+                    Some(FType::F32) => Ty::F32,
+                    Some(FType::U8) | Some(FType::S32) | Some(FType::U32) => Ty::U32,
+                    Some(FType::U64) => Ty::U64,
+                    Some(FType::Ptr) | Some(FType::PtrStruct(_)) => Ty::U64,
+                    Some(FType::Struct(_)) => return err(p.pos(), format!("a `{b}` parameter must be a pointer")),
+                    Some(FType::Arr(..)) | None => {
+                        return err(p.pos(), format!("unsupported parameter type `{b}` with {n} '*'"))
+                    }
+                },
             };
+            match resolve_type(&base, ptr, table) {
+                // what a pointer points AT decides the load/store class. Losing this made `int *n` load as
+                // `ld.global.f32` again, which turned integer division into a float divide and made every
+                // dp4a kernel invalid PTX - the same silent-wrongness the element type caused before.
+                Some(FType::PtrStruct(sn)) => { ftypes.push((pname.clone(), FType::PtrStruct(sn))); }
+                Some(FType::Ptr) => {
+                    let pointee = match resolve_type(&base, 0, table) {
+                        Some(FType::F32) => Ty::F32,
+                        Some(FType::U64) => Ty::U64,
+                        _ => Ty::U32,
+                    };
+                    elem.push((pname.clone(), pointee));
+                }
+                _ => {}
+            }
             params.push((pname, ty));
             if !p.eat_punct(',') { break; }
+            // a trailing comma before ')' is legal C and appears after a pack is removed
+            if p.peek() == &Tok::Punct(')') { break; }
         }
     }
     p.expect_punct(')')?;
@@ -488,13 +554,19 @@ fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
             _ => break,
         }
     }
+    // A PROTOTYPE ends in ';' and has no body. It cannot affect the kernel we emit, so it is skipped - and it is
+    // recorded, like every other declaration this frontend does not implement.
+    if p.peek() == &Tok::Punct(';') {
+        p.i += 1;
+        return Ok(None);
+    }
     p.expect_punct('{')?;
     let mut body = Vec::new();
     while p.peek() != &Tok::Punct('}') && p.peek() != &Tok::Eof {
         body.push(parse_stmt(p)?);
     }
     p.expect_punct('}')?;
-    Ok(Fn { kind, ret, name, params, elem, vec4, body })
+    Ok(Some(Fn { kind, ret, name, params, elem, vec4, ftypes, body }))
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
@@ -727,26 +799,47 @@ fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
     Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
 }
 
+impl Expr {
+    /// Apply `->field` and `[index]` suffixes to an atom. Kept in one place so `p->ne[0]`, `p->a->b` and
+    /// `p->field` share the same parsing rules.
+    fn postfix(name: String, first_index: Option<Box<Expr>>, p: &mut P) -> Expr {
+        let mut e = match first_index {
+            Some(i) => Expr::Index(name, i),
+            None => Expr::Var(name),
+        };
+        loop {
+            if p.peek() == &Tok::Punct('[') {
+                p.i += 1;
+                match parse_expr(p) {
+                    Ok(idx) => {
+                        if p.peek() == &Tok::Punct(']') { p.i += 1; }
+                        e = Expr::Elem(Box::new(e), Box::new(idx));
+                    }
+                    Err(_) => break,
+                }
+                continue;
+            }
+            // `->` is two tokens: '-' then '>'
+            if p.peek() == &Tok::Punct('-')
+                && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false)
+            {
+                p.i += 2;
+                if let Tok::Ident(f) = p.peek().clone() {
+                    p.i += 1;
+                    e = Expr::Arrow(Box::new(e), f);
+                    continue;
+                }
+            }
+            break;
+        }
+        e
+    }
+}
+
 fn parse_cmp(p: &mut P) -> Result<Expr, CuError> {
-    let l = parse_expr(p)?;
-    // Operators are encoded as chars in Expr::Bin: '<' lt, '>' gt, 'L' le,
-    // 'G' ge, 'E' eq, 'N' ne. The lexer emits single-char puncts, so the
-    // two-character forms are reassembled here.
-    let op = match p.peek() {
-        Tok::Punct('<') => { p.i += 1; if p.eat_punct('=') { 'L' } else { '<' } }
-        Tok::Punct('>') => { p.i += 1; if p.eat_punct('=') { 'G' } else { '>' } }
-        Tok::Punct('=') => {
-            p.i += 1;
-            if p.eat_punct('=') { 'E' } else { return err(p.pos(), "expected `==` in comparison"); }
-        }
-        Tok::Punct('!') => {
-            p.i += 1;
-            if p.eat_punct('=') { 'N' } else { return err(p.pos(), "expected `!=` in comparison"); }
-        }
-        _ => return err(p.pos(), "expected a comparison operator"),
-    };
-    let r = parse_expr(p)?;
-    Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
+    // A condition is an expression with an OPTIONAL comparison on top: `if (!x)`, `if (p)`, `if (a == b)` are all
+    // legal, and requiring the comparison operator rejected the first two.
+    parse_arg(p)
 }
 
 fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
@@ -827,6 +920,7 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
     Ok(l)
 }
 
+
 fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
     match p.peek().clone() {
         Tok::Num(n) => {
@@ -837,6 +931,26 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             Ok(Expr::FNum(v))
         }
+        Tok::Punct('!') => {
+            // Logical NOT. As a condition it inverts the predicate (`cmp`); as a value it is refused there rather
+            // than silently producing a number that the ISA cannot build without a select.
+            p.i += 1;
+            Ok(Expr::Unary('!', Box::new(parse_atom(p)?)))
+        }
+        Tok::Punct('~') => {
+            // Bitwise NOT: parsed here, lowered in expr().
+            p.i += 1;
+            Ok(Expr::Unary('~', Box::new(parse_atom(p)?)))
+        }
+        Tok::Punct('-') => {
+            // Unary minus. Needed for `enum { A = -2 }` and for `c[i] = -1.0f;`, both of which are ordinary C.
+            p.i += 1;
+            match parse_atom(p)? {
+                Expr::Num(n) => Ok(Expr::Num(-n)),
+                Expr::FNum(v) => Ok(Expr::FNum(-v)),
+                other => Ok(Expr::Bin('-', Box::new(Expr::Num(0)), Box::new(other))),
+            }
+        }
         Tok::Punct('(') => {
             // `(float)x` looks like a parenthesised expression and is not one: the frontend has no cast node, so
             // the parse used to fail later with "expected ';'". Name it instead.
@@ -846,7 +960,9 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 }
             }
             p.i += 1;
-            let e = parse_expr(p)?;
+            // parse_arg, not parse_expr: `(a == b)` is a condition and appears inside parentheses all the time,
+            // as in `if (!((m & (m - 1)) == 0))`.
+            let e = parse_arg(p)?;
             p.expect_punct(')')?;
             Ok(e)
         }
@@ -901,10 +1017,11 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 p.i += 1;
                 let idx = parse_expr(p)?;
                 p.expect_punct(']')?;
-                return Ok(Expr::Index(s, Box::new(idx)));
+                return Ok(Expr::postfix(s, Some(Box::new(idx)), p));
             }
-            Ok(Expr::Var(s))
+            Ok(Expr::postfix(s, None, p))
         }
+        Tok::Str(t) => err(p.pos(), format!("unsupported in this subset: the string literal \"{}\"", &t[..t.len().min(24)])),
         other => err(p.pos(), format!("unexpected token {other:?}")),
     }
 }
@@ -925,6 +1042,10 @@ struct Ctx {
     helpers: std::collections::BTreeMap<String, Fn>,
     frames: Vec<Frame>,
     ncall: u32,
+    /// struct/enum/typedef table, for field offsets
+    table: TypeTable,
+    /// what each pointer-typed name points at
+    ftypes: std::collections::BTreeMap<String, FType>,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
     nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
@@ -1054,6 +1175,9 @@ fn rn(e: &Expr, pfx: &str) -> Expr {
         Expr::Var(n) => Expr::Var(format!("{pfx}{n}")),
         Expr::Index(n, i) => Expr::Index(format!("{pfx}{n}"), Box::new(rn(i, pfx))),
         Expr::VecComp(n, k) => Expr::VecComp(format!("{pfx}{n}"), *k),
+        Expr::Unary(o, x) => Expr::Unary(*o, Box::new(rn(x, pfx))),
+        Expr::Arrow(b, f) => Expr::Arrow(Box::new(rn(b, pfx)), f.clone()),
+        Expr::Elem(b, i) => Expr::Elem(Box::new(rn(b, pfx)), Box::new(rn(i, pfx))),
         Expr::Num(v) => Expr::Num(*v),
         Expr::FNum(v) => Expr::FNum(*v),
         Expr::Bin(o, a, b) => Expr::Bin(*o, Box::new(rn(a, pfx)), Box::new(rn(b, pfx))),
@@ -1097,7 +1221,7 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
     }
 }
 
-fn lower(f: &Fn, helpers: &[Fn]) -> Result<Program, String> {
+fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     let mut c = Ctx {
         prog: Program {
             arch: "sm_80".into(),
@@ -1118,6 +1242,8 @@ fn lower(f: &Fn, helpers: &[Fn]) -> Result<Program, String> {
         helpers: helpers.iter().map(|h| (h.name.clone(), h.clone())).collect(),
         frames: Vec::new(),
         ncall: 0,
+        table: table.clone(),
+        ftypes: f.ftypes.iter().cloned().collect(),
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
@@ -1220,7 +1346,7 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                     }
                 }
             }
-            let (val, _) = expr(c, rhs)?;
+            let (val, vt) = expr(c, rhs)?;
             // `v.x = expr;` writes one register of a vector local.
             if let Expr::VecComp(name, k) = lhs {
                 return match c.vec4_locals.get(name).cloned() {
@@ -1242,9 +1368,23 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                         return Ok(());
                     }
                     let (base, _) = c.var(name)?;
-                    let (off, ptr) = addr(c, &base, idx)?;
+                    let esz = match c.elem.get(name).copied() {
+                        Some(Ty::U64) => 8,
+                        _ => 4,
+                    };
+                    let (off, ptr) = addr_stride(c, &base, idx, esz)?;
+                    // A 32-bit value stored into a 64-bit element is widened first: `st.global.u64 [d], %r` is
+                    // invalid PTX, and it is exactly what `int64_t out[3] = t->flags;` produces.
+                    let val = if matches!(c.elem.get(name).copied(), Some(Ty::U64)) && vt == Ty::U32 {
+                        let w = c.fresh(Ty::U64, "w");
+                        c.prog.body.push(Instr::CvtU64U32 { src: val, dst: w.clone() });
+                        w
+                    } else {
+                        val
+                    };
                     match c.elem.get(name).copied() {
                         Some(Ty::U32) | Some(Ty::S32) => c.prog.body.push(Instr::StU32 { ptr, val }),
+                        Some(Ty::U64) => c.prog.body.push(Instr::StU64 { ptr, val }),
                         _ => c.prog.body.push(Instr::StoreF32 { ptr, val }),
                     }
                     let _ = off;
@@ -1407,6 +1547,94 @@ fn addr_stride(c: &mut Ctx, base: &str, idx: &Expr, stride: i64) -> Result<(Stri
     Ok((off, ptr))
 }
 
+/// Add a constant to a 64-bit address register.
+fn addr_add_imm(c: &mut Ctx, base: &str, off: i64) -> String {
+    let o = c.fresh(Ty::U64, "aoff");
+    c.prog.body.push(Instr::SetImm { dst: o.clone(), imm: off as u32 });
+    let d = c.fresh(Ty::U64, "aptr");
+    c.prog.body.push(Instr::AddPtr { base: base.to_string(), off: o, dst: d.clone() });
+    d
+}
+
+/// Address of a field chain, with the type of what is AT that address.
+///
+/// The offsets come from `TypeTable`, i.e. from the struct as the header declares it. `p->ne[0]` is therefore a load
+/// from the ABI's offset, not from a guess - and tests/struct_layout_test.sh checks those offsets against `offsetof`
+/// from the same header.
+fn field_addr(c: &mut Ctx, e: &Expr) -> Result<(String, FType), String> {
+    match e {
+        Expr::Var(n) => {
+            let (reg, _) = c.var(n)?;
+            match c.ftypes.get(n).cloned() {
+                Some(ft) => Ok((reg, ft)),
+                None => Err(format!("`{n}` is not a pointer to a struct")),
+            }
+        }
+        Expr::Arrow(b, f) => {
+            let (baddr, bft) = field_addr(c, b)?;
+            let sn = match &bft {
+                FType::PtrStruct(s) | FType::Struct(s) => s.clone(),
+                _ => return Err(format!("`->{f}` on something that is not a struct pointer")),
+            };
+            let def = c.table.structs.get(&sn).cloned().ok_or(format!("unknown struct `{sn}`"))?;
+            let (_, fft, off) = def
+                .fields
+                .iter()
+                .find(|(n, _, _)| n == f)
+                .cloned()
+                .ok_or(format!("struct `{sn}` has no field `{f}`"))?;
+            Ok((addr_add_imm(c, &baddr, off as i64), fft))
+        }
+        Expr::Elem(b, i) => {
+            let (baddr, bft) = field_addr(c, b)?;
+            let elem = match &bft {
+                FType::Arr(el, _) => (**el).clone(),
+                // a pointer-typed value loaded from a field: index it like an array
+                FType::Ptr | FType::PtrStruct(_) => bft.clone(),
+                _ => return Err("indexing something that is not an array or pointer".into()),
+            };
+            let esz = match &bft {
+                FType::Arr(el, _) => el.size(&c.table).max(1),
+                _ => 8,
+            } as i64;
+            let (ireg, _) = expr(c, i)?;
+            let scaled = c.fresh(Ty::U64, "eoff");
+            c.prog.body.push(Instr::MulWide { src: ireg, imm: esz, dst: scaled.clone() });
+            let d = c.fresh(Ty::U64, "eptr");
+            c.prog.body.push(Instr::AddPtr { base: baddr, off: scaled, dst: d.clone() });
+            Ok((d, elem))
+        }
+        _ => Err("unsupported base for a field access".into()),
+    }
+}
+
+/// Load a value of the given field type from an address.
+fn load_field(c: &mut Ctx, addr: String, ft: &FType) -> Result<(String, Ty), String> {
+    match ft {
+        FType::F32 => {
+            let r = c.fresh(Ty::F32, "fv");
+            c.prog.body.push(Instr::LoadF32 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::F32))
+        }
+        FType::U8 | FType::U32 | FType::S32 => {
+            // A `char` field is one byte in the ABI; loading it as a 32-bit word would read three neighbours too.
+            // Until a byte load exists, a char field is refused by name rather than silently over-read.
+            if matches!(ft, FType::U8) {
+                return Err("a `char` field cannot be loaded yet (no byte load in the ISA)".into());
+            }
+            let r = c.fresh(Ty::U32, "fv");
+            c.prog.body.push(Instr::LdGlobalU32 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::U32))
+        }
+        FType::U64 | FType::Ptr | FType::PtrStruct(_) => {
+            let r = c.fresh(Ty::U64, "fv");
+            c.prog.body.push(Instr::LdGlobalU64 { ptr: addr, dst: r.clone() });
+            Ok((r, Ty::U64))
+        }
+        _ => Err("a struct or array field cannot be loaded as a value".into()),
+    }
+}
+
 fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
     match e {
         Expr::Num(n) => {
@@ -1419,6 +1647,21 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             let r = c.fresh(Ty::F32, "fimm");
             c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: v.to_bits() });
             Ok((r, Ty::F32))
+        }
+        Expr::Unary(op, x) => {
+            let (r, _) = expr(c, x)?;
+            match op {
+                '~' => {
+                    let d = c.fresh(Ty::U32, "not");
+                    c.prog.body.push(Instr::NotU32 { src: r, dst: d.clone() });
+                    Ok((d, Ty::U32))
+                }
+                other => Err(format!("unsupported unary `{other}`")),
+            }
+        }
+        Expr::Arrow(..) | Expr::Elem(..) => {
+            let (addr, ft) = field_addr(c, e)?;
+            load_field(c, addr, &ft)
         }
         Expr::VecComp(name, k) => match c.vec4_locals.get(name).cloned() {
             Some(regs) => Ok((regs[*k].clone(), Ty::F32)),
@@ -1564,7 +1807,13 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 };
             }
             let (base, _) = c.var(name)?;
-            let (_, ptr) = addr(c, &base, idx)?;
+            // The stride is the ELEMENT size: 8 for int64_t/size_t pointers, 4 for the 32-bit ones. A fixed 4 made
+            // `int64_t out[1]` land on out[0]+4 and overwrite the neighbouring value's high half.
+            let esz = match c.elem.get(name).copied() {
+                Some(Ty::U64) => 8,
+                _ => 4,
+            };
+            let (_, ptr) = addr_stride(c, &base, idx, esz)?;
             // The ELEMENT type decides the load class. `int *a` must load as ld.global.u32 into a .b32 register;
             // emitting ld.global.f32 made every integer pointer in this subset quietly wrong, and it only surfaced
             // when __dp4a received float registers.
@@ -1573,6 +1822,11 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     let r = c.fresh(Ty::U32, "v");
                     c.prog.body.push(Instr::LdGlobalU32 { ptr, dst: r.clone() });
                     Ok((r, Ty::U32))
+                }
+                Some(Ty::U64) => {
+                    let r = c.fresh(Ty::U64, "v");
+                    c.prog.body.push(Instr::LdGlobalU64 { ptr, dst: r.clone() });
+                    Ok((r, Ty::U64))
                 }
                 _ => {
                     let r = c.fresh(Ty::F32, "v");
@@ -1683,6 +1937,22 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
 }
 
 fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
+    // `!x` in a condition: the predicate of `x` with its sense inverted. The second return value is the "already
+    // inverted" flag the branch emitters understand, so negation costs no extra instruction.
+    if let Expr::Unary('!', x) = e {
+        return match cmp(c, x) {
+            Ok((p, inv)) => Ok((p, !inv)),
+            Err(_) => {
+                // `!ptr` / `!count`: non-zero tested as a value
+                let (r, _) = expr(c, x)?;
+                let z = c.fresh(Ty::U32, "zero");
+                c.prog.body.push(Instr::SetImm { dst: z.clone(), imm: 0 });
+                let p = c.fresh_pred();
+                c.prog.body.push(Instr::CmpEq { a: r, b: z, p: p.clone() });
+                Ok((p, false))
+            }
+        };
+    }
     if let Expr::Bin(op, a, b) = e {
         let (ra, _) = expr(c, a)?;
         let (rb, _) = expr(c, b)?;
@@ -1702,7 +1972,13 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
         }
         Ok((p, false))
     } else {
-        Err("condition must be a comparison".into())
+        // `if (ptr)` / `if (count)`: non-zero is true, which is `cmp.ne` against zero.
+        let (r, _) = expr(c, e)?;
+        let z = c.fresh(Ty::U32, "zero");
+        c.prog.body.push(Instr::SetImm { dst: z.clone(), imm: 0 });
+        let p = c.fresh_pred();
+        c.prog.body.push(Instr::CmpNe { a: r, b: z, p: p.clone() });
+        Ok((p, false))
     }
 }
 
@@ -1727,7 +2003,7 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
     let mut i = 0;
     let mut subst: Vec<String> = Vec::new();
     let mut need: Vec<String> = Vec::new();
-    let mut subst_pack: Vec<(String, String)> = Vec::new();
+    let mut out_notes: Vec<String> = Vec::new();
     while i < bytes.len() {
         let at_word = |i: usize| -> String {
             let mut j = i;
@@ -1752,63 +2028,80 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                     None => return Err(CuError { pos: j, msg: "unterminated template parameter list".into() }),
                 };
                 let inner: String = bytes[j + 1..close].iter().collect();
-                // Any number of parameters. A `typename X` is substituted with `float`; a NON-TYPE parameter is
-                // left alone because it has already been replaced by `-DN=32` before this runs (see
-                // nvrtc/src/lib.rs: -D is applied as a textual substitution ahead of the frontend). A non-type
-                // parameter with no -D leaves its name in the body, which the parser then reports as an unknown
-                // variable - a named error, not a silent wrong answer.
-                // `template <>` is an explicit full specialisation: there is nothing to substitute, so the
-                // declaration that follows is treated as ordinary code.
+                // `template <>` is an explicit full specialisation: nothing to substitute.
                 if inner.trim().is_empty() {
                     i = close + 1;
                     continue;
                 }
+                // The substitutions belong to THIS template's body and nothing else. Substituting them across the
+                // whole file replaced every variable with the same name: a `template <int n>` made
+                // `static inline int ggml_up32(int n)` become `ggml_up32(int 0)`, which is a silent rewrite of
+                // unrelated code - the worst kind of bug this frontend can have.
+                let mut local: Vec<(String, String)> = Vec::new();
+                let mut unresolved: Vec<String> = Vec::new();
                 for raw in inner.split(',') {
-                    let p = raw.trim();
-                    if p.is_empty() {
-                        let a = j.saturating_sub(40);
-                        let b = (close + 40).min(bytes.len());
-                        let snip: String = bytes[a..b].iter().collect();
-                        return Err(CuError { pos: j, msg: format!("empty template parameter near `{}`", snip.trim()) });
+                    let pn = raw.trim();
+                    if pn.is_empty() {
+                        return Err(CuError { pos: j, msg: "empty template parameter".into() });
                     }
-                    if let Some(rest) = p.strip_prefix("typename") {
-                        // `typename... Args` is a parameter PACK. It is accepted so a header that declares packs can
-                        // be parsed; the pack itself has no semantics here (see the note about `...` below).
+                    if let Some(rest) = pn.strip_prefix("typename") {
                         let n = rest.trim().trim_start_matches("...").trim();
-                        // `-DT=int` has already rewritten the header to `template <typename int>`. That is a
-                        // type, not a name to substitute: the caller has chosen the instantiation, so skip it.
                         let is_type = matches!(n, "int" | "unsigned" | "float" | "void");
-                        // `typename...` with no name is an anonymous pack: nothing to substitute.
                         if n.is_empty() {
-                            continue;
+                            continue;                       // anonymous pack
                         }
                         if !is_type && !n.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                            return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{p}`") });
+                            return Err(CuError { pos: j, msg: format!("unsupported in this subset: the template parameter `{pn}`") });
                         }
                         if !is_type {
-                            subst.push(n.to_string());
+                            local.push((n.to_string(), "float".to_string()));
                         }
-                    }
-                    else {
-                        // non-type: the value must arrive through -D. Remember the name so a missing value is
-                        // reported as such instead of surfacing later as "unknown variable N".
-                        // Only remember it if it is still an IDENTIFIER. When -DN=4 has already been applied, the
-                        // header reads `int 4` and there is nothing left to supply - recording "4" made the check
-                        // below find a digit everywhere in the source and refuse a valid compile.
-                        let n = p.split_whitespace().last().unwrap_or("").trim();
+                    } else {
+                        // a non-type parameter: its value must come from -D. Bound to 0 inside the body only, and
+                        // recorded, so a header full of `template <int n>` helpers still parses.
+                        let n = pn.split_whitespace().last().unwrap_or("").trim();
                         let ident = !n.is_empty()
                             && n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
                             && n.chars().all(|c| c.is_alphanumeric() || c == '_');
                         if ident {
-                            // A non-type parameter with no supplied value is bound to 0 and RECORDED. Header code is
-                            // full of `template <int n>` helpers that the kernel we build never instantiates; an
-                            // outright refusal there would stop the parse at a header, and inventing a value
-                            // silently would be worse. Binding 0 and saying so is the honest middle.
-                            need.push(n.to_string());
-                            subst_pack.push((n.to_string(), "0".to_string()));
+                            local.push((n.to_string(), "0".to_string()));
+                            unresolved.push(n.to_string());
                         }
                     }
                 }
+                // find the body this template heads, and substitute inside it only
+                let mut k = close + 1;
+                while k < bytes.len() && bytes[k] != '{' && bytes[k] != ';' {
+                    k += 1;
+                }
+                let body_end = if k < bytes.len() && bytes[k] == '{' {
+                    let mut d = 0i32;
+                    let mut m = k;
+                    while m < bytes.len() {
+                        if bytes[m] == '{' { d += 1; }
+                        if bytes[m] == '}' { d -= 1; if d == 0 { break; } }
+                        m += 1;
+                    }
+                    m
+                } else {
+                    // a declaration, not a definition: substitute to the end of the declaration
+                    let mut m = k;
+                    while m < bytes.len() && bytes[m] != ';' {
+                        m += 1;
+                    }
+                    m
+                };
+                let span: String = bytes[close + 1..(body_end + 1).min(bytes.len())].iter().collect();
+                let mut rewritten = span.clone();
+                for (n, v) in &local {
+                    rewritten = pp_replace_word(&rewritten, n, v);
+                }
+                for n in &unresolved {
+                    out_notes.push(format!("template parameter `{n}` had no -D value and was bound to 0"));
+                }
+                out.push_str(&rewritten);
+                i = (body_end + 1).min(bytes.len());
+                continue;
                 i = close + 1;
                 continue;
             }
@@ -1845,12 +2138,42 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
         out = res;
     }
     // Non-type parameters that had no -D value are bound to the literal 0, as noted where they are collected.
-    let mut notes = Vec::new();
-    for (name, val) in subst_pack {
-        out = pp_replace_word(&out, &name, &val);
-        notes.push(format!("template parameter `{name}` had no -D value and was bound to {val}"));
-    }
+    let notes = out_notes;
     Ok((out, notes))
+}
+
+/// Print every struct this frontend lays out, one `struct name size align` line followed by
+/// `  field offset size` lines. Used by tests/struct_layout_test.sh to compare against `offsetof`.
+pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
+    let mut defines = std::collections::BTreeMap::new();
+    let mut report = Vec::new();
+    let pre = preprocess(src, &[], "", 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
+    let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
+    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0 };
+    let mut table = TypeTable::default();
+    while p.peek() != &Tok::Eof {
+        if !collect_types(&mut p, &mut table).map_err(|e| e.to_string())? {
+            // skip a function or declaration so the next struct can be found
+            let mut depth = 0i32;
+            while p.peek() != &Tok::Eof {
+                match p.peek() {
+                    Tok::Punct('{') => depth += 1,
+                    Tok::Punct('}') => { depth -= 1; if depth <= 0 { p.i += 1; break; } }
+                    Tok::Punct(';') if depth == 0 => { p.i += 1; break; }
+                    _ => {}
+                }
+                p.i += 1;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, def) in &table.structs {
+        out.push(format!("struct {name} {} {}", def.size, def.align));
+        for (f, ft, off) in &def.fields {
+            out.push(format!("  {f} {off} {}", ft.size(&table)));
+        }
+    }
+    Ok(out)
 }
 
 pub fn compile(src: &str) -> Result<Program, String> {
@@ -1891,14 +2214,17 @@ pub fn compile_with(src: &str, dirs: &[String], base: &str) -> Result<Program, S
         ("__GNUC__", "9"),
         ("__linux__", "1"),
         ("__x86_64__", "1"),
+        // The two predefined macros that appear in real kernel code (assertions, diagnostics).
+        ("__FILE__", "\"input.cu\""),
+        ("__LINE__", "0"),
     ] {
         defines.insert(n.to_string(), Macro { params: None, body: v.to_string() });
     }
     let pre = preprocess(src, dirs, base, 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
     let (expanded, template_notes) = expand_templates_notes(&pre).map_err(|e| snippet(&pre, &e.to_string()))?;
     report.extend(template_notes);
-    let (helpers, kernel) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
-    let mut prog = lower(&kernel, &helpers)?;
+    let (helpers, kernel, table) = parse_unit(&expanded).map_err(|e| snippet(&expanded, &e.to_string()))?;
+    let mut prog = lower(&kernel, &helpers, &table)?;
     prog.notes = report;
     Ok(prog)
 }
@@ -1918,7 +2244,7 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
 
     #[test]
     fn parses_vadd_signature() {
-        let (_, f) = parse_unit(VADD).expect("parse");
+        let (_, f, _) = parse_unit(VADD).expect("parse");
         assert_eq!(f.name, "vadd");
         assert_eq!(f.params.len(), 4);
         assert_eq!(f.params[0], ("a".to_string(), Ty::U64));
@@ -1939,8 +2265,13 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
 
     #[test]
     fn rejects_unsupported() {
-        let bad = r#"__global__ void k(float* a) { while (1) { } }"#;
-        assert!(compile(bad).is_err());
+        // `while (1)` used to be the example here, and it is now ACCEPTED: a condition is any expression whose
+        // non-zero value is true, which is ordinary C. The test keeps its intent by naming a construct that is
+        // still refused on purpose: `goto`.
+        let bad = r#"__global__ void k(float* a) { goto done; done: a[0] = 1.0f; }"#;
+        assert!(compile(bad).is_err(), "goto must still be refused by name");
+        let ok = r#"__global__ void k(float* a) { while (1) { a[0] = 1.0f; break; } }"#;
+        assert!(compile(ok).is_ok(), "a non-zero condition is true, as in C");
     }
 
     // ---- regression tests for the bugs fixed in this commit ---------------
@@ -2179,10 +2510,17 @@ fn pp_expand(text: &str, defs: &std::collections::BTreeMap<String, Macro>, depth
                             args.push(cur.trim().to_string());
                             // substitute parameters in the body
                             let mut body = m.body.clone();
+                            // A variadic macro (`#define A(fmt, ...)`) collects the rest into __VA_ARGS__.
+                            let named = params.iter().filter(|p| p.as_str() != "...").count();
                             for (k, p) in params.iter().enumerate() {
+                                if p == "..." {
+                                    continue;
+                                }
                                 let a = args.get(k).cloned().unwrap_or_default();
                                 body = pp_replace_word(&body, p, &a);
                             }
+                            let rest = if args.len() > named { args[named..].join(", ") } else { String::new() };
+                            body = pp_replace_word(&body, "__VA_ARGS__", &rest);
                             let rep = pp_expand(&body, defs, depth + 1, out_of);
                             out.push_str(&rep);
                             i = if j < b.len() { j + 1 } else { j };
@@ -2564,4 +2902,444 @@ fn preprocess_inner(
         return Err(CuError { pos: 0, msg: "unterminated #if".into() });
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------- user types: structs, enums, typedefs
+//
+// A struct is only useful if its field offsets are the ABI's offsets: `p->ne[0]` is a load from a byte offset, and a
+// frontend that guesses it compiles cleanly and reads the wrong number. The layout computed here is checked against
+// `offsetof` from the real header by tests/struct_layout_test.sh, and that comparison is the gate.
+
+#[derive(Clone, Debug, PartialEq)]
+enum FType {
+    U8,        // char / bool: one byte, which the ABI cares about even though the subset never loads one
+    F32,
+    U32,
+    S32,
+    U64,
+    Ptr,       // any pointer
+    PtrStruct(String),
+    Arr(Box<FType>, usize),
+    Struct(String),
+}
+
+#[derive(Clone, Debug)]
+struct StructDef {
+    fields: Vec<(String, FType, usize)>,
+    size: usize,
+    align: usize,
+}
+
+#[derive(Clone, Default)]
+struct TypeTable {
+    structs: std::collections::BTreeMap<String, StructDef>,
+    aliases: std::collections::BTreeMap<String, String>,
+    consts: std::collections::BTreeMap<String, i64>,
+}
+
+impl FType {
+    fn size(&self, t: &TypeTable) -> usize {
+        match self {
+            FType::U8 => 1,
+            FType::F32 | FType::U32 | FType::S32 => 4,
+            FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
+            FType::Arr(e, n) => e.size(t) * n,
+            FType::Struct(s) => t.structs.get(s).map(|d| d.size).unwrap_or(0),
+        }
+    }
+    fn align(&self, t: &TypeTable) -> usize {
+        match self {
+            FType::U8 => 1,
+            FType::F32 | FType::U32 | FType::S32 => 4,
+            FType::U64 | FType::Ptr | FType::PtrStruct(_) => 8,
+            FType::Arr(e, _) => e.align(t),
+            FType::Struct(s) => t.structs.get(s).map(|d| d.align).unwrap_or(4),
+        }
+    }
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    if a <= 1 { v } else { v.div_ceil(a) * a }
+}
+
+fn strip_qualifiers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        for kw in ["const ", "volatile ", "static ", "register ", "__restrict__ ", "restrict "] {
+            s = s.trim_start().strip_prefix(kw).unwrap_or(s);
+        }
+        if s == before {
+            return s.trim();
+        }
+    }
+}
+
+/// Resolve a type spelling to an FType, following typedef aliases and struct tags.
+fn resolve_type(spelling: &str, ptr: usize, t: &TypeTable) -> Option<FType> {
+    let mut base = strip_qualifiers(spelling).to_string();
+    for kw in ["struct ", "enum ", "union "] {
+        if let Some(rest) = base.strip_prefix(kw) {
+            base = strip_qualifiers(rest).to_string();
+        }
+    }
+    if let Some(alias) = t.aliases.get(&base) {
+        base = alias.clone();
+    }
+    let scalar = match base.as_str() {
+        "char" | "signed char" | "unsigned char" | "int8_t" | "uint8_t" | "bool" | "_Bool" => Some(FType::U8),
+        "float" => Some(FType::F32),
+        "int" | "unsigned" | "unsigned int" | "uint32_t" | "int32_t" | "uint" | "unsigned short" | "short" => {
+            Some(FType::U32)
+        }
+        "int64_t" | "uint64_t" | "size_t" | "long" | "unsigned long" | "long long" | "unsigned long long"
+        | "ssize_t" | "double" | "long int" | "unsigned long int" => Some(FType::U64),
+        _ => None,
+    };
+    match ptr {
+        0 => scalar.or_else(|| t.structs.get(&base).map(|_| FType::Struct(base.clone()))),
+        1 => Some(if t.structs.contains_key(&base) {
+            FType::PtrStruct(base.clone())
+        } else {
+            FType::Ptr
+        }),
+        _ => Some(FType::Ptr),
+    }
+}
+
+/// Split a member declaration's tokens into (name, type) pairs, e.g.
+///   `int64_t ne[4]`        -> [("ne", Arr(U64, 4))]
+///   `struct X *src[10]`    -> [("src", Arr(PtrStruct(X), 10))]
+///   `float a, b`           -> [("a", F32), ("b", F32)]
+fn split_declarators(toks: &[Tok], table: &TypeTable, consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i64>) -> Vec<(String, FType)> {
+    let mut out = Vec::new();
+    // type part: leading idents and stars, up to the first declarator name
+    let mut base_words: Vec<String> = Vec::new();
+    let mut i = 0;
+    // gather the type: idents until we see '*' (stars consumed after the words) or a name that starts a declarator
+    let mut stars = 0usize;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::Ident(s) => {
+                // A word is part of the TYPE while we have not yet seen a candidate name that is followed by
+                // '[' or ',' or end-of-declaration. Keep accumulating; the last word before '[' / ',' / end is the name.
+                base_words.push(s.clone());
+                i += 1;
+            }
+            Tok::Punct('*') => { stars += 1; i += 1; }
+            _ => break,
+        }
+    }
+    if base_words.is_empty() {
+        return out;
+    }
+    let name_idx = base_words.len() - 1;
+    let type_spelling = base_words[..name_idx].join(" ");
+    let name = base_words[name_idx].clone();
+    let mut ft = match resolve_type(&type_spelling, stars, table) {
+        Some(x) => x,
+        None => return out,
+    };
+    // arrays
+    while i < toks.len() {
+        if toks[i] == Tok::Punct('[') {
+            let mut depth = 0;
+            let mut inner: Vec<Tok> = Vec::new();
+            while i < toks.len() {
+                match &toks[i] {
+                    Tok::Punct('[') => { depth += 1; if depth == 1 { i += 1; continue; } }
+                    Tok::Punct(']') => { depth -= 1; if depth == 0 { i += 1; break; } }
+                    t => inner.push(t.clone()),
+                }
+                i += 1;
+            }
+            let inner = rewrite_sizeof(&inner, table);
+            let n = expr_to_i64(&inner, consts_lookup).unwrap_or(0).max(0) as usize;
+            ft = FType::Arr(Box::new(ft), n);
+        } else {
+            break;
+        }
+    }
+    out.push((name, ft));
+    // additional declarators after a comma share the base type
+    let mut k = i;
+    while k < toks.len() && toks[k] == Tok::Punct(',') {
+        k += 1;
+        let mut words: Vec<String> = Vec::new();
+        let mut st = 0usize;
+        while k < toks.len() {
+            match &toks[k] {
+                Tok::Ident(s) => { words.push(s.clone()); k += 1; }
+                Tok::Punct('*') => { st += 1; k += 1; }
+                _ => break,
+            }
+        }
+        if let Some(nm) = words.last() {
+            if let Some(mut ft2) = resolve_type(&type_spelling, stars + st, table) {
+                while k < toks.len() && toks[k] == Tok::Punct('[') {
+                    let mut depth = 0;
+                    let mut inner: Vec<Tok> = Vec::new();
+                    while k < toks.len() {
+                        match &toks[k] {
+                            Tok::Punct('[') => { depth += 1; if depth == 1 { k += 1; continue; } }
+                            Tok::Punct(']') => { depth -= 1; if depth == 0 { k += 1; break; } }
+                            t => inner.push(t.clone()),
+                        }
+                        k += 1;
+                    }
+                    let inner = rewrite_sizeof(&inner, table);
+                    let n = expr_to_i64(&inner, consts_lookup).unwrap_or(0).max(0) as usize;
+                    ft2 = FType::Arr(Box::new(ft2), n);
+                }
+                out.push((nm.clone(), ft2));
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite `sizeof(T)` / `sizeof T` inside a constant expression into the number, so an array bound like
+/// `GGML_MAX_OP_PARAMS / sizeof(int32_t)` can be folded. Without this the bound evaluated to nothing, the member
+/// silently disappeared from the layout, and every field after it moved - which is how `flags` ended up at 20 in the
+/// ggml_tensor gate instead of 148.
+fn rewrite_sizeof(toks: &[Tok], table: &TypeTable) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if let Tok::Ident(w) = &toks[i] {
+            if w == "sizeof" {
+                let mut j = i + 1;
+                let mut spelled = String::new();
+                let mut stars = 0usize;
+                if j < toks.len() && toks[j] == Tok::Punct('(') {
+                    j += 1;
+                    while j < toks.len() && toks[j] != Tok::Punct(')') {
+                        match &toks[j] {
+                            Tok::Ident(x) => spelled.push_str(&format!("{x} ")),
+                            Tok::Punct('*') => stars += 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if j < toks.len() { j += 1; }
+                } else {
+                    while j < toks.len() {
+                        match &toks[j] {
+                            Tok::Ident(x) => { spelled.push_str(&format!("{x} ")); j += 1; }
+                            Tok::Punct('*') => { stars += 1; j += 1; }
+                            _ => break,
+                        }
+                    }
+                }
+                if let Some(ft) = resolve_type(spelled.trim(), stars, table) {
+                    out.push(Tok::Num(ft.size(table) as i64));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn expr_to_i64(toks: &[Tok], consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i64>) -> Option<i64> {
+    match toks {
+        [Tok::Num(n)] => Some(*n),
+        _ => {
+            let mut p = P { t: toks.iter().cloned().map(|t| (t, 0)).chain(std::iter::once((Tok::Eof, 0))).collect(), i: 0 };
+            let e = parse_expr(&mut p).ok()?;
+            consts_lookup(&e)
+        }
+    }
+}
+
+/// Fold an expression over the enum constants the table already knows.
+fn fold_const(e: &Expr, consts: &std::collections::BTreeMap<String, i64>) -> Option<i64> {
+    match e {
+        Expr::Num(n) => Some(*n),
+        Expr::Var(v) => consts.get(v).copied(),
+        Expr::Arrow(..) | Expr::Elem(..) => None,
+        Expr::Unary(_, x) => fold_const(x, consts).map(|v| !v),
+        Expr::Bin(o, a, b) => {
+            let x = fold_const(a, consts)?;
+            let y = fold_const(b, consts)?;
+            Some(match o {
+                '+' => x + y,
+                '-' => x - y,
+                '*' => x * y,
+                '/' => if y == 0 { return None } else { x / y },
+                '%' => if y == 0 { return None } else { x % y },
+                'S' => x << y,
+                'R' => x >> y,
+                '&' => x & y,
+                '|' => x | y,
+                '^' => x ^ y,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Consume one top-level `struct`, `union`, `enum` or `typedef` declaration into the table.
+/// Returns Ok(false) when the tokens are not one of those (so the caller can parse a function instead).
+fn collect_types(p: &mut P, t: &mut TypeTable) -> Result<bool, CuError> {
+    let kw = match p.peek().clone() {
+        Tok::Ident(s) if matches!(s.as_str(), "typedef" | "struct" | "union" | "enum") => s,
+        _ => return Ok(false),
+    };
+    let is_typedef = kw == "typedef";
+    if is_typedef { p.i += 1; }
+    let kind = match p.peek().clone() {
+        Tok::Ident(s) if matches!(s.as_str(), "struct" | "union" | "enum") => Some(s),
+        _ => None,
+    };
+    if let Some(k) = &kind {
+        if !is_typedef || matches!(k.as_str(), "struct" | "union" | "enum") {
+            // `struct X {`, `enum X {`, or `typedef struct { ... }`
+            if is_typedef || matches!(k.as_str(), "struct" | "union" | "enum") {
+                p.i += 1;
+            }
+        }
+    } else if is_typedef {
+        // plain `typedef <base> Alias;`
+    }
+
+    // tag name (optional)
+    let mut tag = String::new();
+    if let Tok::Ident(n) = p.peek().clone() {
+        tag = n.clone();
+        p.i += 1;
+    }
+
+    // ---- enum ----
+    if matches!(kind.as_deref(), Some("enum")) && !is_typedef {
+        if p.peek() == &Tok::Punct('{') {
+            p.i += 1;
+            let mut next: i64 = 0;
+            while p.peek() != &Tok::Eof && p.peek() != &Tok::Punct('}') {
+                if let Tok::Ident(name) = p.peek().clone() {
+                    p.i += 1;
+                    if p.peek() == &Tok::Punct('=') {
+                        p.i += 1;
+                        let e = parse_expr(p)?;
+                        if let Some(v) = fold_const(&e, &t.consts) { next = v; }
+                    }
+                    t.consts.insert(name, next);
+                    next += 1;
+                } else {
+                    p.i += 1;
+                }
+                if p.peek() == &Tok::Punct(',') { p.i += 1; }
+            }
+            if p.peek() == &Tok::Punct('}') { p.i += 1; }
+        }
+        while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof { p.i += 1; }
+        if p.peek() == &Tok::Punct(';') { p.i += 1; }
+        return Ok(true);
+    }
+
+    // ---- struct / union with a body ----
+    if matches!(kind.as_deref(), Some("struct") | Some("union")) || (is_typedef && p.peek() == &Tok::Punct('{')) {
+        if p.peek() == &Tok::Punct('{') {
+            p.i += 1;
+            let mut members: Vec<(String, FType)> = Vec::new();
+            while p.peek() != &Tok::Eof && p.peek() != &Tok::Punct('}') {
+                // collect one member declaration's tokens up to ';' at depth 0
+                let mut toks: Vec<Tok> = Vec::new();
+                let mut depth = 0i32;
+                let mut bracket = 0i32;
+                while p.peek() != &Tok::Eof {
+                    match p.peek().clone() {
+                        Tok::Punct('{') => { depth += 1; p.i += 1; }
+                        Tok::Punct('}') if depth > 0 => { depth -= 1; p.i += 1; }
+                        Tok::Punct('}') => break,
+                        Tok::Punct(';') if depth == 0 => { p.i += 1; break; }
+                        // `(` in a DECLARATOR position means a function pointer member, which this frontend cannot
+                        // represent: skip it. But a `(` inside `[...]`, as in `int32_t op_params[64 / sizeof(int32_t)]`,
+                        // is part of an array bound - skipping there silently dropped the field and moved every
+                        // offset after it.
+                        Tok::Punct('(') if bracket == 0 => {
+                            while p.peek() != &Tok::Eof && p.peek() != &Tok::Punct(';') { p.i += 1; }
+                            if p.peek() == &Tok::Punct(';') { p.i += 1; }
+                            toks.clear();
+                            break;
+                        }
+                        Tok::Punct('[') => { bracket += 1; toks.push(Tok::Punct('[')); p.i += 1; }
+                        Tok::Punct(']') => { bracket -= 1; toks.push(Tok::Punct(']')); p.i += 1; }
+                        tk => { toks.push(tk); p.i += 1; }
+                    }
+                }
+                if toks.is_empty() { continue; }
+                let consts = t.consts.clone();
+                let lookup = move |e: &Expr| fold_const(e, &consts);
+                for m in split_declarators(&toks, t, &lookup) {
+                    members.push(m);
+                }
+            }
+            if p.peek() == &Tok::Punct('}') { p.i += 1; }
+
+            // optional declarator list after the body: `} Name;` or `} *Ptr;`
+            let mut body_alias: Option<String> = None;
+            while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof {
+                if let Tok::Ident(n) = p.peek().clone() {
+                    body_alias = Some(n);
+                } else if let Tok::Punct('*') = p.peek() {
+                }
+                p.i += 1;
+            }
+            if p.peek() == &Tok::Punct(';') { p.i += 1; }
+
+            // layout
+            let name = if !tag.is_empty() { tag.clone() } else { body_alias.clone().unwrap_or_default() };
+            let mut cur = 0usize;
+            let mut align = 1usize;
+            let mut fields = Vec::new();
+            for (fname, ft) in &members {
+                let a = ft.align(t);
+                if a > align { align = a; }
+                cur = align_up(cur, a);
+                fields.push((fname.clone(), ft.clone(), cur));
+                cur += ft.size(t);
+            }
+            let size = align_up(cur, align);
+            if !name.is_empty() {
+                t.structs.insert(name.clone(), StructDef { fields, size, align });
+            }
+            if let Some(alias) = body_alias {
+                t.aliases.insert(alias, name);
+            }
+            return Ok(true);
+        }
+    }
+
+    // ---- typedef of a plain type ----
+    if is_typedef {
+        let mut base_words: Vec<String> = Vec::new();
+        let mut stars = 0usize;
+        while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof {
+            match p.peek().clone() {
+                Tok::Ident(s) => { base_words.push(s); p.i += 1; }
+                Tok::Punct('*') => { stars += 1; p.i += 1; }
+                Tok::Punct('[') => {
+                    while p.peek() != &Tok::Eof && p.peek() != &Tok::Punct(']') { p.i += 1; }
+                    if p.peek() == &Tok::Punct(']') { p.i += 1; }
+                }
+                _ => { p.i += 1; }
+            }
+        }
+        if p.peek() == &Tok::Punct(';') { p.i += 1; }
+        if base_words.len() >= 2 {
+            let alias = base_words.last().cloned().unwrap();
+            let mut underlying = base_words[..base_words.len() - 1].join(" ");
+            if stars > 0 { underlying.push_str(" *"); }
+            t.aliases.insert(alias, underlying);
+        }
+        return Ok(true);
+    }
+    // a bare `struct X;` forward declaration
+    while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof { p.i += 1; }
+    if p.peek() == &Tok::Punct(';') { p.i += 1; }
+    Ok(true)
 }

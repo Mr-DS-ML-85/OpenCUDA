@@ -620,6 +620,58 @@ int main(void) {
         free(A); free(C); free(ref);
     }
 
+    /* ---------------- structs: our offsets must be the host compiler's offsets ---------------- */
+    printf("  structs: field offsets vs the host ABI\n");
+    {
+        /* The SAME struct the kernel will see, laid out by this C compiler. The kernel reads fields through our
+         * computed offsets; if any offset were wrong the values would come back scrambled. */
+        struct hdr_tensor {
+            int type;
+            void *buffer;
+            int64_t ne[4];
+            int64_t nb[4];
+            int op;
+            int32_t flags;
+            void *data;
+        };
+        const char *src =
+            "struct tensor {\n"
+            "  int type;\n"
+            "  void * buffer;\n"
+            "  int64_t ne[4];\n"
+            "  int64_t nb[4];\n"
+            "  int op;\n"
+            "  int32_t flags;\n"
+            "  void * data;\n"
+            "};\n"
+            "__global__ void rd(struct tensor * t, int64_t * out) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  if (i == 0) {\n"
+            "    out[0] = t->ne[0];\n"
+            "    out[1] = t->ne[2];\n"
+            "    out[2] = t->nb[1];\n"
+            "    out[3] = t->flags;\n"
+            "    out[4] = t->op;\n"
+            "  }\n"
+            "}\n";
+        struct hdr_tensor h;
+        memset(&h, 0, sizeof h);
+        h.type = 11; h.op = 22; h.flags = 33;
+        h.ne[0] = 4096; h.ne[2] = 512; h.nb[1] = 144;
+        oc_devptr dT, dO;
+        ck("struct buffers", oc_alloc(&dT, sizeof h) == 0 && oc_alloc(&dO, 5 * 8) == 0
+                              && oc_h2d(dT, &h, sizeof h) == 0);
+        void *args[] = { &dT, &dO };
+        if (launch(src, "rd", args, 1, 64) == 0) {
+            int64_t got[5] = {0};
+            oc_d2h(got, dO, 5 * 8);
+            printf("      ne[0]=%lld ne[2]=%lld nb[1]=%lld flags=%lld op=%lld\n",
+                   (long long)got[0], (long long)got[1], (long long)got[2], (long long)got[3], (long long)got[4]);
+            int okay = got[0] == 4096 && got[1] == 512 && got[2] == 144 && got[3] == 33 && got[4] == 22;
+            ck("struct field offsets agree with the host compiler", okay);
+        } else fails++;
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }
