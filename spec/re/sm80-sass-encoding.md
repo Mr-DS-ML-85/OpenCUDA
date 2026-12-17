@@ -263,3 +263,37 @@ The probe needs an observation kernel that **writes**. Two ways to get one, in o
   kernels all take `SparseTensorsParams` and fault with any scratch buffer we can give them;
 * our own module, once a store can be encoded — which is the circularity the encoder work has to break, and why
   the write channel was built first: the channel is now ready and waiting for the first store.
+
+## Walking a kernel's LIVE path, and the branch encodings that walk exposed
+
+`tests/sass80_unguard.py`. The problem: a library kernel returns immediately when its parameters are not what it
+expects, so a probe sees "it completed" and learns nothing about the code behind the guard.
+
+Method, and it is a measurement at every step: corrupt one instruction with `0xFF...`; if the kernel answers `715`
+that instruction **executed**. That turns "which code runs" into a bisect, not a guess.
+
+### Findings
+
+| word | what the walk established |
+|---|---|
+| `0x7919` | **conditional branch.** Its jump offset sits in **bits 64–95** — the *third* word of the instruction, not the second. Reading bits 16–47 gives zero and makes a guard-scanning heuristic miss every guard. |
+| `0x7918` | the padding word: writing it over a guard removes the guard and changes nothing else, which is what makes it usable as a no-op |
+| `0x094d` (opcode `0x09`) | a branch too: neutralising it sends execution *into* code that is only valid when jumped over, and the kernel answers `715`. So `0x09` transfers control with an offset in bits 64–95. |
+
+The guard chain found by walking `_ZN4cask24compressSparseTensor_2_1IjLb0ELb0EEEvNS_19SparseTensorsParamsE` is
+instructions **1, 13, 15, 34**, all `0x7919`. After neutralising all four, execution still stops before instruction
+37 — because **instruction 36 is itself a branch** (`0x094d`). So instructions 0–36 are the *entire fast path* of
+this kernel under our parameters, and the fast path does no work: it branches to the epilogue.
+
+### What this does and does not break
+
+It breaks the "we cannot tell which code runs" limitation completely: the executed region is now a measurement, and
+guards can be identified and removed one at a time with the effect of each removal visible.
+
+It does **not** get a write out of this kernel, and the reason is a property of the kernel rather than of the
+method: the fast path it takes with scratch-buffer parameters does nothing, and the working path is behind guards
+that test fields of a real tensor descriptor. Getting past **those** guards means supplying a valid descriptor,
+which is a different piece of work from neutralising a branch.
+
+Recorded as a negative with its mechanism, because it narrows the next step: the next observation kernel must be
+one whose guards test *pointers and sizes we can satisfy*, not descriptor magic.

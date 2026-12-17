@@ -224,6 +224,14 @@ used to substitute words into a kernel that completes and read the buffer back:
 **a word's verdict depends on where it is substituted** (`0x09` faults at position 8 and nowhere else; `0x89` at 0
 and 16 but not 8), and **`715` does not mean "undecodable"** — the same word gave `715` at five positions and `0`
 at one, which is a control transfer landing on data. The next measurement needs an observation kernel that writes.
+
+**The live-path walk** (`tests/sass80_unguard.py`) now maps which instructions actually execute: corrupt one word
+with `0xFF…` and a `715` answer proves that instruction ran, so the executed region is a bisect rather than a
+guess. It established three encodings on the way — `0x7919` is a conditional branch with its offset in **bits
+64–95**, `0x7918` is the padding word that safely replaces a guard, and `0x094d` (opcode `0x09`) is a branch as
+well. On the kernel walked, the guard chain is instructions 1, 13, 15, 34 and instruction 36 is itself a branch, so
+instructions 0–36 are the whole fast path and it does no work. Getting further needs a kernel whose guards test
+pointers and sizes we can satisfy, rather than descriptor fields we cannot.
 Gate: `tests/sass80_encode_test.sh` — a 2-instruction kernel (`MOV`-equivalent + `EXIT`) that writes a known
 value to a buffer, run on the 4060, read back correct, encoded entirely by us.
 

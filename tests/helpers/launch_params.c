@@ -71,7 +71,9 @@ int main(int argc, char** argv) {
       printf("  kernel attributes:\n");
       for (int a = 0; a <= 10; a++) { int v = -1; int rcc = cuFuncGetAttribute(&v, a, fn);
           printf("    %-32s %d%s\n", nm[a], v, rcc ? "  (query failed)" : ""); } }
-    static unsigned long long params[128];            // zeroed parameter space
+    /* 128 slots = 1 KiB. It must be at least as large as the parameter size the kernel DECLARES, because the driver
+     * copies that many bytes from here: a kernel declaring 504 bytes and a 256-byte block reads past the end. */
+    static unsigned long long params[128];
     void* args[1] = { params };
     unsigned bs = 32, shm = 0, bufbytes = 0;
     int nullargs = 0, argidx = 0, ptrfill = 1;
