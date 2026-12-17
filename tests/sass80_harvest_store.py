@@ -33,7 +33,7 @@ def main(argv):
     corpus = glob.glob(os.path.join(os.environ.get('OC_CUBIN_CACHE', '.cache/vendor-cubins'), '*.bin'))
     if not corpus:
         print('REFUSED (R16): no vendor image corpus at .cache/vendor-cubins (local RE input only)')
-        return 3
+        sys.exit(3)
     if not os.path.exists(cubin):
         print('REFUSED (R16): no vendor image at %s (local RE input only)' % cubin)
         return 3
