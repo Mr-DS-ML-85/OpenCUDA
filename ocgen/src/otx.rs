@@ -721,6 +721,13 @@ fn to_ptx_one(p: &Program) -> String {
         s.push_str(&list.join(", "));
         s.push_str("};\n");
     }
+    // `extern __shared__ T x[];` - dynamic shared memory. The size is the launch's, so the symbol is declared
+    // EXTERN and only its address is used. Without the declaration the module fails to load (218).
+    for sh in &p.shared {
+        if sh.bytes == 0 {
+            s.push_str(&format!(".extern .shared .align 16 .b8 {}[];\n", sh.name));
+        }
+    }
     s.push_str(&format!(".visible .entry {}(", p.entry));
     for (i, (n, t)) in p.params.iter().enumerate() {
         if i > 0 {
@@ -735,6 +742,14 @@ fn to_ptx_one(p: &Program) -> String {
     s.push_str("\n)\n{\n");
     // shared memory declarations live inside the entry body
     for sh in &p.shared {
+        // A ZERO-LENGTH `.shared` array is invalid PTX (`smem[0]` fails the whole module with 218). That is exactly
+        // the `extern __shared__ T x[];` case: the storage is the launch's dynamic shared size, so the symbol is
+        // declared by the runtime and only its address is used here.
+        if sh.bytes == 0 {
+            // dynamic shared memory: the symbol exists but its size comes from the launch, so it is declared
+            // EXTERN at module scope (`.extern .shared`) rather than sized here
+            continue;
+        }
         s.push_str(&format!("\t.shared .align 16 .b8 {}[{}];\n", sh.name, sh.bytes));
     }
     // A local frame is declared INSIDE the entry body, with the other declarations: module scope made `cvta.local`

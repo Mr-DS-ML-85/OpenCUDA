@@ -1077,6 +1077,38 @@ fn skip_launch(p: &mut P) -> Option<usize> {
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
+    // `extern __shared__ float smem[];` - DYNAMIC shared memory. Checked before the qualifier loop: `extern` is a
+    // qualifier there, so the declaration was parsed as a local and the name never entered the shared table
+    // ("unknown variable `smem`" in three files).
+    if p.peek() == &Tok::Ident("extern".to_string())
+        && matches!(p.t.get(p.i + 1).map(|(t, _)| t), Some(Tok::Ident(w)) if w == "__shared__")
+    {
+        p.i += 2;
+        let base = p.expect_ident()?;
+        let ty = match base.as_str() {
+            "float" => Ty::F32,
+            "int" | "unsigned" | "uint32_t" | "char" => Ty::U32,
+            "half" | "__half" => Ty::U16,
+            other => return err(p.pos(), format!("unsupported in this subset: `extern __shared__ {other}`")),
+        };
+        let mut out = Vec::new();
+        loop {
+            let name = p.expect_ident()?;
+            p.expect_punct('[')?;
+            if p.peek() != &Tok::Punct(']') {
+                while p.peek() != &Tok::Punct(']') && p.peek() != &Tok::Eof {
+                    p.i += 1;
+                }
+            }
+            p.expect_punct(']')?;
+            out.push(Stmt::SharedDecl { name, ty, count: 0 });
+            if !p.eat_punct(',') {
+                break;
+            }
+        }
+        p.expect_punct(';')?;
+        return Ok(if out.len() == 1 { out.pop().unwrap() } else { Stmt::Block(out) });
+    }
     // A kernel launch in host code: dropped and recorded (the kernel itself is lowered from its declaration).
     if let Some(after) = skip_launch(p) {
         let end = after;
@@ -2383,6 +2415,40 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             if let Some(v) = fold_is_same_v(p)? {
                 return Ok(v);
             }
+            // `sizeof(T)` for a type this table knows - a struct's width included. The text-level fold only covers
+            // the built-in scalars, and `sizeof(block_q8_0) / 2` is an offset in real code.
+            if s == "sizeof" && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('(')).unwrap_or(false) {
+                let mut j = p.i + 2;
+                let mut words: Vec<String> = Vec::new();
+                let mut stars = 0usize;
+                while j < p.t.len() {
+                    match &p.t[j].0 {
+                        Tok::Ident(w) if !matches!(w.as_str(), "const" | "volatile" | "struct" | "enum" | "union") => {
+                            words.push(w.clone());
+                            j += 1;
+                        }
+                        Tok::Ident(_) => j += 1,
+                        Tok::Punct('*') => { stars += 1; j += 1; }
+                        _ => break,
+                    }
+                }
+                if !words.is_empty() && p.t.get(j).map(|(t, _)| t == &Tok::Punct(')')).unwrap_or(false) {
+                    let spelling = words.join(" ");
+                    let size = match resolve_type(&spelling, stars, &p.types.clone()) {
+                        Some(FType::U8) => Some(1usize),
+                        Some(FType::U16) => Some(2),
+                        Some(FType::F32) | Some(FType::U32) | Some(FType::S32) => Some(4),
+                        Some(FType::U64 | FType::Ptr | FType::PtrStruct(_)) => Some(8),
+                        Some(FType::Struct(sn)) => p.types.structs.get(&sn).map(|d| d.size),
+                        Some(FType::Arr(el, n)) => el.size(&p.types).checked_mul(n),
+                        None => None,
+                    };
+                    if let Some(sz) = size {
+                        p.i = j + 1;
+                        return Ok(Expr::Num(sz as i64));
+                    }
+                }
+            }
             // C++ FUNCTIONAL CAST: `size_t(x)`, `int64_t(y)`, `float(z)`. The name is a type, so this is a cast and
             // not a call - it used to be reported as "the intrinsic `size_t`", which names nothing useful.
             if p.peek() == &Tok::Punct('(') {
@@ -3070,7 +3136,18 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     Ok(c.prog)
 }
 
+/// Lower one statement, adding WHICH statement to any error. A codegen error has no byte offset, so without this a
+/// failure in a 100 kB unit says only "unknown variable" and leaves the caller to bisect.
 fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
+    let here = format!("{:?}", s);
+    let here: String = here.chars().take(120).collect();
+    match stmt_inner(c, s) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(format!("{e} — while lowering `{here}`")),
+    }
+}
+
+fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
     match s {
         // A local aggregate: ONE register holding its bytes, plus the member table so each access can pick a type.
         // Every member is at offset 0 (a union) or in one register (a small struct), which is what the punning
@@ -3256,14 +3333,15 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                                 Expr::Cast(i, _) => base_var(i),
                                 Expr::Index(n, _) => Some(n.as_str()),
                                 Expr::Elem(b, _) => base_var(b),
+                                Expr::Bin(_, a, b) => base_var(a).or_else(|| base_var(b)),
                                 Expr::Var(n) => Some(n.as_str()),
                                 _ => None,
                             }
                         }
                         base_var(e).map(|n| {
-                            if c.shared_ty.contains_key(n) {
+                            if c.shared_ty.contains_key(n) || c.shared_ptr_ty.contains_key(n) {
                                 1
-                            } else if c.local_mem.contains_key(n) {
+                            } else if c.local_mem.contains_key(n) || c.local_ptr_ty.contains_key(n) {
                                 2
                             } else {
                                 0
@@ -3369,6 +3447,36 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                             }
                         }
                         return Ok(());
+                    }
+                }
+            }
+            // An AGGREGATE value assigned into memory: `((int4 *) dst_row)[i] = fill4;` writes four words at their
+            // own offsets. Evaluating `fill4` as a single value has nothing to give - it has no single register.
+            if let Expr::Var(vn) = rhs {
+                if c.agg_regs.contains_key(vn) {
+                    if let Expr::Elem(base, idx) = lhs {
+                        let (addr, _) = expr(c, base)?;
+                        let members: Vec<(String, FType)> = c
+                            .unions
+                            .get(vn)
+                            .map(|u| u.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            .unwrap_or_default();
+                        if !members.is_empty() {
+                            let (_, ptr) = addr_stride(c, &addr, idx, members.len() as i64 * 4)?;
+                            let mut off = 0i64;
+                            for (m, ft) in members {
+                                if let Some(r) = c.agg_regs.get(vn).and_then(|mm| mm.get(&m)).cloned() {
+                                    let a = addr_add_imm(c, &ptr, off);
+                                    store_member(c, a, r, ft.clone())?;
+                                    off += match ft {
+                                        FType::U64 => 8,
+                                        FType::U16 | FType::U8 => 2,
+                                        _ => 4,
+                                    };
+                                }
+                            }
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -3784,6 +3892,19 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
 
 /// Address of `name[i]` in the SHARED state space: `shaddr name` then `i*4` then add. Both parts are 32-bit, unlike
 /// the global path which widens to 64 - shared addresses are offsets within the block's window.
+/// `base32 + idx*4` in the SHARED window. A shared address is a 32-bit offset, so it must never go through the
+/// 64-bit pointer path: `add.s64 %rd2, %r3, %rd1` is invalid PTX and the JIT refused the module.
+fn shared_off(c: &mut Ctx, base32: &str, idx: &Expr) -> Result<String, String> {
+    let (ireg, _) = expr(c, idx)?;
+    let four = c.fresh(Ty::U32, "four");
+    c.prog.body.push(Instr::SetImm { dst: four.clone(), imm: 4 });
+    let off = c.fresh(Ty::U32, "soff");
+    c.prog.body.push(Instr::MulU32 { a: ireg, b: four, dst: off.clone() });
+    let ptr = c.fresh(Ty::U32, "sptr");
+    c.prog.body.push(Instr::AddU32 { a: base32.to_string(), b: off, dst: ptr.clone() });
+    Ok(ptr)
+}
+
 fn shared_addr(c: &mut Ctx, name: &str, idx: &Expr) -> Result<String, String> {
     let (ireg, _) = expr(c, idx)?;
     let four = c.fresh(Ty::U32, "four");
@@ -3853,6 +3974,12 @@ fn addr_of(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             let d = c.fresh(Ty::U64, "laddr");
             c.prog.body.push(Instr::LocalAddr { dst: d.clone(), name: n.clone() });
             Ok((d, Ty::U64))
+        }
+        // `float * s = smem;` - the address of a shared array is its window offset
+        Expr::Var(n) if c.shared_ty.contains_key(n) && !c.regs.contains_key(n) => {
+            let d = c.fresh(Ty::U32, "saddr");
+            c.prog.body.push(Instr::ShAddr { dst: d.clone(), name: n.clone() });
+            Ok((d, Ty::U32))
         }
         Expr::Var(n) => {
             let (r, t) = c.var(n)?;
@@ -4146,6 +4273,53 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         }
         // `*p` and `p[0]` where `p` is a plain pointer VARIABLE: a load through the pointer's element type, not a
         // struct field walk.
+        Expr::Elem(b, i) if matches!(&**b, Expr::Var(n) if c.shared_ptr_ty.contains_key(n) || c.local_ptr_ty.contains_key(n)) => {
+            let n = match &**b {
+                Expr::Var(n) => n.clone(),
+                _ => unreachable!(),
+            };
+            let (base, _) = c.var(&n)?;
+            let is_shared = c.shared_ptr_ty.contains_key(&n);
+            let et = if is_shared {
+                c.shared_ptr_ty.get(&n).copied().unwrap_or(Ty::F32)
+            } else {
+                c.local_ptr_ty.get(&n).copied().unwrap_or(Ty::F32)
+            };
+            let esz = if et == Ty::U64 { 8 } else { 4 };
+            if is_shared {
+                let ptr = shared_off(c, &base, i)?;
+                return match et {
+                    Ty::F32 => {
+                        let r = c.fresh(Ty::F32, "sv");
+                        c.prog.body.push(Instr::LdShared { ptr, dst: r.clone() });
+                        Ok((r, Ty::F32))
+                    }
+                    _ => {
+                        let r = c.fresh(Ty::U32, "sv");
+                        c.prog.body.push(Instr::LdSharedU32 { ptr, dst: r.clone() });
+                        Ok((r, Ty::U32))
+                    }
+                };
+            }
+            let (_, ptr) = addr_stride(c, &base, i, esz)?;
+            if is_shared {
+                return match et {
+                    Ty::F32 => {
+                        let r = c.fresh(Ty::F32, "sv");
+                        c.prog.body.push(Instr::LdShared { ptr, dst: r.clone() });
+                        Ok((r, Ty::F32))
+                    }
+                    _ => {
+                        let r = c.fresh(Ty::U32, "sv");
+                        c.prog.body.push(Instr::LdSharedU32 { ptr, dst: r.clone() });
+                        Ok((r, Ty::U32))
+                    }
+                };
+            }
+            let r = c.fresh(et, "lv");
+            c.prog.body.push(Instr::LdLocal { ptr, dst: r.clone(), f32: et == Ty::F32 });
+            Ok((r, et))
+        }
         Expr::Elem(b, i) if matches!(&**b, Expr::Var(n) if c.elem.contains_key(n)) => {
             let n = match &**b {
                 Expr::Var(n) => n.clone(),
