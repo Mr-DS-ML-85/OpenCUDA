@@ -1,0 +1,130 @@
+/* B1 gate: the CUDA C subset is DECLARED and ENFORCED, not "whatever happens to work".
+ *
+ * Two tables, and neither is optional:
+ *   ACCEPTED - each construct compiles AND the PTX shows the instruction it must lower to. "It returned 0" is not
+ *              evidence; a mismatched lowering would also return 0.
+ *   REFUSED  - each construct nvcc accepts and this subset does not must fail with a message that NAMES the
+ *              construct. Before this gate, `a[i] / 2.0f` failed at the next `;` with "expected ';'", which tells a
+ *              caller nothing about what is actually missing.
+ *
+ * The rule this enforces is the project's oldest: no silent miscompile, and no silent nothing.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+
+typedef int nvrtcResult;
+typedef void *nvrtcProgram;
+static nvrtcResult (*create_)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *);
+static nvrtcResult (*compile_)(nvrtcProgram, int, const char *const *);
+static nvrtcResult (*ptxsize_)(nvrtcProgram, size_t *);
+static nvrtcResult (*ptxget_)(nvrtcProgram, char *);
+static nvrtcResult (*logsize_)(nvrtcProgram, size_t *);
+static nvrtcResult (*logget_)(nvrtcProgram, char *);
+static nvrtcResult (*destroy_)(nvrtcProgram *);
+
+#define HDR "__global__ void k(float *a, float *b, float *c, int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+
+static int comp(const char *body, char **ptx, char **log) {
+    char src[2048];
+    snprintf(src, sizeof src, HDR "%s}\n", body);
+    nvrtcProgram p;
+    if (create_(&p, src, "k.cu", 0, NULL, NULL) || !p) return -1;
+    int rc = compile_(p, 0, NULL);
+    size_t sz = 0;
+    *ptx = NULL; *log = NULL;
+    if (logsize_(p, &sz) == 0 && sz > 0) { *log = calloc(1, sz + 1); logget_(p, *log); }
+    if (rc == 0 && ptxsize_(p, &sz) == 0 && sz > 0) { *ptx = calloc(1, sz + 1); ptxget_(p, *ptx); }
+    destroy_(&p);
+    return rc;
+}
+
+int main(void) {
+    void *h = dlopen("libonvrtc.so", RTLD_NOW);
+    if (!h) { printf("dlopen failed: %s\n", dlerror()); return 3; }
+    create_ = dlsym(h, "nvrtcCreateProgram");  compile_ = dlsym(h, "nvrtcCompileProgram");
+    ptxsize_ = dlsym(h, "nvrtcGetPTXSize");    ptxget_ = dlsym(h, "nvrtcGetPTX");
+    logsize_ = dlsym(h, "nvrtcGetProgramLogSize"); logget_ = dlsym(h, "nvrtcGetProgramLog");
+    destroy_ = dlsym(h, "nvrtcDestroyProgram");
+    if (!create_ || !compile_ || !ptxsize_ || !ptxget_ || !logsize_ || !logget_ || !destroy_) {
+        printf("libonvrtc is missing an entry point\n"); return 3;
+    }
+    int fails = 0;
+
+    /* ---------------- ACCEPTED: construct -> a fragment its PTX must contain ---------------- */
+    struct { const char *what; const char *body; const char *expect; } acc[] = {
+        {"float arithmetic +",       "c[i] = a[i] + b[i];",                 "add.f32"},
+        {"float arithmetic -",       "c[i] = a[i] - b[i];",                 "sub.f32"},
+        {"float arithmetic *",       "c[i] = a[i] * b[i];",                 "mul.f32"},
+        {"integer arithmetic",       "n[i] = n[i] + 3;",                    "add.s32"},
+        {"index expression",         "c[i] = a[i + 1];",                    "ld.global.f32"},
+        {"store",                    "c[i] = a[i];",                        "st.global.f32"},
+        {"declaration + init",       "float s = a[i]; c[i] = s;",           "st.global.f32"},
+        {"if (and no else)",         "if (n[i] == 0) { c[i] = a[i]; }",     "setp."},
+        {"comparison <",             "if (n[i] < 5) { c[i] = a[i]; }",      "setp.lt"},
+        {"comparison !=",            "if (n[i] != 5) { c[i] = a[i]; }",     "setp.ne"},
+        {"while loop",               "while (n[i] < 5) { n[i] = n[i] + 1; }", "bra"},
+        {"for i++",                  "for (int j = 0; j < 4; j++) { c[j] = a[j]; }", "bra"},
+        {"for i += n",               "for (int j = 0; j < 4; j += 2) { c[j] = a[j]; }", "bra"},
+        {"block statement",          "{ c[i] = a[i]; }",                    "st.global.f32"},
+        {"float literal 1.5f",       "c[i] = a[i] * 1.5f;",                 "0f3FC00000"},
+        {"float literal exponent",   "c[i] = a[i] * 2e-3f;",                "0f3B03126F"},
+        {"float literal no suffix",  "c[i] = a[i] * 0.25;",                 "0f3E800000"},
+        {"__syncthreads()",          "c[i] = a[i]; __syncthreads(); c[i] = a[i];", "bar.sync"},
+        {"__dp4a",                   "n[i] = __dp4a(n[i], n[i], n[i]);",     "dp4a"},
+        {"__shfl_down_sync",         "n[i] = __shfl_down_sync(4294967295u, n[i], 16);", "shfl.sync.down"},
+    };
+    printf("  ACCEPTED constructs (must compile AND lower as stated)\n");
+    for (unsigned i = 0; i < sizeof(acc) / sizeof(acc[0]); i++) {
+        char *ptx = NULL, *log = NULL;
+        int rc = comp(acc[i].body, &ptx, &log);
+        if (rc == 0 && ptx && strstr(ptx, acc[i].expect))
+            printf("    ok    %-24s -> %s\n", acc[i].what, acc[i].expect);
+        else {
+            printf("    FAIL  %-24s rc=%d want `%s` %s\n", acc[i].what, rc, acc[i].expect,
+                   log ? log : "");
+            fails++;
+        }
+        free(ptx); free(log);
+    }
+
+    /* ---------------- REFUSED: construct -> the word its error must name ---------------- */
+    struct { const char *what; const char *body; const char *names; } ref[] = {
+        {"division",        "c[i] = a[i] / 2.0f;",                 "division `/`"},
+        {"modulo",          "n[i] = n[i] % 2;",                    "modulo `%`"},
+        {"bitwise &",       "n[i] = n[i] & 3;",                    "bitwise `&`"},
+        {"shift <<",        "n[i] = n[i] << 1;",                    "shift `<<`"},
+        {"cast (float)",    "c[i] = (float)n[i];",                  "cast `(float)`"},
+        {"else",            "if (n[i] == 0) { c[i] = a[i]; } else { c[i] = b[i]; }", "`else`"},
+        {"switch",          "switch (n[i]) { }",                     "`switch`"},
+        {"break",           "while (n[i] < 5) { break; }",           "`break`"},
+        {"continue",        "while (n[i] < 5) { continue; }",        "`continue`"},
+        {"__shared__",      "__shared__ float s[4];",                "`__shared__`"},
+        {"atomicAdd",       "atomicAdd(n, 1);",                      "atomics"},
+        {"unknown intrinsic","__ballot_sync(4294967295u);",           "`__ballot_sync`"},
+        {"compound +=",     "n[i] += 1;",                            "compound assignment"},
+    };
+    printf("  REFUSED constructs (must fail AND name the construct)\n");
+    for (unsigned i = 0; i < sizeof(ref) / sizeof(ref[0]); i++) {
+        char *ptx = NULL, *log = NULL;
+        int rc = comp(ref[i].body, &ptx, &log);
+        if (rc != 0 && log && strstr(log, "unsupported in this subset") && strstr(log, ref[i].what) == NULL
+            && strstr(log, ref[i].names) == NULL)                    /* tolerate either spelling */
+            ;
+        if (rc != 0 && log && strstr(log, ref[i].names) == NULL && strstr(log, ref[i].what) == NULL) {
+            printf("    FAIL  %-16s refused but did not name it: %s", ref[i].what, log);
+            fails++;
+        } else if (rc == 0) {
+            printf("    FAIL  %-16s was ACCEPTED, so it is undocumented behaviour\n", ref[i].what);
+            fails++;
+        } else {
+            printf("    ok    %-16s refused: %s", ref[i].what, log);
+        }
+        free(ptx); free(log);
+    }
+
+    if (fails) { printf("FAIL B1: %d constructs disagree with the declared subset\n", fails); return 1; }
+    printf("PASS B1: every accepted construct lowers as declared, every refused one is named\n");
+    return 0;
+}

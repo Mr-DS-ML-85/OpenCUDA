@@ -46,6 +46,7 @@ fn err<T>(pos: usize, msg: impl Into<String>) -> Result<T, CuError> {
 enum Tok {
     Ident(String),
     Num(i64),
+    FNum(f32),
     Punct(char),
     Eof,
 }
@@ -88,9 +89,45 @@ fn lex(src: &str) -> Result<Vec<(Tok, usize)>, CuError> {
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == 'u' || b[i] == 'U') {
                 i += 1;
             }
-            let txt: String = b[s..i].iter().filter(|c| c.is_ascii_digit()).collect();
-            let v: i64 = txt.parse().map_err(|_| CuError { pos: s, msg: "bad number".into() })?;
-            out.push((Tok::Num(v), s));
+            // A float literal is a digit run with a fraction, an exponent, or an f/F suffix. Without this branch
+            // `1.5f` lexed as Num(1), Punct('.'), Ident("5f") and the parser reported "expected ';'" at the dot -
+            // a confusing error for a construct nvcc accepts, found by tests/onvrtc_options_test.c failing.
+            let mut is_float = false;
+            if i < b.len() && b[i] == '.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                let mut j = i + 1;
+                if j < b.len() && (b[j] == '+' || b[j] == '-') {
+                    j += 1;
+                }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    is_float = true;
+                    i = j;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            if i < b.len() && (b[i] == 'f' || b[i] == 'F') {
+                is_float = true;
+                i += 1;
+            }
+            let txt: String = b[s..i]
+                .iter()
+                .filter(|c| c.is_ascii_digit() || **c == '.' || **c == 'e' || **c == 'E' || **c == '+' || **c == '-')
+                .collect();
+            if is_float {
+                let v: f32 = txt.parse().map_err(|_| CuError { pos: s, msg: format!("bad float literal `{txt}`") })?;
+                out.push((Tok::FNum(v), s));
+            } else {
+                let v: i64 = txt.parse().map_err(|_| CuError { pos: s, msg: "bad number".into() })?;
+                out.push((Tok::Num(v), s));
+            }
             continue;
         }
         // operators we care about
@@ -107,12 +144,18 @@ enum Expr {
     Var(String),
     Index(String, Box<Expr>),
     Num(i64),
+    FNum(f32),
+    /// An intrinsic call: name plus arguments. Only the intrinsics listed in `expr()` are accepted, and each maps to
+    /// an IR instruction that already exists - the frontend is the only thing that was missing.
+    Call(String, Vec<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
     Builtin(String),
 }
 
 #[derive(Debug, Clone)]
 enum Stmt {
+    /// `__syncthreads();` - a real barrier in the IR, not a comment.
+    Barrier,
     Decl(String, Option<Expr>),
     Assign(Expr, Expr),
     If(Expr, Box<Stmt>),
@@ -124,7 +167,10 @@ enum Stmt {
 #[derive(Debug)]
 struct Fn {
     name: String,
-    params: Vec<(String, Ty)>, // pointers are Ty::U64
+    params: Vec<(String, Ty)>,
+    /// Element type behind each pointer parameter. It used to be dropped here, which is why `int *a` loaded as
+    /// `ld.global.f32`: the load class was chosen by the register, not by the source's element type.
+    elem: Vec<(String, Ty)>, // pointers are Ty::U64
     body: Vec<Stmt>,
 }
 
@@ -192,6 +238,7 @@ fn parse(src: &str) -> Result<Fn, CuError> {
     p.expect_punct('(')?;
 
     let mut params = Vec::new();
+    let mut elem: Vec<(String, Ty)> = Vec::new();
     if p.peek() != &Tok::Punct(')') {
         loop {
             // collect type tokens until the identifier
@@ -220,7 +267,10 @@ fn parse(src: &str) -> Result<Fn, CuError> {
             let ty = match (base.as_str(), ptr) {
                 ("float", 0) => Ty::F32,
                 ("int", 0) | ("unsigned", 0) => Ty::U32,
-                (_, 1) => Ty::U64, // any pointer
+                (_, 1) => {
+                    elem.push((pname.clone(), if base == "float" { Ty::F32 } else { Ty::U32 }));
+                    Ty::U64
+                } // any pointer
                 _ => return err(p.pos(), format!("unsupported parameter type `{base}` with {ptr} '*'")),
             };
             params.push((pname, ty));
@@ -237,7 +287,7 @@ fn parse(src: &str) -> Result<Fn, CuError> {
         body.push(parse_stmt(&mut p)?);
     }
     p.expect_punct('}')?;
-    Ok(Fn { name, params, body })
+    Ok(Fn { name, params, elem, body })
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
@@ -321,6 +371,34 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             p.expect_punct(';')?;
             return Ok(Stmt::Block(vec![]));
         }
+        // Constructs nvcc accepts and this subset does not. Refused BY NAME: a bare parse error at the next `;`
+        // tells the caller nothing, and a silently accepted construct would be worse still.
+        const REFUSED_STMT: &[(&str, &str)] = &[
+            ("else", "an `else` branch is not in this subset - write two guarded `if`s"),
+            ("switch", "`switch` is not in this subset - write an `if` chain"),
+            ("case", "`switch` is not in this subset"),
+            ("do", "`do`/`while` is not in this subset - a `while` loop with the test first is accepted"),
+            ("break", "`break` is not in this subset - fold the exit condition into the loop test"),
+            ("continue", "`continue` is not in this subset"),
+            ("goto", "`goto` is not in this subset"),
+            ("struct", "`struct` is not in this subset"),
+            ("typedef", "`typedef` is not in this subset"),
+            ("union", "`union` is not in this subset"),
+            ("__shared__", "`__shared__` memory is not in this subset"),
+            ("atomicAdd", "atomics are not in this subset"),
+            ("static", "`static` storage is not in this subset"),
+            ("extern", "`extern` declarations are not in this subset"),
+        ];
+        if s == "__syncthreads" {
+            p.i += 1;
+            p.expect_punct('(')?;
+            p.expect_punct(')')?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Barrier);
+        }
+        if let Some((_, why)) = REFUSED_STMT.iter().find(|(k, _)| *k == s) {
+            return err(p.pos(), format!("unsupported in this subset: `{s}` - {why}"));
+        }
         // declaration: `int x = ...;` or `float y = ...;`
         if s == "int" || s == "unsigned" || s == "float" {
             p.i += 1;
@@ -332,6 +410,20 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
     }
     // assignment:  a[i] = expr;   (also x = expr;)
     let lhs = parse_expr(p)?;
+    // A call used as a statement (`__ballot_sync(...);`) has no assignment. Say so by NAME: the previous behaviour
+    // was `expected '=', found Punct(';')`, which names neither the intrinsic nor the rule.
+    if let Expr::Call(name, _) = &lhs {
+        if p.peek() != &Tok::Punct('=') {
+            return err(p.pos(), format!("unsupported in this subset: the intrinsic `{name}` (used as a statement)"));
+        }
+    }
+    for (c, name) in [('+', "+= "), ('-', "-= "), ('*', "*= "), ('/', "/= ")] {
+        if p.peek() == &Tok::Punct(c) {
+            if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) {
+                return err(p.pos(), format!("unsupported in this subset: compound assignment `{name}=` outside a for-loop step"));
+            }
+        }
+    }
     p.expect_punct('=')?;
     let rhs = parse_expr(p)?;
     p.expect_punct(';')?;
@@ -363,6 +455,14 @@ fn parse_cmp(p: &mut P) -> Result<Expr, CuError> {
 fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
     let mut l = parse_term(p)?;
     loop {
+        // `x += 1` must be caught HERE and not after the expression is parsed: the additive loop would otherwise
+        // consume the `+`, fail on the `=`, and report "unexpected token Punct('=')" - which names nothing.
+        match p.peek() {
+            Tok::Punct(c @ ('+' | '-' | '*' | '/' | '%')) if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) => {
+                return err(p.pos(), format!("unsupported in this subset: compound assignment `{c}=` outside a for-loop step"));
+            }
+            _ => {}
+        }
         match p.peek() {
             Tok::Punct('+') => {
                 p.i += 1;
@@ -387,6 +487,19 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
         let r = parse_atom(p)?;
         l = Expr::Bin('*', Box::new(l), Box::new(r));
     }
+    // Operators this subset does not implement are named rather than left to fail at the next `;`.
+    for (c, name) in [('/', "division `/`"), ('%', "modulo `%`"), ('&', "bitwise `&`"),
+                      ('|', "bitwise `|`"), ('^', "bitwise `^`")] {
+        if p.peek() == &Tok::Punct(c) {
+            return err(p.pos(), format!("unsupported in this subset: {name}"));
+        }
+    }
+    if p.peek() == &Tok::Punct('<') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('<')).unwrap_or(false) {
+        return err(p.pos(), "unsupported in this subset: shift `<<`");
+    }
+    if p.peek() == &Tok::Punct('>') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false) {
+        return err(p.pos(), "unsupported in this subset: shift `>>`");
+    }
     Ok(l)
 }
 
@@ -396,7 +509,18 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             p.i += 1;
             Ok(Expr::Num(n))
         }
+        Tok::FNum(v) => {
+            p.i += 1;
+            Ok(Expr::FNum(v))
+        }
         Tok::Punct('(') => {
+            // `(float)x` looks like a parenthesised expression and is not one: the frontend has no cast node, so
+            // the parse used to fail later with "expected ';'". Name it instead.
+            if let Tok::Ident(t) = &p.t.get(p.i + 1).map(|(t, _)| t.clone()).unwrap_or(Tok::Eof) {
+                if matches!(t.as_str(), "float" | "int" | "unsigned" | "void" | "double" | "char") {
+                    return err(p.pos(), format!("unsupported in this subset: the cast `({t})`"));
+                }
+            }
             p.i += 1;
             let e = parse_expr(p)?;
             p.expect_punct(')')?;
@@ -404,6 +528,24 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
         }
         Tok::Ident(s) => {
             p.i += 1;
+            // `name(args)` is an intrinsic call. Checked here, before the builtin and index branches, and after
+            // consuming the name - the first version of this check sat inside the builtin branch and looked one
+            // token too far, so `__dp4a(a,b,c)` failed at its opening parenthesis.
+            if p.peek() == &Tok::Punct('(') {
+                p.i += 1;
+                let mut args = Vec::new();
+                if p.peek() != &Tok::Punct(')') {
+                    loop {
+                        args.push(parse_expr(p)?);
+                        if p.eat_punct(',') {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                p.expect_punct(')')?;
+                return Ok(Expr::Call(s, args));
+            }
             if s.starts_with("threadIdx") || s.starts_with("blockIdx")
                 || s.starts_with("blockDim") || s.starts_with("gridDim") {
                 // The lexer already consumes the `.` and component as part of the
@@ -427,6 +569,7 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
 // ---------------------------------------------------------------- lowering
 struct Ctx {
     prog: Program,
+    elem: std::collections::BTreeMap<String, Ty>,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
     nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
@@ -478,6 +621,7 @@ fn lower(f: &Fn) -> Result<Program, String> {
             body: Vec::new(),
         },
         regs: Default::default(),
+        elem: f.elem.iter().cloned().collect(),
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
@@ -501,6 +645,10 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             Ok(())
         }
+        Stmt::Barrier => {
+            c.prog.body.push(Instr::BarSync);
+            Ok(())
+        }
         Stmt::Decl(name, init) => {
             match init {
                 // bind the variable directly to the value register: no copy, and no
@@ -522,7 +670,10 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 Expr::Index(name, idx) => {
                     let (base, _) = c.var(name)?;
                     let (off, ptr) = addr(c, &base, idx)?;
-                    c.prog.body.push(Instr::StoreF32 { ptr, val });
+                    match c.elem.get(name).copied() {
+                        Some(Ty::U32) | Some(Ty::S32) => c.prog.body.push(Instr::StU32 { ptr, val }),
+                        _ => c.prog.body.push(Instr::StoreF32 { ptr, val }),
+                    }
                     let _ = off;
                     Ok(())
                 }
@@ -597,6 +748,48 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: *n as u32 });
             Ok((r, Ty::U32))
         }
+        Expr::FNum(v) => {
+            // Typed F32, so `1.5f + a[i]` takes the float arithmetic path rather than an integer one.
+            let r = c.fresh(Ty::F32, "fimm");
+            c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: v.to_bits() });
+            Ok((r, Ty::F32))
+        }
+        Expr::Call(name, args) => match name.as_str() {
+            // __dp4a(int a, int b, int c) -> Dp4a. Four int8 multiply-adds in one instruction, the op the Q4_K
+            // decode is built on.
+            "__dp4a" => {
+                if args.len() != 3 {
+                    return Err("__dp4a takes three arguments (a, b, c)".into());
+                }
+                let (a, _) = expr(c, &args[0])?;
+                let (b, _) = expr(c, &args[1])?;
+                let (acc, _) = expr(c, &args[2])?;
+                let dst = c.fresh(Ty::U32, "dp4a");
+                c.prog.body.push(Instr::Dp4a { a, b, acc, dst: dst.clone() });
+                Ok((dst, Ty::U32))
+            }
+            // __shfl_down_sync(mask, var, delta) -> ShflDown. The mask is accepted and ignored: this card's warp is
+            // the full mask, and pretending to honour a partial mask would be a silent wrong answer.
+            "__shfl_down_sync" | "__shfl_down" => {
+                // Two arities: (mask, var, delta) and (var, delta). The mask is accepted and IGNORED, and the gate
+                // records that: this card's warp is the full mask, and honouring a partial mask silently is exactly
+                // the kind of quiet wrong answer this project refuses.
+                let (var_i, delta_i) = match args.len() {
+                    3 => (1usize, 2usize),
+                    2 => (0usize, 1usize),
+                    _ => return Err("__shfl_down_sync takes (mask, var, delta) or (var, delta)".into()),
+                };
+                let delta = match &args[delta_i] {
+                    Expr::Num(v) if *v >= 0 && *v < 32 => *v as u32,
+                    _ => return Err("__shfl_down_sync needs a literal lane delta in 0..31".into()),
+                };
+                let (src, _) = expr(c, &args[var_i])?;
+                let dst = c.fresh(Ty::U32, "shfl");
+                c.prog.body.push(Instr::ShflDown { src, delta, dst: dst.clone() });
+                Ok((dst, Ty::U32))
+            }
+            other => Err(format!("unsupported in this subset: the intrinsic `{other}`")),
+        },
         Expr::Var(n) => c.var(n),
         Expr::Builtin(b) => {
             // Isolated thread-index builtins are NOT supported. The only .otx
@@ -618,9 +811,21 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
         Expr::Index(name, idx) => {
             let (base, _) = c.var(name)?;
             let (_, ptr) = addr(c, &base, idx)?;
-            let r = c.fresh(Ty::F32, "v");
-            c.prog.body.push(Instr::LoadF32 { ptr, dst: r.clone() });
-            Ok((r, Ty::F32))
+            // The ELEMENT type decides the load class. `int *a` must load as ld.global.u32 into a .b32 register;
+            // emitting ld.global.f32 made every integer pointer in this subset quietly wrong, and it only surfaced
+            // when __dp4a received float registers.
+            match c.elem.get(name).copied() {
+                Some(Ty::U32) | Some(Ty::S32) => {
+                    let r = c.fresh(Ty::U32, "v");
+                    c.prog.body.push(Instr::LdGlobalU32 { ptr, dst: r.clone() });
+                    Ok((r, Ty::U32))
+                }
+                _ => {
+                    let r = c.fresh(Ty::F32, "v");
+                    c.prog.body.push(Instr::LoadF32 { ptr, dst: r.clone() });
+                    Ok((r, Ty::F32))
+                }
+            }
         }
         Expr::Bin(op, a, b) => {
             // simplification for the canonical index idiom

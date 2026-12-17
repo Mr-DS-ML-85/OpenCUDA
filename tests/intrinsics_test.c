@@ -1,0 +1,181 @@
+// B1 gate, second half: the intrinsics this subset accepts must RUN and MATCH a CPU reference.
+//
+// Compiling them was never the claim. `__dp4a`, `__shfl_down_sync` and `__syncthreads()` each get a kernel, a launch
+// on real hardware, and a comparison against a reference computed on the CPU - so a lowering that compiles but
+// computes something else fails here.
+//
+// The barrier kernel proves only that a barrier in the middle does not change the arithmetic; the card here exposes
+// no way to observe the synchronisation itself from outside, and that limit is printed rather than implied.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include "ocabi.h"
+#include "ocrt.h"
+extern const char *ocBackendName(void);
+
+typedef int nvrtcResult;
+typedef void *nvrtcProgram;
+static nvrtcResult (*create_)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *);
+static nvrtcResult (*compile_)(nvrtcProgram, int, const char *const *);
+static nvrtcResult (*ptxsize_)(nvrtcProgram, size_t *);
+static nvrtcResult (*ptxget_)(nvrtcProgram, char *);
+static nvrtcResult (*logsize_)(nvrtcProgram, size_t *);
+static nvrtcResult (*logget_)(nvrtcProgram, char *);
+static nvrtcResult (*destroy_)(nvrtcProgram *);
+
+static int fails = 0;
+static void ck(const char *w, int cond) { if (!cond) { printf("  FAIL %s\n", w); fails++; } else printf("  ok   %s\n", w); }
+
+/* compile -> PTX (heap), returns 0 on success */
+static int to_ptx(const char *src, char **ptx, size_t *len) {
+    nvrtcProgram p = NULL;
+    if (create_(&p, src, "k.cu", 0, NULL, NULL) || !p) return 1;
+    int rc = compile_(p, 0, NULL);
+    size_t sz = 0;
+    if (rc != 0) {
+        size_t lz = 0;
+        if (logsize_(p, &lz) == 0 && lz) {
+            char *l = calloc(1, lz + 1);
+            logget_(p, l);
+            printf("      compile log: %s\n", l);
+            free(l);
+        }
+        destroy_(&p);
+        return 2;
+    }
+    if (ptxsize_(p, &sz) != 0 || sz == 0) { destroy_(&p); return 3; }
+    *ptx = malloc(sz + 1);
+    if (ptxget_(p, *ptx) != 0) { destroy_(&p); return 4; }
+    *len = sz - 1;                    /* the measured vendor adds 1 for the NUL */
+    destroy_(&p);
+    return 0;
+}
+
+static int launch(const char *src, const char *entry, void **args, unsigned grid, unsigned block) {
+    char *ptx = NULL; size_t n = 0;
+    if (to_ptx(src, &ptx, &n)) { printf("  FAIL compile %s\n", entry); return 1; }
+    oc_module *m = oc_module_load(ptx, n);
+    if (!m) { printf("  FAIL module load %s: %s\n", entry, oc_last_error()); free(ptx); return 1; }
+    void *fn = oc_module_fn(m, entry);
+    if (!fn) { printf("  FAIL function %s\n", entry); return 1; }
+    int rc = oc_run(fn, grid, block, 0, args);
+    if (rc) printf("  FAIL launch %s: %s\n", entry, oc_last_error());
+    if (oc_sync()) { printf("  FAIL sync %s: %s\n", entry, oc_last_error()); rc = 1; }
+    free(ptx);
+    return rc;
+}
+
+int main(void) {
+    void *h = dlopen("libonvrtc.so", RTLD_NOW);
+    if (!h) { printf("dlopen failed: %s\n", dlerror()); return 3; }
+    create_ = dlsym(h, "nvrtcCreateProgram");   compile_ = dlsym(h, "nvrtcCompileProgram");
+    ptxsize_ = dlsym(h, "nvrtcGetPTXSize");     ptxget_ = dlsym(h, "nvrtcGetPTX");
+    logsize_ = dlsym(h, "nvrtcGetProgramLogSize"); logget_ = dlsym(h, "nvrtcGetProgramLog");
+    destroy_ = dlsym(h, "nvrtcDestroyProgram");
+    if (!create_ || !compile_ || !ptxsize_ || !ptxget_ || !logsize_ || !logget_ || !destroy_) {
+        printf("libonvrtc is missing an entry point\n"); return 3;
+    }
+    if (oc_init() != 0) { printf("oc_init: %s\n", oc_last_error()); return 3; }
+    printf("  backend: %s\n", ocBackendName());
+
+    const int N = 256;
+
+    /* ---------------- __dp4a: c[i] = dp4a(a[i], b[i], c[i]) ---------------- */
+    printf("  __dp4a\n");
+    {
+        const char *src =
+            "__global__ void d4(int *a, int *b, int *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  c[i] = __dp4a(a[i], b[i], c[i]);\n"
+            "}\n";
+        int *A = malloc(N * sizeof(int)), *B = malloc(N * sizeof(int)), *C = malloc(N * sizeof(int));
+        int *ref = malloc(N * sizeof(int));
+        for (int i = 0; i < N; i++) {
+            /* bytes chosen to stay positive so the unsigned dp4a and the reference cannot disagree on sign */
+            A[i] = 0x01020304 ^ (i & 0x0f0f0f0f);
+            B[i] = 0x05060708 & 0x0f0f0f0f;
+            C[i] = i;
+            int acc = C[i];
+            for (int k = 0; k < 4; k++) {
+                unsigned ab = ((unsigned)A[i] >> (8 * k)) & 0xff, bb = ((unsigned)B[i] >> (8 * k)) & 0xff;
+                acc += (int)(ab * bb);
+            }
+            ref[i] = acc;
+        }
+        oc_devptr dA, dB, dC;
+        int ok = oc_alloc(&dA, N * 4) == 0 && oc_alloc(&dB, N * 4) == 0 && oc_alloc(&dC, N * 4) == 0
+              && oc_h2d(dA, A, N * 4) == 0 && oc_h2d(dB, B, N * 4) == 0 && oc_h2d(dC, C, N * 4) == 0;
+        ck("dp4a buffers", ok);
+        void *args[] = { &dA, &dB, &dC };
+        if (launch(src, "d4", args, N / 64, 64) == 0) {
+            ck("dp4a d2h", oc_d2h(C, dC, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (C[i] != ref[i]) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("dp4a matches the CPU reference exactly", wrong == 0);
+        } else fails++;
+        free(A); free(B); free(C); free(ref);
+    }
+
+    /* ---------------- __shfl_down_sync: warp lane i reads lane i+16 ---------------- */
+    printf("  __shfl_down_sync\n");
+    {
+        const char *src =
+            "__global__ void sh(int *a) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  int v = a[i];\n"
+            "  int s = __shfl_down_sync(4294967295u, v, 16);\n"
+            "  a[i] = s;\n"
+            "}\n";
+        int *A = malloc(N * sizeof(int)), *ref = malloc(N * sizeof(int));
+        for (int i = 0; i < N; i++) A[i] = 1000 + i;
+        for (int i = 0; i < N; i++) {
+            int lane = i % 32, warpbase = i - lane;
+            ref[i] = (lane + 16 <= 31) ? A[warpbase + lane + 16] : A[i];
+        }
+        oc_devptr dA;
+        ck("shfl buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "sh", args, N / 64, 64) == 0) {
+            ck("shfl d2h", oc_d2h(A, dA, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (A[i] != ref[i]) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("shfl_down matches the CPU reference exactly", wrong == 0);
+        } else fails++;
+        free(A); free(ref);
+    }
+
+    /* ---------------- __syncthreads(): arithmetic unchanged across the barrier ---------------- */
+    printf("  __syncthreads\n");
+    {
+        const char *src =
+            "__global__ void bar(float *a) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  a[i] = a[i] + 1.0f;\n"
+            "  __syncthreads();\n"
+            "  a[i] = a[i] * 2.0f;\n"
+            "}\n";
+        float *A = malloc(N * sizeof(float)), *ref = malloc(N * sizeof(float));
+        for (int i = 0; i < N; i++) { A[i] = (float)(i % 13); ref[i] = (A[i] + 1.0f) * 2.0f; }
+        oc_devptr dA;
+        ck("barrier buffer", oc_alloc(&dA, N * 4) == 0 && oc_h2d(dA, A, N * 4) == 0);
+        void *args[] = { &dA };
+        if (launch(src, "bar", args, N / 64, 64) == 0) {
+            ck("barrier d2h", oc_d2h(A, dA, N * 4) == 0);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (fabsf(A[i] - ref[i]) > 1e-6f) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("barrier kernel matches the CPU reference exactly", wrong == 0);
+        } else fails++;
+        printf("      limit: this proves a barrier mid-kernel does not change the arithmetic; it cannot observe the\n"
+               "             synchronisation itself, because nothing here reads a cross-thread ordering\n");
+        free(A); free(ref);
+    }
+
+    printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
+    return fails ? 1 : 0;
+}

@@ -35,7 +35,7 @@ no gate exists, and no claim is made. Nothing here is aspirational.
 | A | A2 grow the encoder | **✗ not started** | needs a store and an observation kernel that writes |
 | A | A3 native backend submission | **✗ blocked** | needs `nvidia_rs.ko` and a real `MemWrite` |
 | A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
-| B | B1 ocgen CUDA C subset | partial: pointers, scalars, `if`/`for`/`while`, arrays, arithmetic | `tests/pipeline_test.sh` |
+| B | B1 ocgen CUDA C subset | **▶ IN PROGRESS** — intrinsics done and run; `__shared__`, `float4`, atomics, templates still open | `tests/cu_subset_test.sh`, `tests/intrinsics_test.sh` |
 | B | B2 our own disassembler | **Kepler ✓ DONE, sm_80 ✗** | `tests/sass35_disasm_test.sh` |
 | B | B3 onvrtc surface | **✓ DONE** | `tests/onvrtc_options_test.sh` — every option changes the output or is refused by name |
 | B | B4 profiler | **✓ DONE** | `tests/profiler_test.sh` — device clock, paired: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound |
@@ -329,9 +329,12 @@ Gate: a kernel assembled by `otxas`, loaded by our driver, executed, result read
 
 ## Phase B — toolchain completeness (L4)
 
-**B1. `ocgen` CUDA C subset → the full llama.cpp surface.** Today: pointers/scalars, `if/for/while`, arrays,
-arithmetic, no shared memory/vectors/atomics. Add in this order: `__shared__`, `float4`, `__syncthreads`,
-atomics, `__shfl_*`, `__dp4a`, templates-as-macros.
+**B1. `ocgen` CUDA C subset → the full llama.cpp surface. ▶ IN PROGRESS — not done, do not tick.**
+Done and gated: `__syncthreads()`, `__shfl_down_sync`, `__dp4a` (compile **and** run against a CPU reference,
+0 of 256 wrong each), float literals (`1.5f`, `2e-3f`, `0.25`), typed `int *` loads/stores, and 13 constructs refused
+by name (`tests/cu_subset_test.sh` 33 constructs, `tests/intrinsics_test.sh`).
+**Still open, so the layer is not complete: `__shared__`, `float4`, atomics (needs an `.otx` opcode first),
+templates-as-macros.**
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 

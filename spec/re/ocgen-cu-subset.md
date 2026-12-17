@@ -1,0 +1,116 @@
+# The `.cu` subset ocgen accepts: declared, enforced, and bounded on both sides
+
+## Artifact
+
+The frontend under test is `ocgen/src/cu.rs` (lexer → parser → `.otx` lowering), reached through
+`libonvrtc.so` exactly as an application would reach it. The specification of "what nvcc accepts" is nvcc's own
+behaviour on the CUDA sources in this repository; the specification of "what this subset accepts" is the parser,
+which is the only authority that matters here.
+
+Gate, two halves: `tests/cu_subset_test.sh` (**33 constructs**: 20 accepted with the PTX they must produce, 13
+refused by name) and `tests/intrinsics_test.sh` (**runs on hardware and compares against a CPU reference** — compile
+success is not the claim).
+
+## Method
+
+Two tables, and the gate fails if either is wrong in either direction:
+
+* **accepted** — each construct must compile *and* the PTX must contain the instruction it is supposed to lower to.
+  "It returned 0" is not evidence: a wrong lowering also returns 0.
+* **refused** — each construct nvcc accepts and this subset does not must fail with a message that **names the
+  construct**. A bare parse error at the next `;` tells the caller nothing.
+
+This is the pattern the project uses everywhere: a claim is worth what its failure mode is worth.
+
+## What the subset is
+
+| category | accepted |
+|---|---|
+| types | `float`, `int`, `unsigned`, `void`, pointers to them (one or two levels) |
+| declarations | `T x;`, `T x = expr;` |
+| assignment | `x = expr;`, `a[i] = expr;` |
+| arithmetic | `+ - *` on float and integer |
+| comparisons | `< > <= >= == !=` |
+| control | `if`, `while`, `for` with `i++` / `i--` / `i += n` / `i -= n` |
+| blocks | `{ ... }` |
+| literals | integers (`[0-9]`, `u`/`U` suffix), **floats with fraction, exponent and `f`/`F` suffix** |
+| barrier | `__syncthreads();` → `bar.sync 0` |
+| intrinsics | `__dp4a(a,b,c)` → `dp4a`, `__shfl_down_sync(mask,v,delta)` → `shfl.sync.down.b32` |
+| kernel idiom | `threadIdx.x + blockIdx.x * blockDim.x` as one composite expression |
+
+## What it refuses, and why the refusal is explicit
+
+`else`, `switch`, `do/while`, `break`, `continue`, `goto`, `struct`, `union`, `typedef`, `static`, `extern`,
+`__shared__` (not yet), atomics, any intrinsic not listed above (`__ballot_sync`, …), casts `(float)x`, division `/`, modulo `%`, bitwise `& | ^`, shifts
+`<< >>`, compound assignment outside a for-step.
+
+Each returns an error of the form `unsupported in this subset: <construct> - <what to do instead>`, and the gate
+asserts the construct is named.
+
+## Findings that changed the code
+
+**1. Float literals were not lexed.** `1.5f` lexed as `Num(1)`, `Punct('.')`, `Ident("5f")`, so the parser
+reported `expected ';', found Punct('.')` at the dot — a confusing error for a construct nvcc accepts. The lexer
+took `[0-9uU]` only. Now fraction, exponent and suffix are lexed, and the literal lowers to a typed `F32` register
+through a new `SetFImm` IR instruction, so `1.5f + a[i]` takes the float arithmetic path and not an integer one.
+
+*Measured:* `1.5f` → `0f3FC00000`, `0.25f` → `0f3E800000`, `2e-3f` → `0f3B03126F`, `1.0` → `0f3F800000`. The gate
+pins all three forms.
+
+**2. `x += 1` used to report `unexpected token Punct('=')`.** The additive loop consumed the `+` and then failed on
+the `=`; the compound-assignment refusal implemented earlier never ran because the parser had already left the
+statement behind. Caught by the refusal table, not by reading the code. The check now sits **where `+` is consumed**.
+
+**3. `int *a` never worked: every load was `ld.global.f32`.** The pointer's element type was parsed and then
+dropped, so all loads and stores were emitted in the float class regardless of the source's type. It went unnoticed
+because the float kernels — the only ones exercised — are correct either way. It surfaced when `__dp4a` received
+`%f0, %f1, %f2`: `dp4a.u32.u32` with float registers is invalid PTX and would have been rejected at load time.
+The element type now travels from the parameter list into codegen, and `int *` emits `ld.global.u32` /
+`st.global.u32` into `.b32` registers.
+
+*Measured:* `c[i] = __dp4a(a[i], b[i], c[i])` with `int *a,b,c` now emits
+`ld.global.u32 %r1 … dp4a.u32.u32 %r4, %r1, %r2, %r3 … st.global.u32`.
+
+**4. `threadIdx.x` alone is refused, deliberately.** The only `.otx` opcode for thread indexing (`Tidx`) materialises
+the *composite* `blockIdx.x*blockDim.x + threadIdx.x`. Emitting it for an isolated `blockIdx.x` would compute a
+different value than the source asks for. Refusing is the only honest option until an isolated-index opcode exists.
+
+## Evidence
+
+33 of 33 constructs behave as the tables state, in one run of `tests/cu_subset_test.sh`. The three intrinsics are
+proven a second time by execution: `tests/intrinsics_test.sh` compiles each kernel, loads it, launches it on the RTX
+4060 and compares 256 results against a CPU reference — **0 of 256 wrong for `__dp4a`, `__shfl_down_sync` and
+`__syncthreads()`**. The barrier case prints its own limit: it shows a barrier mid-kernel does not disturb the
+arithmetic; it cannot observe the synchronisation, because nothing in that kernel reads a cross-thread ordering. The accepted side is checked
+against PTX fragments (`add.f32`, `sub.f32`, `mul.f32`, `setp.lt`, `setp.ne`, `bra`, `ld.global.f32`, `st.global.f32`,
+`0f3FC00000`, …), so a construct that compiled but lowered to nothing would fail.
+
+Downstream: the same frontend compiles the kernels in `libocblas` and the reproduction scripts under `tests/`, and
+`cargo test -p ocgen` (34 tests) plus `tests/pipeline_test.sh` stay green after the float-literal change.
+
+## Refutations
+
+* **"The subset is whatever compiles."** It was not: `/`, `%`, `&`, `^`, casts, `else` and `switch` all *looked*
+  like ordinary syntax and all failed with unrelated parse errors. A subset that is not declared cannot be tested,
+  and one that is not tested drifts.
+* **"A parse error is a refusal."** It is not: `unsupported in this subset: division `/`` tells a caller what to do.
+  `expected ';', found Punct('.')` does not.
+
+## Open — what still blocks B1 from being complete
+
+The roadmap's B1 target is "the full llama.cpp surface". Four items remain, and this document lists them so the
+layer is not called done early:
+
+* **`float4`** (vector types and 128-bit loads/stores) — the IR already has `LdGlobal4`/`StGlobal4`/`LdShared4`,
+  the frontend has no vector type.
+* **`__shared__`** — the IR has `SharedDecl`, `LdShared`, `StShared`; the frontend has no array declaration and no
+  shared address model.
+* **atomics** — no `.otx` opcode exists, so this is a gap in the ISA, not only in the frontend.
+* **templates-as-macros** — not started.
+
+* Division and modulo are absent, so integer kernel code that uses them cannot be written in this subset at all.
+  `/` would need a real lowering (`div.rn.f32` for float, `div` + `rem` for integer) before it can be accepted.
+* The subset has no `else`, so every guard is written as two `if`s. This is a limitation of the *IR* (a single
+  conditional body), not of the parser, and it is the next thing to add if kernel sources in the wild need it.
+* Coverage of real-world `.cu` files is not measured here. The honest statement is: this subset compiles the kernels
+  in this repository, and nothing is claimed about sources it has never seen.

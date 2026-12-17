@@ -119,6 +119,9 @@ pub enum Instr {
     Ret,
     // --- v2 additions: enough control flow for a persistent kernel ---------
     SetImm { dst: String, imm: u32 },
+    /// A float literal. Carried as raw bits, not as a decimal string, because the PTX form is `0fXXXXXXXX` -
+    /// hexadecimal - and re-parsing a decimal every time is a place for the value to change on the way.
+    SetFImm { dst: String, bits: u32 },
     MovU32 { dst: String, src: String },
     AddU32 { a: String, b: String, dst: String },
     CmpLt { a: String, b: String, p: String },
@@ -734,6 +737,10 @@ pub fn to_ptx(p: &Program) -> String {
                 let op = if d.starts_with("%rd") { "mov.u64" } else { "mov.u32" };
                 s.push_str(&format!("\t{}\t{}, {};\n", op, d, imm));
             }
+            Instr::SetFImm { dst, bits } => {
+                // PTX float immediates are hexadecimal bit patterns: 0f3FC00000 is 1.5f.
+                s.push_str(&format!("\tmov.f32\t{}, 0f{:08X};\n", r(dst), bits));
+            }
             Instr::MovU32 { dst, src } => {
                 let d = r(dst);
                 // Pick the move width from the destination's register class:
@@ -1052,6 +1059,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::ShflIdx { src, lane, dst } => format!("shfl.idx {}, {} -> {}", src, lane, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),
             Instr::SetImm { dst, imm } => format!("set.imm {} -> {}", imm, dst),
+            Instr::SetFImm { dst, bits } => format!("set.fimm 0f{:08X} -> {}", bits, dst),
             Instr::MovU32 { dst, src } => format!("mov.u32 {} -> {}", src, dst),
             Instr::AddU32 { a, b, dst } => format!("add.u32 {}, {} -> {}", a, b, dst),
             Instr::LdVolatile { ptr, dst } => format!("ld.volatile {} -> {}", ptr, dst),
