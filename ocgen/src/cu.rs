@@ -314,6 +314,9 @@ struct Fn {
     /// Element type behind each pointer parameter. It used to be dropped here, which is why `int *a` loaded as
     /// `ld.global.f32`: the load class was chosen by the register, not by the source's element type.
     elem: Vec<(String, Ty)>, // pointers are Ty::U64
+    /// Default argument values, parallel to `params`. `float alpha = 1.702f` in a helper's parameter list is
+    /// ordinary C++, and a call that omits it must use it.
+    defs: Vec<Option<Expr>>,
     body: Vec<Stmt>,
 }
 
@@ -326,6 +329,9 @@ struct P {
     /// Notes collected while parsing (a dropped host-side launch, for example). They are moved into the program's
     /// notes so every skip is visible in the program log.
     notes: Vec<String>,
+    /// Non-capturing lambdas: (name, parameter tokens, return-type tokens, body tokens). They are turned into
+    /// device helpers once the unit has been read, so a lambda is callable exactly like the function it is.
+    lambdas: Vec<(String, Vec<Tok>, Vec<Tok>, Vec<(Tok, usize)>)>,
 }
 
 impl P {
@@ -489,7 +495,7 @@ fn seed_vector_types(t: &mut TypeTable) {
 }
 
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
-    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default(), notes: Vec::new() };
+    let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default(), notes: Vec::new(), lambdas: Vec::new() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut kernels: Vec<Fn> = Vec::new();
@@ -589,6 +595,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
                                 i: 0,
                                 types: p.types.clone(),
                                 notes: Vec::new(),
+                                lambdas: Vec::new(),
                             };
                             sub.t.push((Tok::Eof, sub.t.last().map(|(_, o)| *o).unwrap_or(0)));
                             if let Ok(e) = parse_expr(&mut sub) {
@@ -709,6 +716,40 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
     table.agg_offsets.extend(p.types.agg_offsets.clone());
     table.ptr_structs.extend(p.types.ptr_structs.clone());
     table.consts.extend(p.types.consts.clone());
+    // A non-capturing lambda is turned into a device helper of the same name, so a call to it is an ordinary
+    // inlined call. Building the token stream as `__device__ <ret> name(<params>) <body>` reuses the whole
+    // function parser instead of duplicating it.
+    for (ln, lparams, lret, lbody) in p.lambdas.clone() {
+        let mut toks: Vec<(Tok, usize)> = vec![(Tok::Ident("__device__".to_string()), 0)];
+        if lret.is_empty() {
+            toks.push((Tok::Ident("float".to_string()), 0));
+        } else {
+            for t in &lret {
+                toks.push((t.clone(), 0));
+            }
+        }
+        toks.push((Tok::Ident(ln.clone()), 0));
+        toks.push((Tok::Punct('('), 0));
+        for t in &lparams {
+            toks.push((t.clone(), 0));
+        }
+        toks.push((Tok::Punct(')'), 0));
+        for t in &lbody {
+            toks.push(t.clone());
+        }
+        toks.push((Tok::Eof, 0));
+        let mut sub = P { t: toks, i: 0, types: table.clone(), notes: Vec::new(), lambdas: Vec::new() };
+        match parse_fn(&mut sub, &table) {
+            Ok(Some(h)) => {
+                let real = Fn { name: ln.clone(), ..h };
+                helpers.push(real);
+            }
+            _ => {
+                p.notes.push(format!("lambda `{ln}` could not be lowered as a helper"));
+            }
+        }
+    }
+    table.consts.extend(p.types.consts.clone());
     match kernel {
         Some(k) => Ok((helpers, kernels, table)),
         // A .cu file with no kernel is a HOST-ONLY translation unit, and llama.cpp has several (`sum.cu` is pure
@@ -716,7 +757,7 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
         // it was our rule, not theirs. The module is empty and says so; nothing is claimed about a kernel.
         None => Ok((
             helpers,
-            vec![Fn {
+            vec![Fn { defs: Vec::new(),
                 name: String::new(),
                 kind: FnKind::Kernel,
                 ret: None,
@@ -822,6 +863,7 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
     let mut elem: Vec<(String, Ty)> = Vec::new();
     let mut vec4: Vec<String> = Vec::new();
     let mut ftypes: Vec<(String, FType)> = Vec::new();
+    let mut defs: Vec<Option<Expr>> = Vec::new();
     if p.peek() != &Tok::Punct(')') {
         loop {
             // A parameter's type is any spelling the table can resolve: `struct T *`, `int64_t`, `size_t`,
@@ -835,10 +877,11 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                         p.i += 1;
                     }
                     Tok::Ident(s) => {
-                        // the NAME is the ident followed by ',', ')' or '[' once a type word has been seen
+                        // the NAME is the ident followed by ',', ')', '[' or '=' (a default argument) once a type
+                        // word has been seen
                         let ends = matches!(
                             p.t.get(p.i + 1).map(|(t, _)| t),
-                            Some(Tok::Punct(',')) | Some(Tok::Punct(')')) | Some(Tok::Punct('['))
+                            Some(Tok::Punct(',')) | Some(Tok::Punct(')')) | Some(Tok::Punct('[')) | Some(Tok::Punct('='))
                         );
                         if ends && !words.is_empty() {
                             break;
@@ -946,6 +989,14 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                 }
                 _ => {}
             }
+            // `float alpha = 1.702f` - a default argument. Parsed here so a call that omits it still lowers.
+            let default = if p.peek() == &Tok::Punct('=') {
+                p.i += 1;
+                Some(parse_cmp(p)?)
+            } else {
+                None
+            };
+            defs.push(default);
             params.push((pname, ty));
             if !p.eat_punct(',') { break; }
             // a trailing comma before ')' is legal C and appears after a pack is removed
@@ -985,7 +1036,7 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
         body.push(parse_stmt(p)?);
     }
     p.expect_punct('}')?;
-    Ok(Some(Fn { kind, ret, name, params, elem, vec4, ftypes, body }))
+    Ok(Some(Fn { kind, ret, name, params, elem, vec4, ftypes, defs, body }))
 }
 
 /// A **host-side kernel launch** is not a statement we lower: `k<T><<<grid, block, shared, stream>>>(args);`.
@@ -1403,6 +1454,69 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // members let `h.bits` read it, exactly as for a union declaration.
         // `auto err_ = (cudaGetLastError());` - a declaration whose type is the initialiser's. llama.cpp's
         // CUDA_CHECK macro is built on it, so every file that checks an error hits this line.
+        // `auto f = [](float x) -> float { ... };` - a NON-CAPTURING lambda is exactly a function, so it becomes a
+        // device helper of that name and the declaration itself emits nothing. A CAPTURING lambda needs a closure
+        // object, which this subset has no representation for, and is refused by name.
+        if s == "auto" || s == "auto*" {
+            let save = p.i;
+            p.i += 1;
+            if let Ok(nm) = p.expect_ident() {
+                if p.peek() == &Tok::Punct('=') && matches!(p.t.get(p.i + 1).map(|(t, _)| t), Some(Tok::Punct('['))) {
+                    p.i += 1; // '='
+                    p.i += 1; // '['
+                    let mut captured = false;
+                    while p.peek() != &Tok::Punct(']') && p.peek() != &Tok::Eof {
+                        if p.peek() != &Tok::Punct(' ') {
+                            captured = true;
+                        }
+                        p.i += 1;
+                    }
+                    p.expect_punct(']')?;
+                    if captured {
+                        return err(p.pos(), "a CAPTURING lambda needs a closure object, which this subset has none of");
+                    }
+                    // the parameter list, an optional `-> type`, and the body
+                    p.expect_punct('(')?;
+                    let mut depth = 1;
+                    let mut params = Vec::new();
+                    while p.peek() != &Tok::Eof && depth > 0 {
+                        match p.peek().clone() {
+                            Tok::Punct('(') => { depth += 1; p.i += 1; }
+                            Tok::Punct(')') => { depth -= 1; p.i += 1; }
+                            other => { params.push(other); p.i += 1; }
+                        }
+                    }
+                    let mut ret_toks = Vec::new();
+                    if p.peek() == &Tok::Punct('-') {
+                        p.i += 1;
+                        if p.peek() == &Tok::Punct('>') {
+                            p.i += 1;
+                            while p.peek() != &Tok::Punct('{') && p.peek() != &Tok::Eof {
+                                ret_toks.push(p.peek().clone());
+                                p.i += 1;
+                            }
+                        }
+                    }
+                    if p.peek() != &Tok::Punct('{') {
+                        return err(p.pos(), "a lambda must have a body");
+                    }
+                    let start = p.i;
+                    let mut d2 = 0i32;
+                    while p.peek() != &Tok::Eof {
+                        match p.peek() {
+                            Tok::Punct('{') => { d2 += 1; p.i += 1; }
+                            Tok::Punct('}') => { d2 -= 1; p.i += 1; if d2 <= 0 { break; } }
+                            _ => p.i += 1,
+                        }
+                    }
+                    let body_toks: Vec<(Tok, usize)> = p.t[start..p.i].to_vec();
+                    p.expect_punct(';')?;
+                    p.lambdas.push((nm, params, ret_toks, body_toks));
+                    return Ok(Stmt::Block(Vec::new()));
+                }
+            }
+            p.i = save;
+        }
         if s == "auto" || s == "auto*" {
             let ptr = s == "auto*";
             p.i += 1;
@@ -2513,6 +2627,7 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
         "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync", "ggml_cuda_shfl_xor", "ggml_cuda_shfl_down",
         "__umulhi", "__mulhi", "make_uint2", "make_int2", "make_float2", "sizeof",
         "sinf", "cosf", "tanhf", "exp2f", "log2f", "max", "min", "powf", "__ldg",
+        "expm1f", "log1pf",
         "__int_as_float", "__float_as_int", "__int_as_uint", "__uint_as_int", "__uint_as_float", "__float_as_uint",
         "__float2half", "__float2half_rn", "__half2float", "__half2float_rn", "__ushort_as_half",
         "ggml_cuda_shfl_up", "__shfl_up_sync", "__reduce_add_sync",
@@ -2643,8 +2758,11 @@ fn inline_call(
     if c.frames.len() > 16 {
         return Err(format!("recursion is not supported: `{}` calls itself (or a cycle of helpers)", f.name));
     }
-    if args.len() < f.params.len() {
-        return Err(format!("`{}` takes {} argument(s), {} given", f.name, f.params.len(), args.len()));
+    if args.len() < f.params.len() && f.defs.len() == f.params.len() && args.len() < f.params.len() {
+        // any parameter without a default is a real missing argument
+        if (args.len()..f.params.len()).any(|i| f.defs.get(i).map(|d| d.is_none()).unwrap_or(true)) {
+            return Err(format!("`{}` takes {} argument(s), {} given", f.name, f.params.len(), args.len()));
+        }
     }
     // More arguments than parameters: `ggml_unused_vars_impl(int, ...)` is variadic. The extras are evaluated for
     // their side effects and then dropped, and the program log records it - a dropped argument is never silent.
@@ -2668,7 +2786,7 @@ fn inline_call(
     let mut bound: Vec<(String, Ty, Option<String>)> = Vec::new();
     let mut local_params: Vec<String> = Vec::new();
     for (i, (pname, pty)) in f.params.iter().enumerate() {
-        match args.get(i) {
+        match args.get(i).or_else(|| f.defs.get(i).and_then(|d| d.as_ref())) {
             Some(a) => {
                 // A LOCAL array passed to a helper: the parameter points into the local space, so the callee's
                 // `p[i]` must be a local load. Without this the frame's address was used as a GLOBAL address.
@@ -4479,6 +4597,36 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 }
                 Ok((d, if want_f { Ty::F32 } else { Ty::U32 }))
             }
+            // `expm1f(x) = e^x - 1` and `log1pf(x) = ln(1+x)`. Both are built from the two exponentials the ISA
+            // has; the near-zero cases lose precision compared with libdevice, which is stated rather than hidden.
+            "expm1f" => {
+                let (x, _) = expr(c, &args[0])?;
+                let k = c.fresh(Ty::F32, "log2e");
+                c.prog.body.push(Instr::SetFImm { dst: k.clone(), bits: 1.4426950408889634f32.to_bits() });
+                let sc = c.fresh(Ty::F32, "sc");
+                c.prog.body.push(Instr::MulF32 { a: x, b: k, dst: sc.clone() });
+                let e = c.fresh(Ty::F32, "e");
+                c.prog.body.push(Instr::Ex2F32 { src: sc, dst: e.clone() });
+                let one = c.fresh(Ty::F32, "one");
+                c.prog.body.push(Instr::SetFImm { dst: one.clone(), bits: 1.0f32.to_bits() });
+                let d = c.fresh(Ty::F32, "em1");
+                c.prog.body.push(Instr::SubF32 { a: e, b: one, dst: d.clone() });
+                Ok((d, Ty::F32))
+            }
+            "log1pf" => {
+                let (x, _) = expr(c, &args[0])?;
+                let one = c.fresh(Ty::F32, "one");
+                c.prog.body.push(Instr::SetFImm { dst: one.clone(), bits: 1.0f32.to_bits() });
+                let t = c.fresh(Ty::F32, "t");
+                c.prog.body.push(Instr::AddF32 { a: x, b: one, dst: t.clone() });
+                let lg = c.fresh(Ty::F32, "lg");
+                c.prog.body.push(Instr::Lg2F32 { src: t, dst: lg.clone() });
+                let k = c.fresh(Ty::F32, "ln2");
+                c.prog.body.push(Instr::SetFImm { dst: k.clone(), bits: 0.6931471805599453f32.to_bits() });
+                let d = c.fresh(Ty::F32, "l1p");
+                c.prog.body.push(Instr::MulF32 { a: lg, b: k, dst: d.clone() });
+                Ok((d, Ty::F32))
+            }
             // `powf(a,b)` is `ex2(b * lg2(a))` - the definition, in two instructions.
             "powf" => {
                 let (a, _) = expr(c, &args[0])?;
@@ -5418,7 +5566,19 @@ fn expand_templates_notes(src: &str) -> Result<(String, Vec<String>), CuError> {
                         // recorded, so a header full of `template <int n>` helpers still parses.
                         let decl_part = pn.split('=').next().unwrap_or("");
                         let default_part = pn.split('=').nth(1).map(|d| d.trim().to_string());
-                        let n = decl_part.split_whitespace().last().unwrap_or("").trim();
+                        // A function-pointer parameter (`float (*op)(float)`) or a template-id type
+                        // (`dequantize_kq_t<dst_t> dequantize_kq`) names its parameter with the LAST IDENTIFIER.
+                        // Taking the last whitespace token gave `(*op)(float)`, which is not an identifier, so the
+                        // parameter was never recorded as unresolved and the body was lowered with `op` unbound.
+                        let fp_name = decl_part
+                            .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                            .find(|w| !w.is_empty() && w.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false))
+                            .map(|w| w.to_string());
+                        let n = match fp_name {
+                            Some(w) if decl_part.contains('(') || decl_part.contains('<') => w,
+                            _ => decl_part.split_whitespace().last().unwrap_or("").trim().to_string(),
+                        };
+                        let n = n.as_str();
                         let ident = !n.is_empty()
                             && n.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false)
                             && n.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -5578,7 +5738,7 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     let mut report = Vec::new();
     let pre = preprocess(src, &[], "", 0, &mut defines, &mut report).map_err(|e| e.to_string())?;
     let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
-    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default(), notes: Vec::new() };
+    let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default(), notes: Vec::new(), lambdas: Vec::new() };
     let mut table = TypeTable::default();
     // The built-in vector types are ours, not the file's: the layout report is a comparison with the compiler for
     // the structs THIS FILE declares, so listing `uint3` here would be reporting our own prelude as a finding.
@@ -6819,6 +6979,7 @@ fn expr_to_i64(toks: &[Tok], consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i
                 i: 0,
                 types: TypeTable::default(),
                 notes: Vec::new(),
+                lambdas: Vec::new(),
             };
             let e = parse_expr(&mut p).ok()?;
             consts_lookup(&e)
