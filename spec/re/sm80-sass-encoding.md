@@ -334,3 +334,57 @@ both `0x7919` and `0x094d`: **every run answered `715`**, meaning no offset skip
 never taken. At kernel entry no predicate has been established, so a predicated branch cannot be exercised this way
 — the test needs a preceding instruction that sets the predicate, which means encoding a compare first. Recorded
 because it names the prerequisite rather than leaving "it did not work" as the result.
+
+## What sits around a branch, and the opcode that is not a general ALU instruction
+
+Two censuses, both cheap, both productive. They were run to find the *compare* that sets the predicate a
+conditional branch tests; they did not find it, and the negative is recorded below with the measurements that
+surround it.
+
+### The instruction before a branch (13 069 real `0x79` branches)
+
+| opcode before | count | share |
+|---|---:|---:|
+| `0x79` | 2 887 | 22.1 % |
+| `0x7a` | 2 775 | 21.2 % |
+| `0x78` | 2 184 | 16.7 % |
+| `0x72` | 1 948 | 14.9 % |
+| `0x73` | 1 329 | 10.2 % |
+| `0x76` | 443 | 3.4 % |
+| `0x7c` | 433 | 3.3 % |
+| `0x09` | 330 | 2.5 % |
+
+**There is no dedicated compare opcode dominating the slot before a branch.** The distribution mirrors the general
+instruction mix, so a comparison is either folded into the ordinary ALU opcodes with a predicate destination, or it
+is not adjacent to the branch at all. The second row is the useful one: 22 % of branches are preceded by another
+branch, i.e. if/else chains are common in this code.
+
+### `0x7b` writes almost nothing but one destination
+
+A predicate-setting instruction should write a low destination almost every time. The mirror test — which opcodes
+write a destination in 0–7 — put `0x7b` far ahead at **75.4 %** of its occurrences (2 178 of 2 889), so its full
+destination histogram was taken:
+
+| destination | count |
+|---:|---:|
+| 6 | 2 178 |
+| 29 | 579 |
+| 16 | 34 |
+| 130 | 98 |
+
+**Four values in 2 889 occurrences.** A general ALU instruction on a real register file would spread across dozens
+of destinations, so `0x7b` is a fixed-purpose instruction whose operand field is not a register number at all. Its
+dominant form is `06 7b <a> <b> <c> <00 00> 00 90 20 00 00 22 0e 00`, which is a shape consistent with a
+synchronisation or control-warp operation rather than arithmetic.
+
+### Negative with its mechanism: ten predicate candidates, five offsets, no branch taken
+
+Built `[0x7b word] [0x7919 with offset O] [0xFF…FF] [terminator ×48]` for all ten distinct low-destination `0x7b`
+words and `O ∈ {1, 2, 4, 8, 16}`: **every run answered `715`**, meaning the poisoned instruction always executed and
+the branch never skipped it.
+
+So either `0x7b` does not set the predicate that `0x7919` tests, or `0x7919` does not test a value predicate at all
+— a scoreboard or barrier condition would explain a branch that never fires in a one-warp kernel that synchronises
+nothing. Recorded because it removes a hypothesis with a measurement instead of leaving it standing, and because it
+names what would settle it: a harness that can *observe a predicate*, which means first encoding a data-producing
+comparison in our own module.

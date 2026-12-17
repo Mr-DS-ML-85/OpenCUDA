@@ -239,6 +239,12 @@ targets**, while `0x79` (14 249×) has 78 — the shape of unconditional versus 
 sets. `0x7918` padding accounts for **1 180** of the `0x79` occurrences, and branches sit uniformly through a
 section (median 52 %), so they are loops and joins, not epilogues.
 
+**Around a branch, measured:** the instruction before a positive-offset `0x79` branch is an ordinary ALU opcode —
+`0x79` 22 %, `0x7a` 21 %, `0x78` 17 %, `0x72` 15 % — so **no dedicated compare opcode sits there**; comparisons are
+either folded into the ALU ops with a predicate destination or are not adjacent to the branch. `0x7b` writes a
+destination in the predicate range **75.4 %** of the time, but its destination takes only **four values in 2 889
+occurrences** (6 → 2 178), so it is a fixed-purpose instruction, not general arithmetic.
+
 **Negative with its mechanism:** our own module cannot yet test a *conditional* branch. Built as
 `[branch][0xFF…][terminator]` and swept over eight offsets, every run answered `715`: no offset skipped the bad
 word, because at kernel entry no predicate exists to make a predicated branch fire. The prerequisite is a compare
