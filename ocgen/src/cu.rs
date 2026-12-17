@@ -161,6 +161,8 @@ enum Stmt {
     Continue,
     /// `do { ... } while (cond);`
     DoWhile(Box<Stmt>, Expr),
+    /// `return [expr];` - used by device helpers. In a kernel it ends the kernel early.
+    Return(Option<Expr>),
     /// `__syncthreads();` - a real barrier in the IR, not a comment.
     Barrier,
     /// A call executed for its side effects, result discarded: `atomicAdd(n, 1);`.
@@ -177,8 +179,19 @@ enum Stmt {
     Block(Vec<Stmt>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FnKind {
+    /// `__global__` - the kernel the module exposes.
+    Kernel,
+    /// `__device__` / `static __device__ __forceinline__` - a helper, inlined at its call sites.
+    Device,
+}
+
+#[derive(Debug, Clone)]
 struct Fn {
+    kind: FnKind,
+    /// Return type of a device helper; `None` for a kernel (which returns void) or a void helper.
+    ret: Option<Ty>,
     name: String,
     params: Vec<(String, Ty)>,
     /// Pointer parameters whose element type is `float4`. Kept apart from `elem` because a vector is not one
@@ -228,27 +241,66 @@ impl P {
     }
 }
 
-fn parse(src: &str) -> Result<Fn, CuError> {
+/// Parse a whole translation unit: any number of `__device__` helpers plus one `__global__` kernel.
+///
+/// This used to parse exactly ONE function, which is why llama.cpp's sources could not be compiled even though every
+/// operator they use was implemented: 1 250 `static` occurrences in 96 of its files are mostly
+/// `static __device__ __forceinline__` helpers. Helpers are INLINED at their call sites (see `lower`), which is
+/// exactly what `__forceinline__` asks for and needs no change to the single-entry module format.
+fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn), CuError> {
     let mut p = P { t: lex(src)?, i: 0 };
+    let mut helpers = Vec::new();
+    let mut kernel: Option<Fn> = None;
+    while p.peek() != &Tok::Eof {
+        let f = parse_fn(&mut p)?;
+        match f.kind {
+            FnKind::Kernel => {
+                if kernel.is_some() {
+                    return err(p.pos(), "more than one __global__ kernel in one unit is not supported");
+                }
+                kernel = Some(f);
+            }
+            FnKind::Device => helpers.push(f),
+        }
+    }
+    match kernel {
+        Some(k) => Ok((helpers, k)),
+        None => err(0, "no __global__ kernel found in the source"),
+    }
+}
 
-    // skip qualifiers: extern "C" __global__
+fn parse_fn(p: &mut P) -> Result<Fn, CuError> {
+    let mut kind = FnKind::Device;
+    let mut saw_kernel = false;
+    // qualifiers: `static`, `inline`, `__device__`, `__global__`, `__forceinline__`, `extern "C"`
     loop {
         match p.peek().clone() {
-            Tok::Ident(s) if s == "extern" || s == "__global__" || s == "__device__" => {
+            Tok::Ident(s)
+                if s == "static" || s == "inline" || s == "__device__" || s == "__global__"
+                    || s == "__forceinline__" || s == "__noinline__" || s == "extern" =>
+            {
+                if s == "__global__" {
+                    saw_kernel = true;
+                }
                 p.i += 1;
             }
-            Tok::Punct('"') => {
-                p.i += 1;
-            }
-            Tok::Ident(s) if s == "C" => {
-                p.i += 1;
-            }
+            Tok::Punct('"') => p.i += 1,
+            Tok::Ident(s) if s == "C" => p.i += 1,
             _ => break,
         }
     }
-    let ret = p.expect_ident()?;
-    if ret != "void" {
-        return err(p.pos(), "only `void` kernels are supported");
+    if saw_kernel {
+        kind = FnKind::Kernel;
+    }
+    let ret_base = p.expect_ident()?;
+    let ret = match ret_base.as_str() {
+        "void" => None,
+        "float" => Some(Ty::F32),
+        "int" | "unsigned" => Some(Ty::U32),
+        other => return err(p.pos(), format!("unsupported return type `{other}`")),
+    };
+    if kind == FnKind::Kernel && ret.is_some() {
+        return err(p.pos(), "a __global__ kernel returns void");
     }
     let name = p.expect_ident()?;
     p.expect_punct('(')?;
@@ -258,57 +310,46 @@ fn parse(src: &str) -> Result<Fn, CuError> {
     let mut vec4: Vec<String> = Vec::new();
     if p.peek() != &Tok::Punct(')') {
         loop {
-            // collect type tokens until the identifier
-            let mut is_const = false;
             let mut base = String::new();
             let mut ptr = 0;
             loop {
                 match p.peek().clone() {
-                    Tok::Ident(s) if s == "const" => {
-                        is_const = true;
-                        p.i += 1;
-                    }
+                    Tok::Ident(s) if s == "const" => { p.i += 1; }
                     Tok::Ident(s) if s == "float" || s == "int" || s == "unsigned" || s == "void" || s == "float4" => {
+                        if !base.is_empty() { ptr += 0; }
                         base = s;
                         p.i += 1;
                     }
-                    Tok::Punct('*') => {
-                        ptr += 1;
-                        p.i += 1;
-                    }
+                    Tok::Punct('*') => { ptr += 1; p.i += 1; }
                     _ => break,
                 }
             }
-            let _ = is_const;
+            if base.is_empty() {
+                return err(p.pos(), "expected a parameter type");
+            }
             let pname = p.expect_ident()?;
             let ty = match (base.as_str(), ptr) {
                 ("float", 0) => Ty::F32,
                 ("int", 0) | ("unsigned", 0) => Ty::U32,
-                ("float4", 1) => {
-                    vec4.push(pname.clone());
-                    Ty::U64
-                }
+                ("float4", 1) => { vec4.push(pname.clone()); Ty::U64 }
                 (_, 1) => {
                     elem.push((pname.clone(), if base == "float" { Ty::F32 } else { Ty::U32 }));
                     Ty::U64
-                } // any pointer
-                _ => return err(p.pos(), format!("unsupported parameter type `{base}` with {ptr} '*'")),
+                }
+                (b, n) => return err(p.pos(), format!("unsupported parameter type `{b}` with {n} '*'")),
             };
             params.push((pname, ty));
-            if !p.eat_punct(',') {
-                break;
-            }
+            if !p.eat_punct(',') { break; }
         }
     }
     p.expect_punct(')')?;
-
     p.expect_punct('{')?;
     let mut body = Vec::new();
-    while p.peek() != &Tok::Punct('}') {
-        body.push(parse_stmt(&mut p)?);
+    while p.peek() != &Tok::Punct('}') && p.peek() != &Tok::Eof {
+        body.push(parse_stmt(p)?);
     }
     p.expect_punct('}')?;
-    Ok(Fn { name, params, elem, vec4, body })
+    Ok(Fn { kind, ret, name, params, elem, vec4, body })
 }
 
 fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
@@ -420,9 +461,9 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         }
         if s == "return" {
             p.i += 1;
-            let _ = parse_expr(p).ok();
+            let v = if p.peek() == &Tok::Punct(';') { None } else { Some(parse_expr(p)?) };
             p.expect_punct(';')?;
-            return Ok(Stmt::Block(vec![]));
+            return Ok(Stmt::Return(v));
         }
         // Constructs nvcc accepts and this subset does not. Refused BY NAME: a bare parse error at the next `;`
         // tells the caller nothing, and a silently accepted construct would be worse still.
@@ -735,6 +776,10 @@ struct Ctx {
     vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
     /// (break label, continue label) for each enclosing loop, innermost last.
     loops: Vec<(String, String)>,
+    /// `__device__` helpers, inlined at their call sites.
+    helpers: std::collections::BTreeMap<String, Fn>,
+    frames: Vec<Frame>,
+    ncall: u32,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
     nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
@@ -774,7 +819,140 @@ impl Ctx {
     }
 }
 
-fn lower(f: &Fn) -> Result<Program, String> {
+/// One active inlining frame: where a `return` inside the helper must leave its value, and where it must jump.
+struct Frame {
+    end: String,
+    ret: Option<(String, Ty)>,
+}
+
+/// Inline a device helper at its call site.
+///
+/// The helper's locals are ALPHA-RENAMED per call site (`__f3_x`), because a helper called twice must not have its
+/// two copies share a register. Parameters are bound to the already-evaluated argument registers. `return` becomes
+/// "move into the result register and branch to this call's end label", which is why the frame is a stack: a helper
+/// may call another helper.
+fn inline_call(
+    c: &mut Ctx,
+    f: Fn,
+    args: &[Expr],
+) -> Result<(String, Ty), String> {
+    if c.frames.len() > 16 {
+        return Err(format!("recursion is not supported: `{}` calls itself (or a cycle of helpers)", f.name));
+    }
+    if args.len() != f.params.len() {
+        return Err(format!("`{}` takes {} argument(s), {} given", f.name, f.params.len(), args.len()));
+    }
+    c.ncall += 1;
+    let pfx = format!("__{}_c{}_", f.name, c.ncall);
+
+    // evaluate arguments in the CALLER's scope before anything is renamed
+    let mut bound: Vec<(String, Ty, Option<String>)> = Vec::new();
+    for (i, (pname, pty)) in f.params.iter().enumerate() {
+        match args.get(i) {
+            Some(a) => {
+                let (r, _) = expr(c, a)?;
+                bound.push((pname.clone(), *pty, Some(r)));
+            }
+            None => bound.push((pname.clone(), *pty, None)),
+        }
+    }
+
+    // rename every variable the helper declares, and its parameters, into fresh names
+    let body = rename_block(&f.body, &pfx);
+
+    // bind the renamed parameters to the argument registers
+    for (pname, pty, reg) in &bound {
+        let renamed = format!("{pfx}{pname}");
+        match (reg, pty) {
+            (Some(_), Ty::U64) => {
+                // a pointer argument is bound to the caller's pointer register directly
+                let src = reg.clone().unwrap();
+                c.regs.insert(renamed, (src, Ty::U64));
+            }
+            (Some(_), _) => {
+                let src = reg.clone().unwrap();
+                c.regs.insert(renamed, (src, *pty));
+            }
+            (None, _) => return Err(format!("missing argument for `{pname}`")),
+        }
+    }
+    // element/vec4 types follow the renamed parameter names
+    for (n, t) in &f.elem {
+        c.elem.insert(format!("{pfx}{n}"), *t);
+    }
+    for n in &f.vec4 {
+        c.vec4_ptrs.insert(format!("{pfx}{n}"));
+    }
+
+    let end = c.label("inlineend");
+    let ret_reg = f.ret.map(|t| (c.fresh(t, "ret"), t));
+    c.frames.push(Frame { end: end.clone(), ret: ret_reg.clone() });
+    for st in &body {
+        stmt(c, st)?;
+    }
+    c.frames.pop();
+    c.prog.body.push(Instr::Label(end));
+    match ret_reg {
+        Some((r, t)) => Ok((r, t)),
+        None => Err(format!("`{}` is a void helper used as a value", f.name)),
+    }
+}
+
+/// Alpha-rename every declared name in a block by `pfx`. Mechanical and total: a name this misses would silently
+/// alias the caller's variable of the same name, which is the classic inlining bug.
+fn rename_block(body: &[Stmt], pfx: &str) -> Vec<Stmt> {
+    body.iter().map(|s| rename_stmt(s, pfx)).collect()
+}
+
+fn rn(e: &Expr, pfx: &str) -> Expr {
+    match e {
+        Expr::Var(n) => Expr::Var(format!("{pfx}{n}")),
+        Expr::Index(n, i) => Expr::Index(format!("{pfx}{n}"), Box::new(rn(i, pfx))),
+        Expr::VecComp(n, k) => Expr::VecComp(format!("{pfx}{n}"), *k),
+        Expr::Num(v) => Expr::Num(*v),
+        Expr::FNum(v) => Expr::FNum(*v),
+        Expr::Bin(o, a, b) => Expr::Bin(*o, Box::new(rn(a, pfx)), Box::new(rn(b, pfx))),
+        Expr::Builtin(b) => Expr::Builtin(b.clone()),
+        Expr::Call(n, a) => Expr::Call(n.clone(), a.iter().map(|x| rn(x, pfx)).collect()),
+    }
+}
+
+fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
+    match s {
+        Stmt::Decl(n, i) => Stmt::Decl(format!("{pfx}{n}"), i.as_ref().map(|e| rn(e, pfx))),
+        Stmt::DeclVec4(n, i) => Stmt::DeclVec4(format!("{pfx}{n}"), i.as_ref().map(|e| rn(e, pfx))),
+        Stmt::Assign(l, r) => Stmt::Assign(rn(l, pfx), rn(r, pfx)),
+        Stmt::If(c, a, b) => Stmt::If(
+            rn(c, pfx),
+            Box::new(rename_stmt(a, pfx)),
+            b.as_ref().map(|x| Box::new(rename_stmt(x, pfx))),
+        ),
+        Stmt::While(c, b) => Stmt::While(rn(c, pfx), Box::new(rename_stmt(b, pfx))),
+        Stmt::DoWhile(b, c) => Stmt::DoWhile(Box::new(rename_stmt(b, pfx)), rn(c, pfx)),
+        Stmt::For { var, init, cond, step, body } => Stmt::For {
+            var: format!("{pfx}{var}"),
+            init: Box::new(rn(init, pfx)),
+            cond: rn(cond, pfx),
+            step: Box::new(rn(step, pfx)),
+            body: Box::new(rename_stmt(body, pfx)),
+        },
+        Stmt::Block(v) => Stmt::Block(rename_block(v, pfx)),
+        Stmt::SharedDecl { name, ty, count } => Stmt::SharedDecl {
+            // a shared array declared inside a helper is shared by the whole block, so it is NOT renamed into a
+            // per-call copy: that would allocate a second shared array and change the meaning of the program.
+            name: format!("{pfx}{name}"),
+            ty: *ty,
+            count: *count,
+        },
+        Stmt::ExprStmt(e) => Stmt::ExprStmt(rn(e, pfx)),
+        Stmt::Return(e) => Stmt::Return(e.as_ref().map(|x| rn(x, pfx))),
+        Stmt::Break => Stmt::Break,
+        Stmt::Continue => Stmt::Continue,
+        Stmt::Barrier => Stmt::Barrier,
+    }
+}
+
+fn lower(f: &Fn, helpers: &[Fn]) -> Result<Program, String> {
     let mut c = Ctx {
         prog: Program {
             arch: "sm_80".into(),
@@ -791,6 +969,9 @@ fn lower(f: &Fn) -> Result<Program, String> {
         vec4_ptrs: f.vec4.iter().cloned().collect(),
         vec4_locals: Default::default(),
         loops: Vec::new(),
+        helpers: helpers.iter().map(|h| (h.name.clone(), h.clone())).collect(),
+        frames: Vec::new(),
+        ncall: 0,
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
@@ -954,6 +1135,31 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             }
             let _ = inv;
             Ok(())
+        }
+        Stmt::Return(v) => {
+            // In a helper: store the value into this call's result register and branch to its end label.
+            // In a kernel: a bare `return;` ends the kernel, which is a branch to its epilogue.
+            match c.frames.last() {
+                Some(f) => {
+                    let end = f.end.clone();
+                    let ret = f.ret.clone();
+                    if let (Some(e), Some((reg, ty))) = (v.as_ref(), ret) {
+                        let (r, _) = expr(c, e)?;
+                        match ty {
+                            Ty::F32 => c.prog.body.push(Instr::MovF32 { dst: reg, src: r }),
+                            _ => c.prog.body.push(Instr::MovU32 { dst: reg, src: r }),
+                        }
+                    }
+                    c.prog.body.push(Instr::Branch { label: end });
+                    Ok(())
+                }
+                None => {
+                    if let Some(e) = v {
+                        let _ = expr(c, e)?;
+                    }
+                    Ok(())     // top-level `return` in a kernel: nothing follows the epilogue
+                }
+            }
         }
         Stmt::Break => match c.loops.last() {
             Some((b, _)) => { c.prog.body.push(Instr::Branch { label: b.clone() }); Ok(()) }
@@ -1134,7 +1340,7 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 // as a value failed with "comparison used outside if/for condition" - which is the right error for
                 // a value context and the wrong one for a vote intrinsic.
                 let (pred, _) = match &args[1] {
-                    Expr::Bin(op @ ('<' | '>' | 'L' | 'G' | 'E' | 'N'), _, _) => cmp(c, &args[1])?,
+                    Expr::Bin('<' | '>' | 'L' | 'G' | 'E' | 'N', _, _) => cmp(c, &args[1])?,
                     other => {
                         // A value in predicate position means "non-zero": cmp.ne against a zero register is the
                         // IR's way to express that. There is no setp-from-value instruction.
@@ -1170,7 +1376,12 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 c.prog.body.push(Instr::ShflDown { src, delta, dst: dst.clone() });
                 Ok((dst, Ty::U32))
             }
-            other => Err(format!("unsupported in this subset: the intrinsic `{other}`")),
+            other => match c.helpers.get(other).cloned() {
+                // A `__device__` helper: inline it. This is what makes llama.cpp's sources reachable - most of their
+                // code is `static __device__ __forceinline__` helper functions, not operators.
+                Some(h) => inline_call(c, h, args),
+                None => Err(format!("unsupported in this subset: the intrinsic `{other}`")),
+            },
         },
         Expr::Var(n) => c.var(n),
         Expr::Builtin(b) => {
@@ -1458,8 +1669,8 @@ fn expand_templates(src: &str) -> Result<String, CuError> {
 
 pub fn compile(src: &str) -> Result<Program, String> {
     let expanded = expand_templates(src).map_err(|e| e.to_string())?;
-    let f = parse(&expanded).map_err(|e| e.to_string())?;
-    lower(&f)
+    let (helpers, kernel) = parse_unit(&expanded).map_err(|e| e.to_string())?;
+    lower(&kernel, &helpers)
 }
 
 #[cfg(test)]
@@ -1477,7 +1688,7 @@ extern "C" __global__ void vadd(const float* a, const float* b, float* c, int n)
 
     #[test]
     fn parses_vadd_signature() {
-        let f = parse(VADD).expect("parse");
+        let (_, f) = parse_unit(VADD).expect("parse");
         assert_eq!(f.name, "vadd");
         assert_eq!(f.params.len(), 4);
         assert_eq!(f.params[0], ("a".to_string(), Ty::U64));

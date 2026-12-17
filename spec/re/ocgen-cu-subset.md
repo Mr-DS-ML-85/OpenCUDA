@@ -39,6 +39,7 @@ This is the pattern the project uses everywhere: a claim is worth what its failu
 | vectors | `float4 *`, `float4 v = a[i];`, `c[i] = v;` → `ld.global.v4.f32` / `st.global.v4.f32`, **16-byte stride** |
 | atomics | `atomicAdd(ptr, v)` → `atom.global.add.u32` (a call as a statement is supported for atomicAdd) |
 | templates | `template <...>` with any number of parameters; `-DT=int` picks the instantiation, `-DN=32` supplies a non-type |
+| **multiple functions** | any number of `__device__` helpers plus one `__global__` kernel; helpers are **inlined** at each call site with alpha-renamed locals; a helper may call a helper; `return` carries the value |
 | arithmetic | `+ - * / %` on float and integer (float `%` is fmod, built from `cvt.rzi.f32.f32`) |
 | atomics | `atomicAdd` (u32/f32), `atomicExch`, `atomicMax`, `atomicMin`, `atomicCAS` |
 | vectors | `float4 v; v.x = ...;`, component arithmetic, `float4` loads/stores |

@@ -585,6 +585,41 @@ int main(void) {
         free(A); free(ref);
     }
 
+    /* ---------------- multiple functions: __device__ helpers inlined ---------------- */
+    printf("  __device__ helpers\n");
+    {
+        const char *src =
+            "static __device__ __forceinline__ float mix2(float a, float b) {\n"
+            "  return a * 2.0f + b;\n"
+            "}\n"
+            "static __device__ float twice(float x) {\n"
+            "  float y = mix2(x, 1.0f);\n"
+            "  return y * 2.0f;\n"
+            "}\n"
+            "__global__ void hk(float *a, float *c) {\n"
+            "  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+            "  c[i] = twice(a[i]) + mix2(a[i], a[i]);\n"
+            "}\n";
+        float *A = malloc(N * sizeof(float)), *C = malloc(N * sizeof(float)), *ref = malloc(N * sizeof(float));
+        for (int i = 0; i < N; i++) { A[i] = (float)(i % 19) * 0.25f; C[i] = -1.0f; }
+        for (int i = 0; i < N; i++) {
+            float mix = A[i] * 2.0f + 1.0f;
+            ref[i] = (mix * 2.0f) + (A[i] * 2.0f + A[i]);
+        }
+        oc_devptr dA, dC;
+        ck("helper buffers", oc_alloc(&dA, N * 4) == 0 && oc_alloc(&dC, N * 4) == 0
+                             && oc_h2d(dA, A, N * 4) == 0 && oc_h2d(dC, C, N * 4) == 0);
+        void *args[] = { &dA, &dC };
+        if (launch(src, "hk", args, N / 64, 64) == 0) {
+            oc_d2h(C, dC, N * 4);
+            int wrong = 0;
+            for (int i = 0; i < N; i++) if (fabsf(C[i] - ref[i]) > 1e-5f) wrong++;
+            printf("      %d of %d wrong\n", wrong, N);
+            ck("helpers inline correctly, including a helper calling a helper", wrong == 0);
+        } else fails++;
+        free(A); free(C); free(ref);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }

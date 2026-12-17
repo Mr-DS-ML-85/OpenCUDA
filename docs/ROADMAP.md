@@ -356,10 +356,14 @@ new `tid.x` / `ctaid.x` / `ntid.x` opcodes.
 Now also done and verified on hardware (0 wrong against a CPU reference in each case): `else`, `break`, `continue`,
 `do/while`, shifts `<< >>`, bitwise `& | ^`, compound assignment `+= *= -=`, and `__ballot_sync`.
 
-**Still refused, so the module is not ticked**, ordered by a census of 305 real `ggml-cuda` sources
-(`tests/llamacpp_scope_census.py`): multiple functions (`static __device__` helpers, **1 250 uses in 96 files** — the
-structural gap), `half2` (438), `struct` (178), `switch` (118), `extern` (99), `typedef` (83), `union` (3).
-`goto` is refused and **never used**, so it costs nothing.
+**Multiple functions are now in too**: any number of `__device__` helpers plus one `__global__` kernel, inlined at
+each call site with alpha-renamed locals, helper-calling-helper verified on hardware against a CPU reference.
+
+**Still refused, so the module is not ticked.** The order is now measured by feeding the real sources to
+`libonvrtc` (`tests/llamacpp_compile_probe.py`): **0 of 40 files compile, and every one of them stops at byte 0 on a
+preprocessor `#`** — 19 on `expected identifier, found Punct('#')`, the rest inside templates. So the next layer is
+the **preprocessor** (`#include`, `#define`, `#ifdef`), ahead of `half2` (438 uses), `struct` (178), `switch` (118),
+`extern` (99), `typedef` (83). `goto` is refused and **never used**, so it costs nothing.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 
