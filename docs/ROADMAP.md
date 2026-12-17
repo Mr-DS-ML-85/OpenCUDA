@@ -35,7 +35,7 @@ no gate exists, and no claim is made. Nothing here is aspirational.
 | A | A2 grow the encoder | **✗ not started** | needs a store and an observation kernel that writes |
 | A | A3 native backend submission | **✗ blocked** | needs `nvidia_rs.ko` and a real `MemWrite` |
 | A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
-| B | B1 ocgen CUDA C subset | **▶ NOT TICKED** — 48 constructs proven; `else`/`break`/`continue`/shifts/bitwise/`__ballot_sync` still refused | `tests/cu_subset_test.sh`, `tests/intrinsics_test.sh` |
+| B | B1 ocgen CUDA C subset | **▶ NOT TICKED** — 57 constructs proven and **4 of 40 real `ggml-cuda` files now compile** (acc, arange, argmax, fill). Stated limits, all measured: one `__global__` per unit; `uint3`/12-byte aggregates; C++ template parameter lists; arrays indexed by a run-time value (no local memory). A tick needs zero limits, so there is none. | `tests/cu_subset_test.sh`, `tests/intrinsics_test.sh`, `tests/llamacpp_compile_probe.py` |
 | B | B2 our own disassembler | **Kepler ✓ DONE, sm_80 ✗** | `tests/sass35_disasm_test.sh` |
 | B | B3 onvrtc surface | **✓ DONE** | `tests/onvrtc_options_test.sh` — every option changes the output or is refused by name |
 | B | B4 profiler | **✓ DONE** | `tests/profiler_test.sh` — device clock, paired: 380.9 GB/s L2-resident vs 247.2 GB/s HBM-bound |
@@ -330,7 +330,7 @@ Gate: a kernel assembled by `otxas`, loaded by our driver, executed, result read
 
 ## Phase B — toolchain completeness (L4)
 
-**B1. `ocgen` CUDA C subset. ▶ NOT TICKED — limitations remain, and a ticked module must have none.** — `tests/cu_subset_test.sh` (37 constructs) + `tests/intrinsics_test.sh` (runs on hardware, CPU reference)
+**B1. `ocgen` CUDA C subset. ▶ NOT TICKED — limitations remain, and a ticked module must have none.** — `tests/cu_subset_test.sh` (57 constructs) + `tests/intrinsics_test.sh` (runs on hardware against a CPU reference) + `tests/llamacpp_compile_probe.py` (the measurement that decides the order of work: **4 of 40** real files build, up from 0)
 Every item the roadmap listed is implemented and proven **by execution**, not by compiling:
 
 | feature | lowers to | hardware result |
