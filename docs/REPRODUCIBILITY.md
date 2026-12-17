@@ -263,6 +263,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/cu_ops_test.c` | GPU test for tests/cu_ops.cu, compiled by our ocgen. usage: cu_ops_test <cu_ops.ptx> |
 | `tests/cubin_write.c` | cubin_write — otxas stage 1. Emits a loadable cubin from encoded instruction words. Every byte here is either encoded by ocgen/src/sass.rs or measured |
 | `tests/dropin_test.cu` | Drop-in test: this file is written against NVIDIA's headers and calls the vendor API. It is compiled ONCE, linked against the real -lcublas, and never |
+| `tests/dynamic_shared_test.sh` | `extern __shared__ T smem[];` with TWO aliased pointers into the same window, dereferenced through the pointers. Two things had to be got right for th |
 | `tests/embed_ptx.py` | Embed a PTX file as a NUL-terminated C string that oc_module_load can accept. |
 | `tests/fixtures/aggregate_param.cu` | Two aggregate cases that both used to be wrong, in ONE module (which is itself the multi-kernel feature). |
 | `tests/fixtures/local_array.cu` | A local array indexed at RUNTIME. This used to be refused ("the ISA has no local memory"): the array lived in registers, so only a constant index coul |

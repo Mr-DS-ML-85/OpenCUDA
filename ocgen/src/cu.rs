@@ -494,6 +494,61 @@ fn seed_vector_types(t: &mut TypeTable) {
     }
 }
 
+/// Record file-scope float constants. A float literal does not survive the token round trip (`0.75f` lexes as a
+/// number and a separate `f`), and no declaration path reached `__device__ const float a = -0.75f;`, so every device
+/// helper using `a` failed with "unknown variable".
+fn collect_float_consts(p: &mut P) {
+    let mut k = 0usize;
+    let mut depth = 0i32;
+    let mut last_const_at: Option<usize> = None;
+    while k < p.t.len() {
+        match &p.t[k].0 {
+            Tok::Punct('{') => depth += 1,
+            Tok::Punct('}') => depth -= 1,
+            Tok::Ident(w) if w == "const" || w == "constexpr" => last_const_at = Some(k),
+            Tok::Punct(';') => last_const_at = None,
+            _ => {}
+        }
+        if depth <= 1 {
+            if let Some(c0) = last_const_at {
+                if k > c0 + 1 {
+                    let at_eq = p.t.get(k + 1).map(|(t, _)| t.clone()) == Some(Tok::Punct('='));
+                    if let (Tok::Ident(w), true) = (&p.t[k].0, at_eq) {
+                        let is_float_ty = p.t[c0 + 1..k]
+                            .iter()
+                            .any(|(t, _)| matches!(t, Tok::Ident(q) if q == "float" || q == "double"));
+                        if is_float_ty {
+                            let mut txt = String::new();
+                            let mut j = k + 2;
+                            let mut closed = false;
+                            while j < p.t.len() {
+                                match &p.t[j].0 {
+                                    Tok::Num(n) => txt.push_str(&n.to_string()),
+                                    Tok::FNum(v) => txt.push_str(&format!("{v:?}")),
+                                    Tok::Ident(u) if u == "f" || u == "F" => {}
+                                    Tok::Punct('-') => txt.push('-'),
+                                    Tok::Punct(';') => {
+                                        closed = true;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                                j += 1;
+                            }
+                            if closed {
+                                if let Ok(fv) = txt.replace(' ', "").trim_end_matches('f').parse::<f32>() {
+                                    p.types.consts_f32.insert(w.clone(), fv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+}
+
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
     let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default(), notes: Vec::new(), lambdas: Vec::new() };
     let mut helpers = Vec::new();
@@ -503,9 +558,14 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
     let mut table = TypeTable::default();
     seed_vector_types(&mut table);
     p.types = table.clone();
+    collect_float_consts(&mut p);
+    // `p.types` is replaced from `table` after every collected type, so the constants must live in BOTH or they are
+    // wiped by the first struct the unit declares.
+    table.consts_f32 = p.types.consts_f32.clone();
     while p.peek() != &Tok::Eof {
         // structs, unions, enums and typedefs are collected BEFORE anything else looks at a type.
         if collect_types(&mut p, &mut table)? {
+            table.consts_f32 = p.types.consts_f32.clone();
             p.types = table.clone();
             continue;
         }
@@ -601,7 +661,28 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Vec<Fn>, TypeTable), CuError> {
                             if let Ok(e) = parse_expr(&mut sub) {
                                 let consts = p.types.consts.clone();
                                 if let Some(v) = fold_const(&e, &consts) {
-                                    p.types.consts.insert(name, v);
+                                    p.types.consts.insert(name.clone(), v);
+                                } else if let Some(fv) = fold_const_f32(&e, &p.types.consts_f32) {
+                                    p.types.consts_f32.insert(name.clone(), fv);
+                                }
+                            }
+                            // A FLOAT literal does not survive the token round trip (`0.75f` lexes as a number and
+                            // a trailing `f`), so `__device__ const float a = -0.75f;` was never recorded and every
+                            // user of `a` failed with "unknown variable". Fold the raw text as a last resort.
+                            if !p.types.consts.contains_key(&name) && !p.types.consts_f32.contains_key(&name) {
+                                let text: String = p.t[k + 1..sj]
+                                    .iter()
+                                    .map(|(t, _)| match t {
+                                        Tok::Num(n) => n.to_string(),
+                                        Tok::Ident(w) => w.clone(),
+                                        Tok::Punct(c) => c.to_string(),
+                                        _ => String::new(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("");
+                                let t2 = text.replace(' ', "");
+                                if let Ok(fv) = t2.trim_end_matches('f').parse::<f32>() {
+                                    p.types.consts_f32.insert(name.clone(), fv);
                                 }
                             }
                         }
@@ -1489,6 +1570,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // `auto f = [](float x) -> float { ... };` - a NON-CAPTURING lambda is exactly a function, so it becomes a
         // device helper of that name and the declaration itself emits nothing. A CAPTURING lambda needs a closure
         // object, which this subset has no representation for, and is refused by name.
+        if s == "using" || s == "typedef" || s == "namespace" {
+            // `using ns::name;` / `namespace X {` inside a body: nothing to lower here (file-scope namespaces are
+            // already flattened by the unit loop).
+            while p.peek() != &Tok::Punct(';') && p.peek() != &Tok::Eof {
+                p.i += 1;
+            }
+            p.eat_punct(';');
+            return Ok(Stmt::Block(Vec::new()));
+        }
         if s == "auto" || s == "auto*" {
             let save = p.i;
             p.i += 1;
@@ -1561,10 +1651,30 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             }
             // `const auto copy = copies[index];` where the ELEMENT is a struct: the value is an aggregate, so it is
             // loaded member by member. Without this the members had nowhere to live and `copy.src` was unknown.
-            if let Expr::Elem(base, _) = &init {
-                if let Expr::Var(bn) = &**base {
-                    if let Some(sn) = p.types.ptr_structs.get(bn).cloned() {
+            let elem_base: Option<String> = match &init {
+                Expr::Elem(base, _) => match &**base {
+                    Expr::Var(bn) => Some(bn.clone()),
+                    _ => None,
+                },
+                // a bare-name index is `Expr::Index(name, idx)` here, not an `Elem` - that difference alone kept
+                // `const auto copy = copies[i];` from ever becoming an aggregate.
+                Expr::Index(bn, _) => Some(bn.clone()),
+                _ => None,
+            };
+            if let Some(bn) = elem_base {
+                {
+                    if let Some(sn) = p.types.ptr_structs.get(&bn).cloned() {
                         if let Some(def) = p.types.structs.get(&sn).cloned() {
+                            // Only a struct whose members all fit one 32-bit register is taken here. A 64-bit member
+                            // (a pointer, an int64_t) needs a 64-bit register and a 64-bit copy, which this path does
+                            // not yet prove on hardware - so such a shape stays a REFUSAL BY NAME rather than an
+                            // aggregate whose upper half is silently lost.
+                            let all_narrow = def.fields.iter().all(|(_, ft, _)| {
+                                !matches!(ft, FType::U64 | FType::Ptr | FType::PtrStruct(_))
+                            });
+                            if !all_narrow {
+                                return Ok(Stmt::Decl(name, Some(init)));
+                            }
                             let members: Vec<(String, FType)> =
                                 def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
                             return Ok(Stmt::Block(vec![
@@ -1640,6 +1750,16 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                             .join(" ");
                         if let Ok(v) = fold_simple(&text, &p.types.consts) {
                             p.types.consts.insert(name, v);
+                        } else {
+                            // a FLOAT constant: `__device__ const float a = -0.75f;`. An integer map cannot hold
+                            // it, and `a + 2` inside a device helper must find it.
+                            let t2 = text.trim();
+                            let neg = t2.starts_with('-');
+                            // the text is token-joined with spaces, so `- 0.75 f` needs trimming BEFORE the parse
+                            let t3 = t2.trim_start_matches('-').trim().trim_end_matches('f').trim().to_string();
+                            if let Ok(fv) = t3.parse::<f32>() {
+                                p.types.consts_f32.insert(name, if neg { -fv } else { fv });
+                            }
                         }
                     }
                 }
@@ -2595,6 +2715,12 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// The type a register was allocated with (`None` if an inline-asm result).
+    fn reg_ty(&self, r: &str) -> Option<Ty> {
+        // Register names carry no `%` prefix here (the printer adds it), so the declared type is the answer.
+        self.prog.regs.iter().rev().find(|(n, _)| n == r).map(|(_, t)| *t)
+    }
+
     fn fresh(&mut self, t: Ty, hint: &str) -> String {
         let idx = match t {
             Ty::U32 => &mut self.nreg[0],
@@ -2845,7 +2971,10 @@ fn inline_call(
     // A file-scope constant used inside this helper arrives with the prefix attached. Alias every materialised
     // constant under the prefix for the duration of the inlining, so no lookup path can miss it.
     for (n, r) in c.const_regs.clone() {
-        c.regs.insert(format!("{pfx}{n}"), (r, Ty::U32));
+        // The TYPE must come with the register: aliasing a float constant as U32 made `a + 2` an integer add on an
+        // f32 register (`add.u32 %r1, %f0, %r0`), which is invalid PTX and refused the whole module.
+        let ty = c.regs.get(&n).map(|(_, t)| *t).unwrap_or(Ty::U32);
+        c.regs.insert(format!("{pfx}{n}"), (r, ty));
     }
 
     // evaluate arguments in the CALLER's scope before anything is renamed
@@ -3103,6 +3232,12 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     // inside an inlined helper whose body was renamed. Materialising them once at entry (in a preamble that runs
     // before the body) makes every lookup path agree, instead of only the `Expr::Var` path.
     let mut const_pre: Vec<(String, String)> = Vec::new();
+    for (n, v) in &table.consts_f32 {
+        let r = c.fresh(Ty::F32, "constf");
+        c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: v.to_bits() });
+        c.regs.insert(n.clone(), (r.clone(), Ty::F32));
+        c.const_regs.push((n.clone(), r.clone()));
+    }
     for (n, v) in &table.consts {
         let r = c.fresh(Ty::U32, "const");
         c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: *v as u32 });
@@ -3168,10 +3303,78 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
         Stmt::AggInit(name, init) => {
             // `const int4 fill4 = *(const int4 *) fill;` - an aggregate loaded straight from memory. Each member is
             // a load at its own offset; evaluating the dereference as a value would load only the first word.
-            if let Expr::Elem(inner, _) = &**init {
+            // `p[i]` where the element is a struct: the same member-by-member load, with the address scaled by the
+            // struct's size.
+            if let Expr::Index(bn, eidx) = &**init {
+                if let Some(sn) = c.table.ptr_structs.get(bn).cloned() {
+                    if let Some(def) = c.table.structs.get(&sn).cloned() {
+                        let (base, _) = c.var(bn)?;
+                        let (_, ptr) = addr_stride(c, &base, eidx, def.size as i64)?;
+                        let regs = c.agg_regs.get(name).cloned().unwrap_or_default();
+                        for (fname, fft, off) in def.fields.clone() {
+                            if let Some(r) = regs.get(&fname).cloned() {
+                                let a = addr_add_imm(c, &ptr, off as i64);
+                                let (v, vt) = load_member(c, a, fft.clone())?;
+                                // the DESTINATION's width decides: copying a 64-bit value into a 32-bit register
+                                // (`mov.u32 %r, %rd`) is invalid PTX, and so is the reverse
+                                let dst64 = c.reg_ty(&r) == Some(Ty::U64);
+                                let src64 = vt == Ty::U64;
+                                if dst64 == src64 {
+                                    c.prog.body.push(if dst64 { Instr::MovU64 { dst: r, src: v } } else { Instr::MovU32 { dst: r, src: v } });
+                                } else if dst64 {
+                                    // widen the 32-bit source into a 64-bit temporary, then move it
+                                    let w = c.fresh(Ty::U64, "w64");
+                                    c.prog.body.push(Instr::CvtU64U32 { src: v, dst: w.clone() });
+                                    c.prog.body.push(Instr::MovU64 { dst: r, src: w });
+                                } else {
+                                    let w = c.fresh(Ty::U32, "w32");
+                                    c.prog.body.push(Instr::CvtU32U64 { src: v, dst: w.clone() });
+                                    c.prog.body.push(Instr::MovU32 { dst: r, src: w });
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            if let Expr::Elem(inner, eidx) = &**init {
                 let mut target = inner.as_ref();
                 while let Expr::Cast(x, _) = target {
                     target = x.as_ref();
+                }
+                // `p[i]` with a known struct: the address is p + i*size(p's struct)
+                if let (Expr::Var(bn), Some(sn)) = (inner.as_ref(), match inner.as_ref() {
+                    Expr::Var(bn) => c.table.ptr_structs.get(bn).cloned(),
+                    _ => None,
+                }) {
+                    if let Some(def) = c.table.structs.get(&sn).cloned() {
+                        let (base, _) = c.var(bn)?;
+                        let (_, ptr) = addr_stride(c, &base, eidx, def.size as i64)?;
+                        let regs = c.agg_regs.get(name).cloned().unwrap_or_default();
+                        for (fname, fft, off) in def.fields.clone() {
+                            if let Some(r) = regs.get(&fname).cloned() {
+                                let a = addr_add_imm(c, &ptr, off as i64);
+                                let (v, vt) = load_member(c, a, fft.clone())?;
+                                // the DESTINATION's width decides: copying a 64-bit value into a 32-bit register
+                                // (`mov.u32 %r, %rd`) is invalid PTX, and so is the reverse
+                                let dst64 = c.reg_ty(&r) == Some(Ty::U64);
+                                let src64 = vt == Ty::U64;
+                                if dst64 == src64 {
+                                    c.prog.body.push(if dst64 { Instr::MovU64 { dst: r, src: v } } else { Instr::MovU32 { dst: r, src: v } });
+                                } else if dst64 {
+                                    // widen the 32-bit source into a 64-bit temporary, then move it
+                                    let w = c.fresh(Ty::U64, "w64");
+                                    c.prog.body.push(Instr::CvtU64U32 { src: v, dst: w.clone() });
+                                    c.prog.body.push(Instr::MovU64 { dst: r, src: w });
+                                } else {
+                                    let w = c.fresh(Ty::U32, "w32");
+                                    c.prog.body.push(Instr::CvtU32U64 { src: v, dst: w.clone() });
+                                    c.prog.body.push(Instr::MovU32 { dst: r, src: w });
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                 }
                 let sn_opt = match inner.as_ref() {
                     Expr::Cast(_, FType::PtrStruct(sn) | FType::Struct(sn)) => Some(sn.clone()),
@@ -3222,10 +3425,20 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 // by-value aggregate parameters use. `float state[head_size]`-style arrays are a different case.
                 let mut regs = std::collections::BTreeMap::new();
                 for (m, ft) in members {
-                    let want_f = matches!(ft, FType::F32);
-                    let r = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, m);
-                    if !want_f {
-                        c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 });
+                    // one register per member, in the member's own width: a 64-bit member needs a 64-bit register
+                    // (`mov.u32 %r, %rd` is invalid PTX, and truncating the pointer lost half of its address).
+                    let w = match ft {
+                        FType::F32 => Ty::F32,
+                        // a pointer member is 64 bits wide (FType::Ptr as well as U64): sizing it by 4 bytes put a
+                        // truncating `mov.u32 %r, %rd` where a 64-bit move belongs
+                        FType::U64 | FType::Ptr | FType::PtrStruct(_) => Ty::U64,
+                        _ => Ty::U32,
+                    };
+                    let r = c.fresh(w, m);
+                    match w {
+                        Ty::F32 => c.prog.body.push(Instr::SetFImm { dst: r.clone(), bits: 0 }),
+                        Ty::U64 => c.prog.body.push(Instr::SetU64Imm { dst: r.clone(), imm: 0 }),
+                        _ => c.prog.body.push(Instr::SetImm { dst: r.clone(), imm: 0 }),
                     }
                     regs.insert(m.clone(), r);
                 }
@@ -3689,6 +3902,10 @@ fn stmt_inner(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                     match c.elem.get(name).copied() {
                         Some(Ty::U32) | Some(Ty::S32) => c.prog.body.push(Instr::StU32 { ptr, val }),
                         Some(Ty::U64) => c.prog.body.push(Instr::StU64 { ptr, val }),
+                        // When the element type is not known (a pointer made by a cast, e.g. `long * c = (long *) p;`)
+                        // the VALUE's own type decides: `st.global.f32 [d], %r` is invalid PTX, and it silently
+                        // failed the whole module (218) for `long * c = (long *) copies; c[0] = 11;`.
+                        _ if vt != Ty::F32 => c.prog.body.push(Instr::StU32 { ptr, val }),
                         _ => c.prog.body.push(Instr::StoreF32 { ptr, val }),
                     }
                     let _ = off;
@@ -6921,6 +7138,9 @@ struct TypeTable {
     ptr_structs: std::collections::BTreeMap<String, String>,
     /// Byte offsets of the members of a by-value aggregate parameter, so `v.y` reads param+4.
     agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
+    /// File-scope FLOAT constants (`__device__ const float a = -0.75f;`). Kept apart from `consts` because an
+    /// integer map cannot hold one, and `a + 2` in a device helper must find it.
+    consts_f32: std::collections::BTreeMap<String, f32>,
     /// Things the parser dropped on purpose (a host-side kernel launch, for example). They travel with the table
     /// into `lower` so they appear in the program log - a skip is recorded, never silent.
     notes: Vec<String>,
@@ -7162,6 +7382,26 @@ fn expr_to_i64(toks: &[Tok], consts_lookup: &dyn std::ops::Fn(&Expr) -> Option<i
 }
 
 /// Fold an expression over the enum constants the table already knows.
+fn fold_const_f32(e: &Expr, f: &std::collections::BTreeMap<String, f32>) -> Option<f32> {
+    match e {
+        Expr::FNum(v) => Some(*v),
+        Expr::Num(v) => Some(*v as f32),
+        Expr::Var(n) => f.get(n).copied(),
+        Expr::Unary('-', a) => fold_const_f32(a, f).map(|v| -v),
+        Expr::Bin(op, a, b) => {
+            let (x, y) = (fold_const_f32(a, f)?, fold_const_f32(b, f)?);
+            Some(match op {
+                '+' => x + y,
+                '-' => x - y,
+                '*' => x * y,
+                '/' => x / y,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn fold_const(e: &Expr, consts: &std::collections::BTreeMap<String, i64>) -> Option<i64> {
     match e {
         Expr::Num(n) => Some(*n),

@@ -175,6 +175,12 @@ pub enum Instr {
     CvtRziF32 { src: String, dst: String },
     /// `cvt.u64.u32` - widen a 32-bit value for a 64-bit store. PTX will not accept a `.b32` operand in `st.u64`.
     CvtU64U32 { src: String, dst: String },
+    /// `cvt.u32.u64 %r, %rd` - keep the low half of a 64-bit value.
+    CvtU32U64 { src: String, dst: String },
+    /// `mov.u64 %rd, 0;` - zero a 64-bit register (a 64-bit aggregate member).
+    SetU64Imm { dst: String, imm: u64 },
+    /// `mov.b64 %rd, %rd` - a 64-bit member copied between aggregates. `mov.u32 %r, %rd` is invalid PTX.
+    MovU64 { dst: String, src: String },
     CmpGtF32 { a: String, b: String, p: String },
     ShflIdx { src: String, lane: String, dst: String },  // gather an arbitrary lane
     OrU32 { a: String, b: String, dst: String },
@@ -1081,6 +1087,9 @@ fn to_ptx_one(p: &Program) -> String {
             Instr::RemS32 { a, b, dst } => s.push_str(&format!("\trem.s32\t{}, {}, {};\n", r(dst), r(a), r(b))),
             Instr::CvtRziF32 { src, dst } => s.push_str(&format!("\tcvt.rzi.f32.f32\t{}, {};\n", r(dst), r(src))),
             Instr::CvtU64U32 { src, dst } => s.push_str(&format!("\tcvt.u64.u32\t{}, {};\n", r(dst), r(src))),
+            Instr::MovU64 { dst, src } => s.push_str(&format!("\tmov.b64\t{}, {};\n", r(dst), r(src))),
+            Instr::SetU64Imm { dst, imm } => s.push_str(&format!("\tmov.u64\t{}, {};\n", r(dst), imm)),
+            Instr::CvtU32U64 { src, dst } => s.push_str(&format!("\tcvt.u32.u64\t{}, {};\n", r(dst), r(src))),
             Instr::DivF32 { a, b, dst } => {
                 s.push_str(&format!("\tdiv.rn.f32\t{}, {}, {};\n", r(dst), r(a), r(b)));
             }
@@ -1490,6 +1499,9 @@ pub fn to_otx(p: &Program) -> String {
             Instr::RemS32 { a, b, dst } => format!("rem.s32 {}, {} -> {}", a, b, dst),
             Instr::CvtRziF32 { src, dst } => format!("cvt.rzi.f32.f32 {} -> {}", src, dst),
             Instr::CvtU64U32 { src, dst } => format!("cvt.u64.u32 {} -> {}", src, dst),
+            Instr::MovU64 { dst, src } => format!("mov.b64 {} -> {}", src, dst),
+            Instr::SetU64Imm { dst, imm } => format!("mov.u64 {} = {}", dst, imm),
+            Instr::CvtU32U64 { src, dst } => format!("cvt.u32.u64 {} -> {}", src, dst),
             Instr::CmpGtF32 { a, b, p } => format!("cmp.gt.f32 {}, {} -> {}", a, b, p),
             Instr::ShflIdx { src, lane, dst } => format!("shfl.idx {}, {} -> {}", src, lane, dst),
             Instr::OrU32 { a, b, dst } => format!("or.u32 {}, {} -> {}", a, b, dst),

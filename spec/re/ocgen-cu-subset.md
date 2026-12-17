@@ -417,3 +417,40 @@ with aliases, vector types and references into three address spaces, overload se
 `sizeof` and `constexpr` locals, and every reachable control-flow form.
 
 B1 is **not ticked**: a tick means zero limits, and the table above is nine limits (eleven files) long.
+
+## Round 5: the measured end state — 201 of 209 real files (96.2 %)
+
+Measured with `python3 tests/llamacpp_compile_probe.py /run/media/irfan/models/build/llama.cpp/ggml/src/ggml-cuda --limit 305`.
+
+| | files |
+|---|---|
+| compile end to end | **201** |
+| still refused, with the construct named | 8 |
+
+### What moved since Round 4, and the bug behind each
+
+| file | construct | what was actually wrong |
+|---|---|---|
+| `cumsum.cu` | `extern __shared__ float smem[];` then `float * a = smem; float * b = smem + blockDim.x;` | **Two bugs, both caught by running.** (1) `extern` was consumed as a leading qualifier, so the declaration was parsed as a plain local and the array never entered the shared table ("unknown variable `smem`"); it is now handled before the qualifier loop. (2) The address of a shared array is a **32-bit window offset**, and the dereference path sent it through the 64-bit pointer arithmetic: `add.s64 %rd2, %r3, %rd1` is invalid PTX and the driver refused the whole module with **218**. `shared_off()` now does that arithmetic in 32 bits. `tests/dynamic_shared_test.sh` requires **7 = 3 + 4** through two aliased shared pointers on hardware. |
+| `cumsum.cu` | the same file's `*s_carry` | a dereference through a variable that *holds* a shared address (`float * s = smem + …`) had no `Elem` arm: only `elem` (a declared pointer) and direct `shared_ty` names were handled. |
+| `top-k-mask.cu` | `((int4 *) dst_row)[i] = fill4;` | an **aggregate value stored into memory**: evaluating `fill4` as a single value has nothing to give, because an aggregate has no single register. It is now stored member by member at their own offsets. |
+| `upscale.cu` (partly) | `__device__ const float a = -0.75f;` | a file-scope **float** constant was never recorded: `0.75f` lexes as a number and a separate `f`, and every declaration path missed it. A dedicated pre-pass now collects them, and `a + 2` inside a device helper is a float add — aliasing it as `U32` produced `add.u32 %r1, %f0, %r0`, invalid PTX. Verified on hardware: the bicubic weight at `x = 0.5` is **0.59375**, exactly the CPU value. |
+| `conv2d.cu` (params) | `int64_t & n` in a device signature | a C++ **reference parameter** is a pointer at the ABI level; the parameter loop now consumes `&` as one star. |
+| `batch-copy.cu` (partly) | `const auto copy = copies[i];` | a bare-name index arrives as `Expr::Index`, not `Expr::Elem` — that one difference kept the aggregate path from ever running. It now runs, but the file still needs a **64-bit member** to survive the copy (see the limits below). |
+
+Also in this round: `using ns::name;` is a no-op statement instead of a parse error.
+
+### The eight that remain (B1 is still not ticked)
+
+| file(s) | construct | why it cannot be lowered here today |
+|---|---|---|
+| `getrows.cu`, `lightning-indexer.cu` | a call through a **function-pointer value** (a template parameter, a `constexpr` function pointer) | the ISA has no call instruction; a callee known only at run time cannot be inlined, and inlining is our only call mechanism |
+| `upscale.cu` | a **capturing** lambda (`auto load = [=](int x, int y) -> float { … };`) | a closure needs an object to hold the captures, which this subset has none of. Non-capturing lambdas *are* supported and become ordinary inlinable helpers |
+| `allreduce.cu` | `constexpr int n = device_fn() / sizeof(T); float x[n];` | the length needs a `constexpr` evaluation of a device function call |
+| `cpy.cu` | multi-dimensional `__shared__` (`tile[2][N][N+1]`) | the shared path builds one flat index; a two- or three-level chain needs a stride table it does not keep |
+| `batch-copy.cu` | `const auto copy = copies[i];` where the struct has **64-bit members** (`const void * src`) | the member needs a 64-bit register and a 64-bit copy; until that is proven on hardware the shape stays a **refusal by name** rather than an aggregate whose upper half is silently lost |
+| `conv2d.cu`, `convert.cu` | one construct each, at a recorded byte offset (`tests/probe_one.py`) | still being identified |
+
+**Guard on the aggregate-from-element path:** it is taken only when every member fits one 32-bit register. A 64-bit
+member would need a 64-bit register and a 64-bit move, and a copy that silently drops the upper half is exactly the
+class of wrongness this project treats as worse than a refusal.
