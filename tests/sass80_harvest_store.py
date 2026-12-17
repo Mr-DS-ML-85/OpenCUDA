@@ -12,6 +12,7 @@ candidate the encoder can test.
 
 Exit 3 (never 0) without a GPU, a vendor image or the harness - R16: images are local RE input only.
 """
+import glob
 import os
 import struct
 import subprocess
@@ -28,6 +29,10 @@ def main(argv):
         os.environ.get('OC_CUBIN_CACHE', '.cache/vendor-cubins'), 'cubin_sm80_97_539624B.bin')
     if not os.path.exists(LOADER):
         print('SKIP: no harness at %s' % LOADER)
+        return 3
+    corpus = glob.glob(os.path.join(os.environ.get('OC_CUBIN_CACHE', '.cache/vendor-cubins'), '*.bin'))
+    if not corpus:
+        print('REFUSED (R16): no vendor image corpus at .cache/vendor-cubins (local RE input only)')
         return 3
     if not os.path.exists(cubin):
         print('REFUSED (R16): no vendor image at %s (local RE input only)' % cubin)
