@@ -170,6 +170,13 @@ pub enum Instr {
     MovBits { dst: String, src: String },
     /// `ld.param.u32 d, [name+off]` - one member of a by-value aggregate parameter.
     LdParamMember { sym: String, offset: u32, dst: String },
+    /// `mov.b64 {lo,hi}, src` - splitting one 64-bit register into its two halves. An 8-byte aggregate returned by
+    /// value lives in one `%rd`, and `.y` of it is the HIGH half; returning the whole register as a 32-bit value
+    /// (which is what this frontend did until now) silently reads the wrong half.
+    SplitU64 { src: String, lo: String, hi: String },
+    /// `mov.b64 dst, {lo,hi}` - packing two 32-bit values into one 64-bit register, which is how a two-member
+    /// aggregate (`uint2`, `float2`) travels in one register.
+    JoinU64 { dst: String, lo: String, hi: String },
     /// `cvt.<mode>.f32.f32` - round toward -inf, +inf, zero or nearest, which is floorf/ceilf/truncf/rintf.
     CvtRoundF32 { mode: String, src: String, dst: String },
     SqrtF32 { src: String, dst: String },
@@ -475,6 +482,8 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 need(2)?;
                 Instr::LdParamMember { sym: args[0].clone(), offset: args[1].parse().unwrap_or(0), dst: dst(&rhs)? }
             }
+            "mov.b64.join" => { need(2)?; Instr::JoinU64 { dst: dst(&rhs)?, lo: args[0].clone(), hi: args[1].clone() } }
+            "mov.b64.split" => { need(1)?; Instr::SplitU64 { src: args[0].clone(), lo: args[1].clone(), hi: args[2].clone() } }
             "mov.b32" => { need(1)?; Instr::MovBits { dst: dst(&rhs)?, src: args[0].clone() } }
             "not.pred" => { need(1)?; Instr::NotPred { src: args[0].clone(), dst: dst(&rhs)? } }
             "or.pred" => { need(2)?; Instr::OrPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
@@ -845,6 +854,12 @@ fn to_ptx_one(p: &Program) -> String {
             Instr::AndPred { a, b, p } => s.push_str(&format!("\tand.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
             Instr::CvtRoundF32 { mode, src, dst } => {
                 s.push_str(&format!("\tcvt.{mode}.f32.f32\t{}, {};\n", r(dst), r(src)))
+            }
+            Instr::JoinU64 { dst, lo, hi } => {
+                s.push_str(&format!("\tmov.b64\t{}, {{{}, {}}};\n", r(dst), r(lo), r(hi)))
+            }
+            Instr::SplitU64 { src, lo, hi } => {
+                s.push_str(&format!("\tmov.b64\t{{{}, {}}}, {};\n", r(lo), r(hi), r(src)))
             }
             Instr::LdParamMember { sym, offset, dst } => {
                 if *offset == 0 {
@@ -1320,6 +1335,8 @@ pub fn to_otx(p: &Program) -> String {
             Instr::NotPred { src, dst } => format!("not.pred {} -> {}", src, dst),
             Instr::MovBits { dst, src } => format!("mov.b32 {} <- {}", dst, src),
             Instr::LdParamMember { sym, offset, dst } => format!("ld.param.member {}[{}] -> {}", sym, offset, dst),
+            Instr::SplitU64 { src, lo, hi } => format!("split64 {} -> {}, {}", src, lo, hi),
+            Instr::JoinU64 { dst, lo, hi } => format!("join64 {}, {} -> {}", lo, hi, dst),
             Instr::CvtRoundF32 { mode, src, dst } => format!("cvt.{mode}.f32.f32 {} -> {}", src, dst),
             Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
             Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),

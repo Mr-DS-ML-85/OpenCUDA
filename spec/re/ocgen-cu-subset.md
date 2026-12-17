@@ -275,3 +275,17 @@ the measured first error of some file at the time it was fixed.
 - local arrays whose length is a template **value** (`float state[head_size]`) — the array is a register file and
   the length must fold.
 - nested aggregate members (`__fastdiv_c2.fastdiv_values.x`) — one level of member offsets is modelled, not two.
+
+### Aggregates: nested members, and two halves that used to be one
+
+- **nested member paths** `d0.fastdiv_values.y` are resolved by walking the member tables to one absolute offset;
+  `tests/aggregate_param_test.sh` runs a kernel proving `v.x*100 + v.y == 102` on hardware.
+- **an 8-byte aggregate in one register**: `.y` is the HIGH half. The old code returned the whole `%rd` as a 32-bit
+  value, i.e. the LOW half - a wrong answer with no error. `mov.b64 {lo,hi}, src` splits it, `mov.b64 dst, {lo,hi}`
+  joins it (`make_uint2`).
+- **by-value aggregate parameters are materialised into one register per member** at function entry, because a
+  parameter has no register of its own and an inlined call needs something bindable. The member tables follow the
+  rename prefix, which is why the error used to name a variable that appears nowhere in the source
+  (`__fastdiv_c2_fastdiv_values`).
+- **struct locals keep every member, with offsets.** Filtering to offset 0 (correct for a union) silently deleted
+  `uint2.y`.

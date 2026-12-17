@@ -79,6 +79,7 @@ GROUPS = [
         ('tests/make_own_cubin.sh', 'build a corpus from this tree with otxas, no vendor images needed'),
         ('tests/control_field_census.py', 'count stall/yield/barrier/reuse fields across every .text word in a corpus'),
         ('tests/two_kernels_test.sh', 'one module, two kernels: both resolve and both run on hardware'),
+        ('tests/aggregate_param_test.sh', 'a by-value uint2 parameter reads both halves from the right offsets'),
         ('tests/fetch_vendor_cubins.sh', 'vendor images as local RE input in .cache/ (gitignored, never committed)'),
         ('tests/no_nvidia_headers_test.sh', 'R16: no vendor header is read, no vendor image is a dependency'),
         ('tests/write_channel_test.sh', 'device memory filled, passed as parameters and read back (the write channel)'),

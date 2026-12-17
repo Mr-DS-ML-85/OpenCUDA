@@ -203,6 +203,8 @@ enum Expr {
     VecComp(String, usize),
     /// `u.member` on a local aggregate: one register, reinterpreted per member.
     UnionMember(String, String),
+    /// A dotted chain through aggregates: `d0.fastdiv_values.y`. Resolved to one absolute byte offset.
+    UnionPath(String, Vec<String>),
     Call(String, Vec<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
     Builtin(String),
@@ -1118,13 +1120,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                         // by value: only a small aggregate can live in a register
                         if let Some(def) = p.types.structs.get(&tag).cloned() {
                             if def.size <= 8 {
-                                let fields: std::collections::BTreeMap<String, FType> = def
-                                    .fields
-                                    .iter()
-                                    .filter(|(_, _, off)| *off == 0)
-                                    .map(|(n, ft, _)| (n.clone(), ft.clone()))
-                                    .collect();
+                                // every member with its offset: a `struct` local is not a union, and dropping the
+                                // members above offset 0 lost `uint2.y`
+                                let fields: std::collections::BTreeMap<String, FType> =
+                                    def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
                                 p.types.unions.insert(var.clone(), fields.clone());
+                                p.types.agg_offsets.insert(
+                                    var.clone(),
+                                    def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
+                                );
                                 let mut out = vec![Stmt::DeclUnion(var.clone(), fields.clone().into_iter().collect())];
                                 if let Some(e) = init {
                                     if let Some((fname, _)) = fields.iter().next() {
@@ -1151,13 +1155,15 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
                     let var = p.expect_ident()?;
                     let init = if p.eat_punct('=') { Some(parse_cmp(p)?) } else { None };
                     p.expect_punct(';')?;
-                    let fields: std::collections::BTreeMap<String, FType> = def
-                        .fields
-                        .iter()
-                        .filter(|(_, _, off)| *off == 0)
-                        .map(|(n, ft, _)| (n.clone(), ft.clone()))
-                        .collect();
+                    // ALL members, with their offsets. Filtering to offset 0 (which a union needs) silently dropped
+                    // `uint2.y`, and the next access failed with "has no member y".
+                    let fields: std::collections::BTreeMap<String, FType> =
+                        def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
                     p.types.unions.insert(var.clone(), fields.clone());
+                    p.types.agg_offsets.insert(
+                        var.clone(),
+                        def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
+                    );
                     if init.is_some() {
                         // assign through a member name so the value lands in the register
                         if let Some((fname, fty)) = fields.iter().next() {
@@ -1763,9 +1769,14 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
             }
             // A member of a LOCAL aggregate: `fp32.as_bits`, `fp32.as_value`. One register holds the bytes and the
             // member's type decides how they are read, so this is a node of its own, not a field offset.
-            if let Some((head, comp)) = s.rsplit_once('.') {
-                if p.types.unions.get(head).map(|m| m.contains_key(comp)).unwrap_or(false) {
-                    return Ok(Expr::UnionMember(head.to_string(), comp.to_string()));
+            if let Some((head, rest)) = s.split_once('.') {
+                if p.types.unions.contains_key(head) {
+                    let path: Vec<String> = rest.split('.').map(|x| x.to_string()).collect();
+                    // one component is the simple case; more is a chain through nested aggregates
+                    if path.len() == 1 {
+                        return Ok(Expr::UnionMember(head.to_string(), path[0].clone()));
+                    }
+                    return Ok(Expr::UnionPath(head.to_string(), path));
                 }
             }
             if let Some((head, comp)) = s.rsplit_once('.') {
@@ -1831,6 +1842,8 @@ struct Ctx {
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
     /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
     local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
+    /// Aggregate variables materialised as one register per member (see the note where it is filled).
+    agg_regs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// Member byte offsets of by-value aggregate parameters.
     agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
     /// (break label, continue label) for each enclosing loop, innermost last.
@@ -1906,7 +1919,7 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
         "atomicAdd", "atomicExch", "atomicMax", "atomicMin", "atomicCAS",
         "__dp4a", "__shfl_down_sync", "__shfl_down", "__ballot_sync", "__syncthreads",
         "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync", "ggml_cuda_shfl_xor", "ggml_cuda_shfl_down",
-        "__umulhi", "__mulhi",
+        "__umulhi", "__mulhi", "make_uint2", "make_int2", "make_float2",
     ];
     INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
@@ -1972,6 +1985,27 @@ fn inline_call(
             (None, _) => return Err(format!("missing argument for `{pname}`")),
         }
     }
+    // A by-value aggregate parameter's member table has to follow the renamed parameter too. Without this the
+    // inlined body asked for `__helper_c1_v.fastdiv_values.y` while the table still held the name `v`, and the
+    // error named something that appears nowhere in the source: "`__fastdiv_c2_fastdiv_values` has no member `x`".
+    for (pname, _, _) in &bound {
+        let renamed = format!("{pfx}{pname}");
+        if let Some(u) = c.unions.get(pname).cloned() {
+            c.unions.insert(renamed.clone(), u);
+        }
+        if let Some(o) = c.agg_offsets.get(pname).cloned() {
+            c.agg_offsets.insert(renamed.clone(), o);
+        }
+        if let Some(g) = c.agg_regs.get(pname).cloned() {
+            c.agg_regs.insert(renamed.clone(), g);
+        }
+        // the ARGUMENT of a by-value aggregate parameter is itself an aggregate variable: share its registers
+        if let Some(Expr::Var(av)) = args.get(f.params.iter().position(|(q, _)| q == pname).unwrap_or(0)) {
+            if let Some(g) = c.agg_regs.get(av).cloned() {
+                c.agg_regs.insert(renamed, g);
+            }
+        }
+    }
     // element/vec4 types follow the renamed parameter names
     for (n, t) in &f.elem {
         c.elem.insert(format!("{pfx}{n}"), *t);
@@ -2006,6 +2040,7 @@ fn rn(e: &Expr, pfx: &str) -> Expr {
         Expr::Index(n, i) => Expr::Index(format!("{pfx}{n}"), Box::new(rn(i, pfx))),
         Expr::VecComp(n, k) => Expr::VecComp(format!("{pfx}{n}"), *k),
         Expr::UnionMember(n, m) => Expr::UnionMember(format!("{pfx}{n}"), m.clone()),
+        Expr::UnionPath(n, p2) => Expr::UnionPath(format!("{pfx}{n}"), p2.clone()),
         Expr::Unary(o, x) => Expr::Unary(*o, Box::new(rn(x, pfx))),
         Expr::Arrow(b, f) => Expr::Arrow(Box::new(rn(b, pfx)), f.clone()),
         Expr::Elem(b, i) => Expr::Elem(Box::new(rn(b, pfx)), Box::new(rn(i, pfx))),
@@ -2077,9 +2112,24 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
         p.notes.push("this translation unit declares no kernel (host-only); the module is empty".into());
         return Ok(p);
     }
+    // Materialise every by-value aggregate parameter into one register per member. `ld.param` reads the member at
+    // its own offset, so this is the same bytes, just in registers - which is what an inlined call needs.
+    let mut preload: Vec<(String, Ty)> = Vec::new();
+    for (pn, pty) in &f.params {
+        if let Ty::Bytes(_) = pty {
+            let fields = table.unions.get(pn).cloned().unwrap_or_default();
+            let offs = table.agg_offsets.get(pn).cloned().unwrap_or_default();
+            for (m, ft) in &fields {
+                let t = if matches!(ft, FType::F32) { "f32" } else { "u32" };
+                preload.push((format!("{pn}__{m}"), if t == "f32" { Ty::F32 } else { Ty::U32 }));
+                let _ = offs.get(m);
+            }
+        }
+    }
     let mut c = Ctx {
         unions: table.unions.clone(),
         agg_offsets: table.agg_offsets.clone(),
+        agg_regs: std::collections::BTreeMap::new(),
         local_arrays: std::collections::BTreeMap::new(),
         prog: Program {
             more: Vec::new(),
@@ -2112,6 +2162,25 @@ fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
     for (n, t) in &f.params {
         c.prog.params.push((n.clone(), *t));
         c.regs.insert(n.clone(), (n.clone(), *t));
+    }
+    // Materialise the members of every by-value aggregate parameter into their own registers: the parameter space
+    // holds the bytes, and an inlined call needs something bindable.
+    let mut pre: Vec<(String, String, String)> = Vec::new();   // (var, member, symbol)
+    for (pn, pty) in &f.params {
+        if matches!(pty, Ty::Bytes(_)) {
+            let fields = table.unions.get(pn).cloned().unwrap_or_default();
+            let offs = table.agg_offsets.get(pn).cloned().unwrap_or_default();
+            for (m, ft) in &fields {
+                let want_f = matches!(ft, FType::F32);
+                let r = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, "agg");
+                let off = offs.get(m).copied().unwrap_or(0);
+                c.prog.body.push(Instr::LdParamMember { sym: pn.clone(), offset: off, dst: r.clone() });
+                pre.push((pn.clone(), m.clone(), r));
+            }
+        }
+    }
+    for (v, m, r) in pre {
+        c.agg_regs.entry(v).or_default().insert(m, r);
     }
     for s in &f.body {
         stmt(&mut c, s)?;
@@ -2713,7 +2782,62 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             let (addr, ft) = field_addr(c, e)?;
             load_field(c, addr, &ft)
         }
+        Expr::UnionPath(name, path) => {
+            // A materialised member register, when the aggregate was a by-value parameter and was loaded at entry.
+            if let Some(m) = c.agg_regs.get(name).and_then(|m| m.get(&path[0])).cloned() {
+                if path.len() == 1 {
+                    let ft = c.unions.get(name).and_then(|u| u.get(&path[0]).cloned()).unwrap_or(FType::U32);
+                    return Ok((m, if matches!(ft, FType::F32) { Ty::F32 } else { Ty::U32 }));
+                }
+            }
+            // A dotted chain through aggregates: `d0.fastdiv_values.y`. Walk the member tables to get one absolute
+            // offset, because a nested member is just a byte offset from the outermost value.
+            let mut off: u32 = 0;
+            let mut cur_ty: Option<FType> = None;
+            let mut cur_struct: Option<String> = None;
+            {
+                let base = c
+                    .unions
+                    .get(name)
+                    .and_then(|m| m.get(&path[0]).cloned())
+                    .ok_or_else(|| format!("`{name}` has no member `{}`", path[0]))?;
+                off += c.agg_offsets.get(name).and_then(|m| m.get(&path[0]).copied()).unwrap_or(0);
+                cur_ty = Some(base.clone());
+                if let FType::Struct(sn) = base {
+                    cur_struct = Some(sn);
+                }
+            }
+            for m in &path[1..] {
+                let sn = cur_struct
+                    .clone()
+                    .ok_or_else(|| format!("`{name}.{}` is not an aggregate", path[0]))?;
+                let def = c
+                    .table
+                    .structs
+                    .get(&sn)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown struct `{sn}`"))?;
+                let (mname, mty, moff) = def
+                    .fields
+                    .iter()
+                    .find(|(n, _, _)| n == m)
+                    .cloned()
+                    .ok_or_else(|| format!("struct `{sn}` has no field `{m}`"))?;
+                off += moff as u32;
+                cur_ty = Some(mty.clone());
+                cur_struct = if let FType::Struct(s2) = mty { Some(s2) } else { None };
+                let _ = mname;
+            }
+            let want_f = matches!(cur_ty, Some(FType::F32));
+            let d = c.fresh(if want_f { Ty::F32 } else { Ty::U32 }, "nested");
+            c.prog.body.push(Instr::LdParamMember { sym: name.clone(), offset: off, dst: d.clone() });
+            Ok((d, if want_f { Ty::F32 } else { Ty::U32 }))
+        }
         Expr::UnionMember(name, member) => {
+            if let Some(reg) = c.agg_regs.get(name).and_then(|m| m.get(member)).cloned() {
+                let ft = c.unions.get(name).and_then(|u| u.get(member).cloned()).unwrap_or(FType::U32);
+                return Ok((reg, if matches!(ft, FType::F32) { Ty::F32 } else { Ty::U32 }));
+            }
             // A by-value aggregate parameter: read the member from its own byte offset in the param space.
             if let Some(Ty::Bytes(_)) = c.regs.get(name).map(|(_, t)| *t) {
                 let off = c
@@ -2741,6 +2865,21 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 .cloned()
                 .ok_or_else(|| format!("`{name}` is not a declared aggregate"))?;
             let want_f = matches!(ft, FType::F32);
+            // An 8-byte aggregate in ONE register: a member at offset 4 is the high half, and returning the whole
+            // `%rd` as a 32-bit value (the old behaviour) reads the low half instead - a wrong answer, silently.
+            if cur == Ty::U64 {
+                let off = c.agg_offsets.get(name).and_then(|m| m.get(member).copied()).unwrap_or(0);
+                let lo = c.fresh(Ty::U32, "lo");
+                let hi = c.fresh(Ty::U32, "hi");
+                c.prog.body.push(Instr::SplitU64 { src: reg, lo: lo.clone(), hi: hi.clone() });
+                let half = if off >= 4 { hi } else { lo };
+                if want_f {
+                    let d = c.fresh(Ty::F32, "pun");
+                    c.prog.body.push(Instr::MovBits { dst: d.clone(), src: half });
+                    return Ok((d, Ty::F32));
+                }
+                return Ok((half, Ty::U32));
+            }
             if want_f && cur != Ty::F32 {
                 let d = c.fresh(Ty::F32, "pun");
                 c.prog.body.push(Instr::MovBits { dst: d.clone(), src: reg });
@@ -2895,6 +3034,28 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 let d = c.fresh(Ty::U32, "umh");
                 c.prog.body.push(Instr::MulHiU32 { a, b, dst: d.clone() });
                 Ok((d, Ty::U32))
+            }
+            // The two-member vector constructors. `uint2`/`float2` are 8 bytes and travel in one 64-bit register,
+            // so the constructor is a join - exact, not an approximation.
+            "make_uint2" | "make_int2" | "make_float2" => {
+                if args.len() != 2 {
+                    return Err(format!("{name} takes (x, y)"));
+                }
+                let (a, at) = expr(c, &args[0])?;
+                let (b, bt) = expr(c, &args[1])?;
+                let (lo, hi) = if matches!(at, Ty::U32) && matches!(bt, Ty::U32) {
+                    (a, b)
+                } else {
+                    // float members: the bits are the value, so a .b32 view is what the join needs
+                    let l = c.fresh(Ty::U32, "lo");
+                    c.prog.body.push(Instr::MovBits { dst: l.clone(), src: a });
+                    let h = c.fresh(Ty::U32, "hi");
+                    c.prog.body.push(Instr::MovBits { dst: h.clone(), src: b });
+                    (l, h)
+                };
+                let d = c.fresh(Ty::U64, "vec2");
+                c.prog.body.push(Instr::JoinU64 { dst: d.clone(), lo, hi });
+                Ok((d, Ty::U64))
             }
             "memcpy" | "__builtin_memcpy" => {
                 if args.len() != 3 {
@@ -3519,7 +3680,10 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
     let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default() };
     let mut table = TypeTable::default();
+    // The built-in vector types are ours, not the file's: the layout report is a comparison with the compiler for
+    // the structs THIS FILE declares, so listing `uint3` here would be reporting our own prelude as a finding.
     seed_vector_types(&mut table);
+    let builtin: std::collections::BTreeSet<String> = table.structs.keys().cloned().collect();
     p.types = table.clone();
     while p.peek() != &Tok::Eof {
         if !collect_types(&mut p, &mut table).map_err(|e| e.to_string())? {
@@ -3538,6 +3702,9 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     }
     let mut out = Vec::new();
     for (name, def) in &table.structs {
+        if builtin.contains(name) && !pre.contains(&format!("struct {name}")) && !pre.contains(&format!("{name} {{")) {
+            continue;
+        }
         out.push(format!("struct {name} {} {}", def.size, def.align));
         for (f, ft, off) in &def.fields {
             out.push(format!("  {f} {off} {}", ft.size(&table)));

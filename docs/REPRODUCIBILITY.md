@@ -96,6 +96,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/make_own_cubin.sh` | build a corpus from this tree with otxas, no vendor images needed |
 | `tests/control_field_census.py` | count stall/yield/barrier/reuse fields across every .text word in a corpus |
 | `tests/two_kernels_test.sh` | one module, two kernels: both resolve and both run on hardware |
+| `tests/aggregate_param_test.sh` | a by-value uint2 parameter reads both halves from the right offsets |
 | `tests/fetch_vendor_cubins.sh` | vendor images as local RE input in .cache/ (gitignored, never committed) |
 | `tests/no_nvidia_headers_test.sh` | R16: no vendor header is read, no vendor image is a dependency |
 | `tests/write_channel_test.sh` | device memory filled, passed as parameters and read back (the write channel) |
@@ -261,6 +262,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/cubin_write.c` | cubin_write — otxas stage 1. Emits a loadable cubin from encoded instruction words. Every byte here is either encoded by ocgen/src/sass.rs or measured |
 | `tests/dropin_test.cu` | Drop-in test: this file is written against NVIDIA's headers and calls the vendor API. It is compiled ONCE, linked against the real -lcublas, and never |
 | `tests/embed_ptx.py` | Embed a PTX file as a NUL-terminated C string that oc_module_load can accept. |
+| `tests/fixtures/two_kernels.cu` | *(no header comment)* |
 | `tests/gemm_abdump.otx` | Diagnostic: dumps both A and B tiles after staging, to find a fill that ignores its block offset. Diagnostic kernel: not part of any shipped path, kep |
 | `tests/gemm_acc4.otx` | Diagnostic: four-accumulator variant, kept because it measured slower and was reverted (spec/oc-0022). Diagnostic kernel: not part of any shipped path |
 | `tests/gemm_acc_dump.otx` | Diagnostic: accumulator dump used while bisecting the wide-tile bugs. Diagnostic kernel: not part of any shipped path, kept for bisecting. |
@@ -311,6 +313,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/re_manifest.sh` | Enumerate every NVIDIA binary in a tree and record identifying, hashable facts. Tool-grade inventory: size, SHA-256, ELF class/type, section and symbo |
 | `tests/run_cu_ops_test.sh` | .cu frontend GPU test: our ocgen compiles tests/cu_ops.cu (float sub, int reg-reg mul, while, <=) to PTX; our runtime launches it. No nvcc/clang. |
 | `tests/tiledump.otx` | Diagnostic: tile dump for the tiled v2 kernel. Diagnostic kernel: not part of any shipped path, kept for bisecting. |
+| `tests/two_kernels_test.c` | Two kernels in ONE module: does our PTX with two `.entry` blocks load, and can BOTH be launched? |
 | `tests/vadd_capture.otx` | Diagnostic: vadd that writes its inputs as well as its output, so a harness bug can be told from a kernel bug. Diagnostic kernel: not part of any ship |
 | `tests/vendor_sgemm_bench.cpp` | Baseline: the vendor's own cuBLAS SGEMM, same sizes, same machine. Host-only, so g++ is enough. This is the number any claim must be measured |
 
