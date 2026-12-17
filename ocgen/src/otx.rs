@@ -41,6 +41,9 @@ pub enum Ty {
     U64,
     F32,
     U16,
+    /// A by-value aggregate parameter of N bytes (a CUDA vector type such as `uint3`). Its members are read from
+    /// the parameter space with `ld.param` at their own offsets, so no register class has to hold "a struct".
+    Bytes(u32),
 }
 
 impl Ty {
@@ -61,6 +64,7 @@ impl Ty {
             Ty::F32 => "f",
             Ty::U16 => "h",
             Ty::S32 => "s",   // its own class: .s32 registers, emitted as %s<n>
+            Ty::Bytes(_) => "r",   // members are read into ordinary .b32 registers
         }
     }
 }
@@ -134,6 +138,7 @@ pub enum Instr {
     AbsF32 { src: String, dst: String },
     MaxF32 { a: String, b: String, dst: String },
     MinF32 { a: String, b: String, dst: String },
+    MulHiU32 { a: String, b: String, dst: String },
     CvtRniS32 { src: String, dst: String },             // f32 -> s32, round to nearest (lrintf)
     SetF32 { dst: String, bits: u32 },                  // float literal as raw bits: no type punting needed
     DivF32 { a: String, b: String, dst: String },       // div.rn.f32, the same rounding CUDA's `/` uses
@@ -160,6 +165,8 @@ pub enum Instr {
     NotPred { src: String, dst: String },
     /// `mov.b32` - a pure bit copy between register classes. This is how a union member is read as the other type.
     MovBits { dst: String, src: String },
+    /// `ld.param.u32 d, [name+off]` - one member of a by-value aggregate parameter.
+    LdParamMember { sym: String, offset: u32, dst: String },
     /// `cvt.<mode>.f32.f32` - round toward -inf, +inf, zero or nearest, which is floorf/ceilf/truncf/rintf.
     CvtRoundF32 { mode: String, src: String, dst: String },
     SqrtF32 { src: String, dst: String },
@@ -452,6 +459,10 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 if args.len() != 3 { need(3)?; }
                 Instr::ShflXorV { src: args[1].clone(), delta: args[2].clone(), dst: dst(&rhs)? }
             }
+            "ld.param.member" => {
+                need(2)?;
+                Instr::LdParamMember { sym: args[0].clone(), offset: args[1].parse().unwrap_or(0), dst: dst(&rhs)? }
+            }
             "mov.b32" => { need(1)?; Instr::MovBits { dst: dst(&rhs)?, src: args[0].clone() } }
             "not.pred" => { need(1)?; Instr::NotPred { src: args[0].clone(), dst: dst(&rhs)? } }
             "or.pred" => { need(2)?; Instr::OrPred { a: args[0].clone(), b: args[1].clone(), p: dst(&rhs)? } }
@@ -477,6 +488,7 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
                 }
                 Instr::ShflXor { src: args[0].clone(), delta, dst: dst(&rhs)? }
             }
+            "mul.hi.u32" => { need(2)?; Instr::MulHiU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "min.f32" => { need(2)?; Instr::MinF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "max.f32" => { need(2)?; Instr::MaxF32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             "cvt.rni.s32.f32" => { need(1)?; Instr::CvtRniS32 { src: args[0].clone(), dst: dst(&rhs)? } }
@@ -587,6 +599,7 @@ fn ptx_ty(t: Ty) -> &'static str {
         Ty::U64 => "u64",
         Ty::F32 => "f32",
         Ty::U16 => "u16",
+        Ty::Bytes(_) => "b8",
     }
 }
 
@@ -647,7 +660,11 @@ pub fn to_ptx(p: &Program) -> String {
         if i > 0 {
             s.push_str(",");
         }
-        s.push_str(&format!("\n\t.param .{} {}", ptx_ty(*t), n));
+        match t {
+            // a by-value aggregate gets its own aligned byte block in the parameter space
+            Ty::Bytes(k) => s.push_str(&format!("\n\t.param .align 4 .b8 {}[{}]", n, k)),
+            _ => s.push_str(&format!("\n\t.param .{} {}", ptx_ty(*t), n)),
+        }
     }
     s.push_str("\n)\n{\n");
     // shared memory declarations live inside the entry body
@@ -690,6 +707,9 @@ pub fn to_ptx(p: &Program) -> String {
 
     // load params into their registers
     for (n, t) in &p.params {
+        if matches!(t, Ty::Bytes(_)) {
+            continue;
+        }
         let reg = r(n);
         s.push_str(&format!("\tld.param.{}\t{}, [{}];\n", ptx_ty(*t), reg, n));
     }
@@ -794,6 +814,13 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::CvtRoundF32 { mode, src, dst } => {
                 s.push_str(&format!("\tcvt.{mode}.f32.f32\t{}, {};\n", r(dst), r(src)))
             }
+            Instr::LdParamMember { sym, offset, dst } => {
+                if *offset == 0 {
+                    s.push_str(&format!("\tld.param.u32\t{}, [{}];\n", r(dst), sym))
+                } else {
+                    s.push_str(&format!("\tld.param.u32\t{}, [{}+{}];\n", r(dst), sym, offset))
+                }
+            }
             Instr::MovBits { dst, src } => s.push_str(&format!("\tmov.b32\t{}, {};\n", r(dst), r(src))),
             Instr::NotPred { src, dst } => s.push_str(&format!("\tnot.pred\t{}, {};\n", pr(dst), pr(src))),
             Instr::OrPred { a, b, p } => s.push_str(&format!("\tor.pred\t{}, {}, {};\n", pr(p), pr(a), pr(b))),
@@ -894,6 +921,9 @@ pub fn to_ptx(p: &Program) -> String {
             }
             Instr::AbsF32 { src, dst } => {
                 s.push_str(&format!("\tabs.f32\t{}, {};\n", r(dst), r(src)));
+            }
+            Instr::MulHiU32 { a, b, dst } => {
+                s.push_str(&format!("\tmul.hi.u32\t{}, {}, {};\n", r(dst), r(a), r(b)))
             }
             Instr::MinF32 { a, b, dst } => {
                 s.push_str(&format!("\tmin.f32\t{}, {}, {};\n", r(dst), r(a), r(b)))
@@ -1203,7 +1233,11 @@ pub fn to_otx(p: &Program) -> String {
     s.push_str(&format!(".arch {}\n", p.arch));
     s.push_str(&format!(".entry {}\n", p.entry));
     for (n, t) in &p.params {
-        s.push_str(&format!(".param {} {}\n", n, ptx_ty(*t)));
+        match t {
+            // a by-value aggregate occupies its own bytes in the parameter space
+            Ty::Bytes(k) => s.push_str(&format!(".param .align 4 .b8 {}[{}]\n", n, k)),
+            _ => s.push_str(&format!(".param {} {}\n", n, ptx_ty(*t))),
+        }
     }
     for sh in &p.shared {
         s.push_str(&format!(".shared {} {}\n", sh.name, sh.bytes));
@@ -1252,6 +1286,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::OrPred { a, b, p } => format!("or.pred {}, {} -> {}", a, b, p),
             Instr::NotPred { src, dst } => format!("not.pred {} -> {}", src, dst),
             Instr::MovBits { dst, src } => format!("mov.b32 {} <- {}", dst, src),
+            Instr::LdParamMember { sym, offset, dst } => format!("ld.param.member {}[{}] -> {}", sym, offset, dst),
             Instr::CvtRoundF32 { mode, src, dst } => format!("cvt.{mode}.f32.f32 {} -> {}", src, dst),
             Instr::SqrtF32 { src, dst } => format!("sqrt.rn.f32 {} -> {}", src, dst),
             Instr::Ex2F32 { src, dst } => format!("ex2.approx.f32 {} -> {}", src, dst),
@@ -1287,6 +1322,7 @@ pub fn to_otx(p: &Program) -> String {
             Instr::ShflXor { src, delta, dst } => format!("shfl.xor {}, {} -> {}", src, delta, dst),
             Instr::MaxF32 { a, b, dst } => format!("max.f32 {}, {} -> {}", a, b, dst),
             Instr::MinF32 { a, b, dst } => format!("min.f32 {}, {} -> {}", a, b, dst),
+            Instr::MulHiU32 { a, b, dst } => format!("mul.hi.u32 {}, {} -> {}", a, b, dst),
             Instr::CvtRniS32 { src, dst } => format!("cvt.rni.s32.f32 {} -> {}", src, dst),
             Instr::SetF32 { dst, bits } => format!("setf {} -> {}", f32::from_bits(*bits), dst),
             Instr::DivF32 { a, b, dst } => format!("div.f32 {}, {} -> {}", a, b, dst),

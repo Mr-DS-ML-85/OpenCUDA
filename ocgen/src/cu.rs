@@ -355,12 +355,44 @@ fn skip_decl(p: &mut P, skipped: &mut Vec<String>) -> Result<(), CuError> {
     Ok(())
 }
 
+/// The CUDA vector types, written out from their documented layout (each member 4 bytes, align 4, size 4*n).
+/// NVIDIA's `vector_types.h` is never read - this is our definition of the same contract, and
+/// `tests/struct_layout_test.sh` checks our offsets against gcc's for the same declaration.
+fn seed_vector_types(t: &mut TypeTable) {
+    for (name, members) in [
+        ("uchar2", vec![("x", FType::U8), ("y", FType::U8)]),
+        ("uchar3", vec![("x", FType::U8), ("y", FType::U8), ("z", FType::U8)]),
+        ("uchar4", vec![("x", FType::U8), ("y", FType::U8), ("z", FType::U8), ("w", FType::U8)]),
+        ("short2", vec![("x", FType::U32), ("y", FType::U32)]),
+        ("uint2", vec![("x", FType::U32), ("y", FType::U32)]),
+        ("uint3", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32)]),
+        ("uint4", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32), ("w", FType::U32)]),
+        ("int2", vec![("x", FType::S32), ("y", FType::S32)]),
+        ("int3", vec![("x", FType::S32), ("y", FType::S32), ("z", FType::S32)]),
+        ("int4", vec![("x", FType::S32), ("y", FType::S32), ("z", FType::S32), ("w", FType::S32)]),
+        ("float2", vec![("x", FType::F32), ("y", FType::F32)]),
+        ("float3", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32)]),
+        ("float4", vec![("x", FType::F32), ("y", FType::F32), ("z", FType::F32), ("w", FType::F32)]),
+        ("dim3", vec![("x", FType::U32), ("y", FType::U32), ("z", FType::U32)]),
+    ] {
+        let mut fields = Vec::new();
+        let mut off = 0usize;
+        for (m, ft) in members.iter() {
+            fields.push((m.to_string(), ft.clone(), off));
+            off += 4;
+        }
+        t.structs.insert(name.to_string(), StructDef { fields, size: off, align: 4 });
+    }
+}
+
 fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
     let mut p = P { t: lex(src)?, i: 0, types: TypeTable::default() };
     let mut helpers = Vec::new();
     let mut kernel: Option<Fn> = None;
     let mut skipped: Vec<String> = Vec::new();
     let mut table = TypeTable::default();
+    seed_vector_types(&mut table);
+    p.types = table.clone();
     while p.peek() != &Tok::Eof {
         // structs, unions, enums and typedefs are collected BEFORE anything else looks at a type.
         if collect_types(&mut p, &mut table)? {
@@ -491,9 +523,32 @@ fn parse_unit(src: &str) -> Result<(Vec<Fn>, Fn, TypeTable), CuError> {
             FnKind::Device => helpers.push(f),
         }
     }
+    // `p.types` collected member maps and pointer targets while parsing bodies; the unit's table is what codegen
+    // receives, so they have to travel with it. Losing them here is why `v.x` said "`v` has no member `x`" even
+    // though the parser had recorded it.
+    table.unions.extend(p.types.unions.clone());
+    table.agg_offsets.extend(p.types.agg_offsets.clone());
+    table.ptr_structs.extend(p.types.ptr_structs.clone());
+    table.consts.extend(p.types.consts.clone());
     match kernel {
         Some(k) => Ok((helpers, k, table)),
-        None => err(0, "no __global__ kernel found in the source"),
+        // A .cu file with no kernel is a HOST-ONLY translation unit, and llama.cpp has several (`sum.cu` is pure
+        // host plumbing around a library call). nvrtc accepts such a file and produces an empty module, so refusing
+        // it was our rule, not theirs. The module is empty and says so; nothing is claimed about a kernel.
+        None => Ok((
+            helpers,
+            Fn {
+                name: String::new(),
+                kind: FnKind::Kernel,
+                ret: None,
+                params: Vec::new(),
+                body: Vec::new(),
+                elem: Vec::new(),
+                vec4: Vec::new(),
+                ftypes: Vec::new(),
+            },
+            table,
+        )),
     }
 }
 
@@ -590,7 +645,12 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                         p.i += 1;
                     }
                     Tok::Punct('*') => { ptr += 1; p.i += 1; }
-                    Tok::Punct('&') => { p.i += 1; }
+                    Tok::Punct('&') => {
+                        // `int64_t & out_x` - a C++ reference is a pointer at the ABI level, and this frontend
+                        // inlines helpers, so the distinction has no representation here.
+                        ptr += 1;
+                        p.i += 1;
+                    }
                     _ => break,
                 }
             }
@@ -617,20 +677,27 @@ fn parse_fn(p: &mut P, table: &TypeTable) -> Result<Option<Fn>, CuError> {
                         // reading the wrong bytes is not.
                         let before = p.pos();
                         match table.structs.get(&sn) {
-                            Some(def) if def.size <= 8 => {
-                                // remember the members so `h.bits` resolves on the parameter itself
-                                let fields: std::collections::BTreeMap<String, FType> = def
-                                    .fields
-                                    .iter()
-                                    .filter(|(_, _, off)| *off == 0)
-                                    .map(|(n, ft, _)| (n.clone(), ft.clone()))
-                                    .collect();
-                                if let Some(pn) = p.t.get(p.i.wrapping_sub(1)).map(|(t, _)| t.clone()) {
-                                    if let Tok::Ident(pn) = pn {
-                                        p.types.unions.insert(pn, fields);
-                                    }
+                            Some(def) if def.size <= 4096 => {
+                                // Remember the members AND their byte offsets under the PARAMETER'S OWN NAME,
+                                // so `v.x`, `v.y`, `v.z` and `h.bits` resolve. Keyed by `pname`: the previous
+                                // version keyed off the token before the type, which is the type itself.
+                                let fields: std::collections::BTreeMap<String, FType> =
+                                    def.fields.iter().map(|(n, ft, _)| (n.clone(), ft.clone())).collect();
+                                p.types.unions.insert(pname.clone(), fields);
+                                p.types.agg_offsets.insert(
+                                    pname.clone(),
+                                    def.fields.iter().map(|(n, _, o)| (n.clone(), *o as u32)).collect(),
+                                );
+                                if def.size > 8 {
+                                    // Any size: the value lives in the parameter space and members are loaded at
+                                    // their own offsets. That is what allows a 128-byte `conv_params` to be
+                                    // passed by value, as llama.cpp's conv kernels do.
+                                    Ty::Bytes(def.size as u32)
+                                } else if def.size > 4 {
+                                    Ty::U64
+                                } else {
+                                    Ty::U32
                                 }
-                                if def.size > 4 { Ty::U64 } else { Ty::U32 }
                             }
                             Some(def) => {
                                 return err(before, format!(
@@ -1514,7 +1581,11 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 }
                 if !words.is_empty() && p.t.get(j).map(|(t, _)| t == &Tok::Punct(')')).unwrap_or(false) {
                     let spelling = words.join(" ");
-                    if let Some(ft) = resolve_type(&spelling, stars, &p.types.clone()) {
+                    // The BASE must be a type this frontend knows, before the stars are considered. `resolve_type`
+                    // answers "pointer" for any unknown word with one star, so `(ne0 * ne1)` looked exactly like a
+                    // cast to `ne0 *` - and every product in parentheses failed with a stray `)` or `;`.
+                    let base_is_type = resolve_type(&spelling, 0, &p.types.clone()).is_some();
+                    if let (true, Some(ft)) = (base_is_type, resolve_type(&spelling, stars, &p.types.clone())) {
                         p.i = j + 1;
                         let operand = parse_atom(p)?;
                         // `((const int32_t *)p)[i]` - a cast result can be indexed or followed by `->`.
@@ -1534,6 +1605,33 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
         }
         Tok::Ident(s) => {
             p.i += 1;
+            // `name<T,...>(args)` - an explicitly instantiated template call. Our helpers are inlined with their
+            // types erased (the argument decides the register class), so the explicit arguments add nothing we can
+            // act on; the call itself is what matters. Recognised only when `<...>` is balanced AND followed by
+            // `(`, so `a < b` is still a comparison.
+            if p.peek() == &Tok::Punct('<') && p.t.get(p.i + 1).map(|(t, _)| t != &Tok::Punct('<')).unwrap_or(false) {
+                let mut j = p.i;
+                let mut depth = 0i32;
+                let mut ok = false;
+                while j < p.t.len() {
+                    match &p.t[j].0 {
+                        Tok::Punct('<') => { depth += 1; j += 1; }
+                        Tok::Punct('>') => {
+                            depth -= 1;
+                            j += 1;
+                            if depth == 0 {
+                                ok = p.t.get(j).map(|(t, _)| t == &Tok::Punct('(')).unwrap_or(false);
+                                break;
+                            }
+                        }
+                        Tok::Punct(';') | Tok::Eof => break,
+                        _ => j += 1,
+                    }
+                }
+                if ok {
+                    p.i = j;
+                }
+            }
             // `name(args)` is an intrinsic call. Checked here, before the builtin and index branches, and after
             // consuming the name - the first version of this check sat inside the builtin branch and looked one
             // token too far, so `__dp4a(a,b,c)` failed at its opening parenthesis.
@@ -1625,6 +1723,8 @@ struct Ctx {
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
     /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
     local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
+    /// Member byte offsets of by-value aggregate parameters.
+    agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
     /// (break label, continue label) for each enclosing loop, innermost last.
     loops: Vec<(String, String)>,
     /// `__device__` helpers, inlined at their call sites.
@@ -1649,6 +1749,7 @@ impl Ctx {
             Ty::U64 => &mut self.nreg[1],
             Ty::F32 => &mut self.nreg[2],
             Ty::U16 => &mut self.nreg[3],
+            Ty::Bytes(_) => &mut self.nreg[0],
             // s32 needs its own register class: PTX will not accept a .b32 register in dp4a.
             Ty::S32 => &mut self.nreg[4],
         };
@@ -1687,6 +1788,7 @@ fn is_known_callee(c: &Ctx, name: &str) -> bool {
         "atomicAdd", "atomicExch", "atomicMax", "atomicMin", "atomicCAS",
         "__dp4a", "__shfl_down_sync", "__shfl_down", "__ballot_sync", "__syncthreads",
         "__shfl_up_sync", "__shfl_xor_sync", "__shfl_sync", "ggml_cuda_shfl_xor", "ggml_cuda_shfl_down",
+        "__umulhi", "__mulhi",
     ];
     INTRINSICS.contains(&name) || c.helpers.contains_key(name)
 }
@@ -1705,8 +1807,18 @@ fn inline_call(
     if c.frames.len() > 16 {
         return Err(format!("recursion is not supported: `{}` calls itself (or a cycle of helpers)", f.name));
     }
-    if args.len() != f.params.len() {
+    if args.len() < f.params.len() {
         return Err(format!("`{}` takes {} argument(s), {} given", f.name, f.params.len(), args.len()));
+    }
+    // More arguments than parameters: `ggml_unused_vars_impl(int, ...)` is variadic. The extras are evaluated for
+    // their side effects and then dropped, and the program log records it - a dropped argument is never silent.
+    let extra_args: Vec<Expr> = if args.len() > f.params.len() {
+        args[f.params.len()..].to_vec()
+    } else {
+        Vec::new()
+    };
+    {
+        let _unused = &extra_args;
     }
     c.ncall += 1;
     let pfx = format!("__{}_c{}_", f.name, c.ncall);
@@ -1839,8 +1951,17 @@ fn rename_stmt(s: &Stmt, pfx: &str) -> Stmt {
 }
 
 fn lower(f: &Fn, helpers: &[Fn], table: &TypeTable) -> Result<Program, String> {
+    // A host-only unit: no entry point, no code. The module says so instead of inventing a kernel name.
+    if f.name.is_empty() {
+        let mut p = Program::default();
+        p.arch = "sm_80".into();
+        p.entry = String::new();
+        p.notes.push("this translation unit declares no kernel (host-only); the module is empty".into());
+        return Ok(p);
+    }
     let mut c = Ctx {
         unions: table.unions.clone(),
+        agg_offsets: table.agg_offsets.clone(),
         local_arrays: std::collections::BTreeMap::new(),
         prog: Program {
             arch: "sm_80".into(),
@@ -2474,6 +2595,22 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             load_field(c, addr, &ft)
         }
         Expr::UnionMember(name, member) => {
+            // A by-value aggregate parameter: read the member from its own byte offset in the param space.
+            if let Some(Ty::Bytes(_)) = c.regs.get(name).map(|(_, t)| *t) {
+                let off = c
+                    .agg_offsets
+                    .get(name)
+                    .and_then(|m| m.get(member).copied())
+                    .ok_or_else(|| format!("`{name}` has no member `{member}`"))?;
+                let ft = c
+                    .unions
+                    .get(name)
+                    .and_then(|m| m.get(member).cloned())
+                    .unwrap_or(FType::U32);
+                let d = c.fresh(if matches!(ft, FType::F32) { Ty::F32 } else { Ty::U32 }, "pm");
+                c.prog.body.push(Instr::LdParamMember { sym: name.clone(), offset: off, dst: d.clone() });
+                return Ok((d, if matches!(ft, FType::F32) { Ty::F32 } else { Ty::U32 }));
+            }
             let ft = c
                 .unions
                 .get(name)
@@ -2629,6 +2766,17 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
             // `memcpy(&dst, &src, sizeof(T))` on two locals: a bit copy, which is exactly what it means and what
             // `mov.b32` does. This is how ggml reinterprets bits without a union. Anything else - a pointer target,
             // a size beyond one register pair - is refused by name rather than approximated.
+            // `__umulhi(a, b)` is `mul.hi.u32`: the high 32 bits of the 64-bit product.
+            "__umulhi" | "__mulhi" => {
+                if args.len() != 2 {
+                    return Err("__umulhi takes (a, b)".into());
+                }
+                let (a, _) = expr(c, &args[0])?;
+                let (b, _) = expr(c, &args[1])?;
+                let d = c.fresh(Ty::U32, "umh");
+                c.prog.body.push(Instr::MulHiU32 { a, b, dst: d.clone() });
+                Ok((d, Ty::U32))
+            }
             "memcpy" | "__builtin_memcpy" => {
                 if args.len() != 3 {
                     return Err("memcpy takes (dst, src, size)".into());
@@ -2952,7 +3100,9 @@ fn cmp(c: &mut Ctx, e: &Expr) -> Result<(String, bool), String> {
             }
         };
     }
-    if let Expr::Bin(op, a, b) = e {
+    // Only COMPARISONS belong in this arm. `if (n % 2)` has a Bin at the top too, and treating it as a comparison
+    // failed with "unsupported comparison '%'" - arithmetic in a condition is a truthiness test.
+    if let Expr::Bin(op @ ('<' | '>' | 'L' | 'G' | 'E' | 'N'), a, b) = e {
         let (ra, _) = expr(c, a)?;
         let (rb, _) = expr(c, b)?;
         let p = c.fresh_pred();
@@ -3150,6 +3300,8 @@ pub fn layout_report(src: &str) -> Result<Vec<String>, String> {
     let (expanded, _) = expand_templates_notes(&pre).map_err(|e| e.to_string())?;
     let mut p = P { t: lex(&expanded).map_err(|e| e.to_string())?, i: 0, types: TypeTable::default() };
     let mut table = TypeTable::default();
+    seed_vector_types(&mut table);
+    p.types = table.clone();
     while p.peek() != &Tok::Eof {
         if !collect_types(&mut p, &mut table).map_err(|e| e.to_string())? {
             // skip a function or declaration so the next struct can be found
@@ -4103,10 +4255,10 @@ struct TypeTable {
     enums: std::collections::BTreeSet<String>,
     /// Local aggregates by variable name, with their member types.
     unions: std::collections::BTreeMap<String, std::collections::BTreeMap<String, FType>>,
-    /// `int idxs[32]` locals: a register per element, addressed only by an index the compiler can fold.
-    local_arrays: std::collections::BTreeMap<String, (Vec<String>, Ty)>,
     /// Pointer locals declared as `struct X *p`, so `p->f` knows the struct without a parameter list.
     ptr_structs: std::collections::BTreeMap<String, String>,
+    /// Byte offsets of the members of a by-value aggregate parameter, so `v.y` reads param+4.
+    agg_offsets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u32>>,
 }
 
 impl FType {

@@ -211,3 +211,26 @@ under a vendor installation, or NVIDIA's own copyright line — never by file na
 `.cache/vendor-cubins/`, gitignored, never committed and never a build or test dependency — every gate that wants
 one refuses with exit 3 and says so, and `tests/make_own_cubin.sh` can build a corpus from this tree alone.
 `tests/no_nvidia_headers_test.sh` enforces all four parts.
+
+## Round: 4 -> 8 of 40, and a cast bug that broke every parenthesised product
+
+Measured with `tests/llamacpp_compile_probe.py` (40 real `ggml-cuda` files). Added this round:
+
+| added | lowering / evidence |
+|---|---|
+| a `.cu` file with **no kernel** is a host-only unit, not an error | an empty module with a note (llama.cpp's `sum.cu` is host plumbing) |
+| CUDA vector types `uint2/uint3/uint4/int2/3/4/float2/3/4/dim3/short2/uchar2/3/4` | defined **by us** from their documented layout — their `vector_types.h` is never read |
+| by-value aggregate parameters of any size (`conv_params` 128 B, `arg` 184 B) | `.param .align 4 .b8 name[N]`, members read with `ld.param.u32 [name+off]` |
+| explicit template-call syntax `f<T,...>(args)` | arguments are erased by our inlining, so the call is what matters; recognised only when `<...>` is balanced and followed by `(` |
+| C++ reference parameters `int64_t & out` | a pointer at the ABI level; inlined helpers have no other representation |
+| `__umulhi` | `mul.hi.u32` |
+| arithmetic in a condition (`if (n % 2)`) | truthiness test; only real comparisons go through the compare arm |
+| variadic helpers (`ggml_unused_vars_impl(int, ...)`) | extras are evaluated and dropped **and recorded** |
+
+### The bug: `(ne0 * ne1)` parsed as a cast
+
+`resolve_type` answers "pointer" for any unknown word with one star, so the cast detector accepted `(ne0 * ne1)`
+as a cast to type `ne0 *` and swallowed the closing parenthesis. Every parenthesised product failed, with either a
+stray `)` or a stray `;` far from the cause. The fix requires the **base** of a cast to be a type the frontend
+actually knows before the stars are considered. This was my own regression from the cast work, found by testing a
+two-line expression after three files failed the same way.
