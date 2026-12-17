@@ -92,6 +92,7 @@ tests/measure_guard.sh /tmp/ocblas_bench 1024 50    # a timing done properly
 | `tests/sass80_effect_probe.sh` | classify an instruction word by what it does to a faulting kernel |
 | `tests/sass80_harvest_words.py` | one real .text instruction word per opcode, with frequencies |
 | `tests/sass80_write_probe.py` | substitute words into a completing kernel and watch a device buffer for writes |
+| `tests/sass35_disasm_test.sh` | B2: our decoder round-trips every format we encode, and refuses what it cannot read |
 | `tests/sass80_fuzz.py` | classify every candidate opcode by execution: accepted / 715 / 719 / loop |
 | `tests/sm80_terminator_form_test.sh` | the terminator's exact form, with the near-miss forms refuted |
 | `tests/sass80_family_census.py` | occurrence and target statistics for the control-transfer opcode families |

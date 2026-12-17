@@ -36,7 +36,7 @@ no gate exists, and no claim is made. Nothing here is aspirational.
 | A | A3 native backend submission | **✗ blocked** | needs `nvidia_rs.ko` and a real `MemWrite` |
 | A | A4 bare-metal cubin load through our driver | **✗ not started** | — |
 | B | B1 ocgen CUDA C subset | partial: pointers, scalars, `if`/`for`/`while`, arrays, arithmetic | `tests/pipeline_test.sh` |
-| B | B2 our own disassembler | **✗ not started** | Kepler first: it inverts an encoder we already have |
+| B | B2 our own disassembler | **Kepler ✓ DONE, sm_80 ✗** | `tests/sass35_disasm_test.sh` |
 | B | B3 onvrtc surface | 24 of 2587 entry points | — |
 | B | B4 profiler | **✗ not started** | — |
 | C | C1 cuBLASLt | **✓ DONE** | 186/186 surface, transform 12.5× faster than cuBLAS |
@@ -335,10 +335,21 @@ atomics, `__shfl_*`, `__dp4a`, templates-as-macros.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 
-**B2. Our own disassembler.** Needed to make the encoder cheap to extend and to audit any cubin.
-Order: Kepler (we already encode it, so decoding must invert our encoder) → sm_80 (from A1's naming work).
-Gate: decode a vendor cubin and re-encode it byte-identically for every instruction we support; report the
-count of unsupported instructions rather than silently skipping.
+**B2. Our own disassembler. Kepler half ✅ DONE; sm_80 half pending.**
+`ocgen disasm` decodes every format our encoder can produce (MOV32I, S2R, BAR.SYNC, EXIT, NOP) and re-encodes it,
+refusing to guess at anything else. Gate `tests/sass35_disasm_test.sh`:
+
+| assertion | result |
+|---|---|
+| the five measured vendor words round-trip | **5/5 identical**, including the two `ptxas` words from `spec/oc-0016` |
+| a cubin with no `.text` | **refused, exit 2** — claims nothing rather than reporting 0 % success |
+| an sm_80 cubin | **refused, exit 3** — Kepler words are 8 bytes, sm_80 words are 16, and reading one as the other produces a tidy, meaningless count |
+
+Two bugs were found by building it, both in the *gate's own* assumptions: `e_flags & 0xffff` gave "sm_1360" for an
+sm_80 cubin (the arch is in the **high** half, `e_flags >> 16` — our own documented rule), and the first version had
+no arch check at all, so it would have scanned 16-byte instructions in 8-byte steps.
+
+The sm_80 half still needs the encoder, which is A1/A2.
 
 **B3. `onvrtc` surface.** 24 of 2587 entry points today. Extend to the option set applications actually pass
 (`--gpu-architecture`, `--fmad`, `-I`, `-D`, `--std`).

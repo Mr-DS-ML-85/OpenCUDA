@@ -126,6 +126,99 @@ pub const EXIT: Word = 0x1800_0000_001c_003c;
 /// `NOP` — no operands; used for scheduling slots.
 pub const NOP: Word = 0x8580_0000_001c_3c02;
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decoder: the inverse of the encoders above.
+//
+// B2 of the roadmap asks for a disassembler whose gate is "decode a vendor cubin and re-encode it byte-identically
+// for every instruction we support; report the count of unsupported instructions rather than silently skipping".
+// Skipping quietly is the failure mode this exists to avoid: an instruction we cannot decode is a hole in the
+// encoder, and a hole that nobody counts is a hole that ships.
+//
+// Only formats that have a proven encoder and decoder are admitted. The set is small on purpose.
+
+/// One decoded instruction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Insn {
+    /// `MOV32I Rd, imm`
+    Mov32i { dst: u8, imm: u32 },
+    /// `S2R Rd, sr`
+    S2r { dst: u8, sr: u32 },
+    /// `BAR.SYNC id`
+    BarSync { id: u8 },
+    /// `EXIT`
+    Exit,
+    /// `NOP`
+    Nop,
+}
+
+/// Decode one 64-bit Kepler instruction, or `None` if this encoder has no proven format for it.
+pub fn decode(word: Word) -> Option<Insn> {
+    if word == EXIT {
+        return Some(Insn::Exit);
+    }
+    if word == NOP {
+        return Some(Insn::Nop);
+    }
+    if let Some((dst, imm)) = decode_mov32i(word) {
+        return Some(Insn::Mov32i { dst, imm });
+    }
+    if let Some((dst, sr)) = decode_s2r(word) {
+        return Some(Insn::S2r { dst, sr });
+    }
+    if let Some(id) = decode_bar_sync(word) {
+        return Some(Insn::BarSync { id });
+    }
+    None
+}
+
+/// Re-encode a decoded instruction. The round trip is the gate: `decode` then `encode` must reproduce the word
+/// byte for byte, which is what catches a decoder that accepts a superset of what the encoder can produce.
+pub fn encode(insn: &Insn) -> Word {
+    match *insn {
+        Insn::Mov32i { dst, imm } => mov32i(dst, imm),
+        Insn::S2r { dst, sr } => s2r(dst, sr),
+        Insn::BarSync { id } => bar_sync(id),
+        Insn::Exit => EXIT,
+        Insn::Nop => NOP,
+    }
+}
+
+/// What a scan of a code section found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Scan {
+    pub total: usize,
+    pub decoded: usize,
+    pub unknown: usize,
+    /// Instructions that decoded but did not re-encode to the same word: a decoder bug, and never silent.
+    pub mismatched: usize,
+}
+
+impl Scan {
+    pub fn note(&mut self, word: Word) {
+        self.total += 1;
+        match decode(word) {
+            Some(i) => {
+                self.decoded += 1;
+                if encode(&i) != word {
+                    self.mismatched += 1;
+                }
+            }
+            None => self.unknown += 1,
+        }
+    }
+    /// Scan a byte slice as little-endian 64-bit instructions, ignoring a trailing partial word.
+    pub fn of_bytes(bytes: &[u8]) -> Scan {
+        let mut s = Scan::default();
+        for c in bytes.chunks_exact(8) {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(c);
+            s.note(Word::from_le_bytes(w));
+        }
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +327,50 @@ mod tests {
         // MOV R1, c[0x0][0x44] and EXIT are not MOV32I and must not be misread.
         assert_eq!(decode_mov32i(0x64c0_3c00_089c_0006), None);
         assert_eq!(decode_mov32i(0x1800_0000_001c_003c), None);
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    /// The gate in miniature: every format we can encode must survive decode -> encode unchanged, across a spread
+    /// of operands rather than one example each.
+    #[test]
+    fn round_trip_every_supported_format() {
+        let mut n = 0;
+        for dst in [0u8, 1, 7, 15, 31, 63, 100, 200, 255] {
+            for imm in [0u32, 1, 4, 0x3f80_0000, 0xffff_ffff, 0x8000_0000] {
+                let w = mov32i(dst, imm);
+                let d = decode(w).expect("mov32i must decode");
+                assert_eq!(encode(&d), w, "mov32i({dst}, {imm:#x}) did not round-trip");
+                n += 1;
+            }
+            for sr in [SR_TID_X as u32, SR_CTAID_X as u32, 0, 1, 0x1ff] {
+                let w = s2r(dst, sr);
+                assert_eq!(encode(&decode(w).expect("s2r must decode")), w);
+                n += 1;
+            }
+            for id in 0u8..16 {
+                let w = bar_sync(id);
+                assert_eq!(encode(&decode(w).expect("bar.sync must decode")), w);
+                n += 1;
+            }
+        }
+        for w in [EXIT, NOP] {
+            assert_eq!(encode(&decode(w).expect("constant must decode")), w);
+            n += 1;
+        }
+        assert!(n > 100, "the round trip should cover more than a token few operands");
+    }
+
+    /// A word the encoder cannot produce must not be claimed by the decoder.
+    #[test]
+    fn unknown_words_are_counted_not_guessed() {
+        let mut s = Scan::default();
+        s.note(0xdead_beef_dead_beef);
+        assert_eq!((s.total, s.decoded, s.unknown, s.mismatched), (1, 0, 0 + 1, 0));
+        let claim = Scan::of_bytes(&EXIT.to_le_bytes());
+        assert_eq!((claim.total, claim.decoded, claim.unknown, claim.mismatched), (1, 1, 0, 0));
     }
 }
