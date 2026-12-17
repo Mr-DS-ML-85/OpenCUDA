@@ -488,3 +488,12 @@ class of wrongness this project treats as worse than a refusal.
 | `upscale.cu` | a **capturing** lambda (`auto load = [=](int x, int y) -> float { ... };`) | a closure needs an object to hold the captures, which this subset has none of. Non-capturing lambdas are supported and become ordinary helpers |
 
 Two of the six are the same missing feature: **class-template instantiation**. That is the next real step, not a parser tweak.
+
+### Correction to Round 6 (kept, not overwritten - R9)
+
+The first line of the table says a type parameter used as a qualifier is left alone. That is now true in **both**
+substitution sites: the placeholder rewrite in `pp_replace_word` (used for a template's own body) had the same bug as
+the whole-file pass, and it was the one that produced `float::unpack_indices` in `conv2d.cu`. With both fixed the
+qualifier survives as `Layout::unpack_indices`, which is the *right* next problem: the qualifier is a template
+parameter, so it cannot be matched to a struct until the launch site binds it. `conv2d.cu` and `conv2d-dw.cu` stay
+refused for that reason, and the count is unchanged at 203 of 209.

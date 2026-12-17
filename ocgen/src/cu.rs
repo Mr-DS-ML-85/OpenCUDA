@@ -7083,7 +7083,11 @@ fn pp_replace_word(text: &str, word: &str, with: &str) -> String {
                 i += 1;
             }
             let w: String = b[s..i].iter().collect();
-            out.push_str(if w == word { with } else { &w });
+            // A type parameter used as a QUALIFIER (`Layout::unpack_indices`) is not a value type: writing the
+            // placeholder there produced `float::unpack_indices`, which is not C++ and named an intrinsic that does
+            // not exist. Left alone, the token pass rewrites the call to the hoisted helper `Layout_unpack_indices`.
+            let is_qualifier = b.get(i) == Some(&':') && b.get(i + 1) == Some(&':');
+            out.push_str(if w == word && !is_qualifier { with } else { &w });
         } else {
             out.push(b[i]);
             i += 1;
