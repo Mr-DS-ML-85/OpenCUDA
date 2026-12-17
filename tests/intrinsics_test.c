@@ -496,6 +496,95 @@ int main(void) {
         free(A);
     }
 
+    /* ---------------- language: else, break, continue, do/while, shifts, bitwise, compound, ballot ---------------- */
+    printf("  language: else / break / continue / do-while / shifts / bitwise / compound / ballot\n");
+    {
+        const char *selse = "__global__ void le(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                            "  if (n[i] % 2 == 0) { n[i] = 1; } else { n[i] = 2; }\n}\n";
+        const char *sbrk = "__global__ void lb(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  for (int j = 0; j < 8; j++) { if (j > n[i]) { break; } n[i] = n[i] + 1; }\n}\n";
+        const char *scon = "__global__ void lc(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  for (int j = 0; j < 8; j++) { if (j == 2) { continue; } n[i] = n[i] + 1; }\n}\n";
+        const char *sdow = "__global__ void ld(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  do { n[i] = n[i] + 1; } while (n[i] < 5);\n}\n";
+        const char *sbit = "__global__ void lx(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  int v = n[i];\n  int a = v << 2;\n  int b = v >> 1;\n  int c = (a ^ b) & 255;\n"
+                           "  n[i] = (c | 3);\n}\n";
+        const char *scmp = "__global__ void lk(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  n[i] += 5;\n  n[i] *= 2;\n  n[i] -= 1;\n}\n";
+        const char *sbal = "__global__ void lv(int *n) {\n  int i = threadIdx.x + blockIdx.x * blockDim.x;\n"
+                           "  int pred = i % 64;\n  n[i] = __ballot_sync(4294967295u, pred < 16);\n}\n";
+        int *A = malloc(N * sizeof(int)), *ref = malloc(N * sizeof(int));
+        oc_devptr dA;
+        ck("language buffer", oc_alloc(&dA, N * 4) == 0);
+        void *args[] = { &dA };
+
+        for (int i = 0; i < N; i++) { A[i] = i; ref[i] = (i % 2 == 0) ? 1 : 2; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(selse, "le", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      else: %d wrong\n", w); ck("if/else takes the right branch", w == 0);
+        } else fails++;
+
+        for (int i = 0; i < N; i++) { A[i] = i % 5; int v = A[i]; for (int j = 0; j < 8; j++) { if (j > v) break; v++; } ref[i] = v; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(sbrk, "lb", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      break: %d wrong\n", w); ck("break leaves the loop at the right iteration", w == 0);
+        } else fails++;
+
+        for (int i = 0; i < N; i++) { A[i] = i % 3; int v = A[i]; for (int j = 0; j < 8; j++) { if (j == 2) continue; v++; } ref[i] = v; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(scon, "lc", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      continue: %d wrong (it must still run the loop step)\n", w);
+            ck("continue skips one iteration but not the step", w == 0);
+        } else fails++;
+
+        for (int i = 0; i < N; i++) { A[i] = i % 9; int v = A[i]; do { v++; } while (v < 5); ref[i] = v; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(sdow, "ld", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      do/while: %d wrong\n", w); ck("do/while runs the body before testing", w == 0);
+        } else fails++;
+
+        for (int i = 0; i < N; i++) { A[i] = i; int v = A[i]; int c = ((v << 2) ^ (v >> 1)) & 255; ref[i] = c | 3; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(sbit, "lx", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      shifts/bitwise: %d wrong\n", w); ck("shifts, xor, and, or match the CPU", w == 0);
+        } else fails++;
+
+        for (int i = 0; i < N; i++) { A[i] = i; ref[i] = ((i + 5) * 2) - 1; }
+        oc_h2d(dA, A, N * 4);
+        if (launch(scmp, "lk", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            int w = 0; for (int i = 0; i < N; i++) if (A[i] != ref[i]) w++;
+            printf("      compound assignment: %d wrong\n", w); ck("+=, *= and -= lower to the right arithmetic", w == 0);
+        } else fails++;
+
+        oc_h2d(dA, A, N * 4);
+        if (launch(sbal, "lv", args, 4, 64) == 0) {
+            oc_d2h(A, dA, N * 4);
+            /* A ballot is PER WARP. With pred = (i % 64) < 16, lanes 0-15 of each warp are true and the rest are
+             * not, so warp 0 sees 0x0000FFFF and warp 1 (lanes 32-63) sees 0. The first version of this reference
+             * expected 0xFFFF everywhere and reported 128 of 256 wrong for a kernel that was right. */
+            int w = 0;
+            for (int i = 0; i < N; i++) {
+                int expect = ((i % 64) < 32) ? 0x0000FFFF : 0;
+                if (A[i] != (unsigned)expect) w++;
+            }
+            printf("      ballot: %d of %d lanes disagree with the per-warp mask\n", w, N);
+            ck("__ballot_sync builds the predicate mask of each warp", w == 0);
+        } else fails++;
+        free(A); free(ref);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "FAILED" : "PASS", fails);
     return fails ? 1 : 0;
 }

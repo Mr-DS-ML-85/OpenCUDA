@@ -353,8 +353,13 @@ fmod via `cvt.rzi.f32.f32`, verified against negatives), the whole atomic family
 of parameters including `-DT=int` instantiations, and isolated `threadIdx.x` / `blockIdx.x` / `blockDim.x` through
 new `tid.x` / `ctaid.x` / `ntid.x` opcodes.
 
-**Still refused, so the module is not ticked:** `else`, `break`/`continue`, `do/while`, shifts `<< >>`, bitwise
-`& | ^`, compound assignment outside a for-step, `__ballot_sync`, `switch`/`struct`/`union`/`typedef`/`goto`.
+Now also done and verified on hardware (0 wrong against a CPU reference in each case): `else`, `break`, `continue`,
+`do/while`, shifts `<< >>`, bitwise `& | ^`, compound assignment `+= *= -=`, and `__ballot_sync`.
+
+**Still refused, so the module is not ticked**, ordered by a census of 305 real `ggml-cuda` sources
+(`tests/llamacpp_scope_census.py`): multiple functions (`static __device__` helpers, **1 250 uses in 96 files** — the
+structural gap), `half2` (438), `struct` (178), `switch` (118), `extern` (99), `typedef` (83), `union` (3).
+`goto` is refused and **never used**, so it costs nothing.
 Gate: `tests/pipeline_test.sh` compiles and runs a kernel using each added feature; output must equal a CPU
 reference exactly.
 

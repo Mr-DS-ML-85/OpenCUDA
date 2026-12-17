@@ -21,6 +21,11 @@ TRIVIAL = re.compile(r'^(\.gitignore|LICENSE|\.gitattributes)$')
 
 GROUPS = [
     ("Build and run the shipped libraries", [
+        ('tests/llamacpp_scope_census.py', 'counts what llama.cpp CUDA sources actually use, so the subset boundary is measured'),
+        ('tests/cu_subset_test.c', 'B1: 55 constructs - accepted ones checked against the PTX they must produce, refused ones against the message'),
+        ('tests/cu_subset_test.sh', 'B1 gate: builds libonvrtc and runs the subset conformance table'),
+        ('tests/intrinsics_test.c', 'B1 runtime: shared, vectors, atomics, shuffles, ballot, division and control flow vs a CPU reference'),
+        ('tests/intrinsics_test.sh', 'B1 runtime gate on hardware'),
         ('tests/build_ocblas.sh', 'Builds libocblas.so from .otx with ocgen only; prints "nvcc was never invoked"'),
         ('tests/build_q4k.sh', 'Builds the decode kernels (dp4a, exact float, q8_1, fp32 control) from .otx'),
         ('tests/build_ocudart.sh', 'Builds libocudart and checks no NVIDIA entry appears in ldd'),

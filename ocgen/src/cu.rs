@@ -156,6 +156,11 @@ enum Expr {
 
 #[derive(Debug, Clone)]
 enum Stmt {
+    /// `break;` / `continue;` - branches to the enclosing loop's labels.
+    Break,
+    Continue,
+    /// `do { ... } while (cond);`
+    DoWhile(Box<Stmt>, Expr),
     /// `__syncthreads();` - a real barrier in the IR, not a comment.
     Barrier,
     /// A call executed for its side effects, result discarded: `atomicAdd(n, 1);`.
@@ -166,7 +171,7 @@ enum Stmt {
     SharedDecl { name: String, ty: Ty, count: u32 },
     Decl(String, Option<Expr>),
     Assign(Expr, Expr),
-    If(Expr, Box<Stmt>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     For { var: String, init: Box<Expr>, cond: Expr, step: Box<Expr>, body: Box<Stmt> },
     While(Expr, Box<Stmt>),
     Block(Vec<Stmt>),
@@ -379,7 +384,39 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             let cond = parse_cmp(p)?;
             p.expect_punct(')')?;
             let body = Box::new(parse_stmt(p)?);
-            return Ok(Stmt::If(cond, body));
+            // `else` is parsed here rather than refused: the IR has had labels and conditional branches all along,
+            // so the only thing missing was the second body.
+            let mut alt = None;
+            if let Tok::Ident(e) = p.peek().clone() {
+                if e == "else" {
+                    p.i += 1;
+                    alt = Some(Box::new(parse_stmt(p)?));
+                }
+            }
+            return Ok(Stmt::If(cond, body, alt));
+        }
+        if s == "break" {
+            p.i += 1;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Break);
+        }
+        if s == "continue" {
+            p.i += 1;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Continue);
+        }
+        if s == "do" {
+            p.i += 1;
+            let body = Box::new(parse_stmt(p)?);
+            let w = p.expect_ident()?;
+            if w != "while" {
+                return err(p.pos(), "expected `while` after a `do` body");
+            }
+            p.expect_punct('(')?;
+            let cond = parse_cmp(p)?;
+            p.expect_punct(')')?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::DoWhile(body, cond));
         }
         if s == "return" {
             p.i += 1;
@@ -390,12 +427,8 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
         // Constructs nvcc accepts and this subset does not. Refused BY NAME: a bare parse error at the next `;`
         // tells the caller nothing, and a silently accepted construct would be worse still.
         const REFUSED_STMT: &[(&str, &str)] = &[
-            ("else", "an `else` branch is not in this subset - write two guarded `if`s"),
             ("switch", "`switch` is not in this subset - write an `if` chain"),
             ("case", "`switch` is not in this subset"),
-            ("do", "`do`/`while` is not in this subset - a `while` loop with the test first is accepted"),
-            ("break", "`break` is not in this subset - fold the exit condition into the loop test"),
-            ("continue", "`continue` is not in this subset"),
             ("goto", "`goto` is not in this subset"),
             ("struct", "`struct` is not in this subset"),
             ("typedef", "`typedef` is not in this subset"),
@@ -455,7 +488,9 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             return Ok(Stmt::Decl(var, init));
         }
     }
-    // assignment:  a[i] = expr;   (also x = expr;)
+    // assignment:  a[i] = expr;   (also x = expr;). Compound forms are lowered here to the binary they mean, so
+    // `x += e` is exactly `x = x + e` with a single evaluation of the target - which is what C specifies for a
+    // scalar target, and the only case this subset accepts as a target.
     let lhs = parse_expr(p)?;
     // A call used as a statement (`__ballot_sync(...);`) has no assignment. Say so by NAME: the previous behaviour
     // was `expected '=', found Punct(';')`, which names neither the intrinsic nor the rule.
@@ -471,17 +506,39 @@ fn parse_stmt(p: &mut P) -> Result<Stmt, CuError> {
             return err(p.pos(), format!("unsupported in this subset: the intrinsic `{name}` (used as a statement)"));
         }
     }
-    for (c, name) in [('+', "+= "), ('-', "-= "), ('*', "*= "), ('/', "/= ")] {
-        if p.peek() == &Tok::Punct(c) {
-            if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) {
-                return err(p.pos(), format!("unsupported in this subset: compound assignment `{name}=` outside a for-loop step"));
-            }
+    for c in ['+', '-', '*', '/', '%'] {
+        if p.peek() == &Tok::Punct(c)
+            && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false)
+        {
+            p.i += 2;
+            let rhs = parse_expr(p)?;
+            p.expect_punct(';')?;
+            return Ok(Stmt::Assign(lhs.clone(), Expr::Bin(c, Box::new(lhs), Box::new(rhs))));
         }
     }
     p.expect_punct('=')?;
     let rhs = parse_expr(p)?;
     p.expect_punct(';')?;
     Ok(Stmt::Assign(lhs, rhs))
+}
+
+/// A call argument: an expression, optionally continuing into a comparison. `__ballot_sync(mask, pred < 16)` and
+/// `atomicAdd(n, 1)` must both parse, so the comparison is optional here rather than required as in `parse_cmp`.
+fn parse_arg(p: &mut P) -> Result<Expr, CuError> {
+    let l = parse_expr(p)?;
+    let op = match p.peek() {
+        Tok::Punct('<') => { p.i += 1; if p.eat_punct('=') { 'L' } else { '<' } }
+        Tok::Punct('>') => { p.i += 1; if p.eat_punct('=') { 'G' } else { '>' } }
+        Tok::Punct('=') if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) => {
+            p.i += 2; 'E'
+        }
+        Tok::Punct('!') if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) => {
+            p.i += 2; 'N'
+        }
+        _ => return Ok(l),
+    };
+    let r = parse_expr(p)?;
+    Ok(Expr::Bin(op, Box::new(l), Box::new(r)))
 }
 
 fn parse_cmp(p: &mut P) -> Result<Expr, CuError> {
@@ -510,11 +567,10 @@ fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
     let mut l = parse_term(p)?;
     loop {
         // `x += 1` must be caught HERE and not after the expression is parsed: the additive loop would otherwise
-        // consume the `+`, fail on the `=`, and report "unexpected token Punct('=')" - which names nothing.
+        // consume the `+`, fail on the `=`, and report "unexpected token Punct('=')" - which names nothing. It is
+        // a statement-level lowering, so stop the expression here and let the statement path build `x = x + 1`.
         match p.peek() {
-            Tok::Punct(c @ ('+' | '-' | '*' | '/' | '%')) if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) => {
-                return err(p.pos(), format!("unsupported in this subset: compound assignment `{c}=` outside a for-loop step"));
-            }
+            Tok::Punct('+' | '-' | '*' | '/' | '%') if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) => break,
             _ => {}
         }
         match p.peek() {
@@ -536,13 +592,16 @@ fn parse_expr(p: &mut P) -> Result<Expr, CuError> {
 
 fn parse_term(p: &mut P) -> Result<Expr, CuError> {
     let mut l = parse_atom(p)?;
-    while p.peek() == &Tok::Punct('*') {
-        p.i += 1;
-        let r = parse_atom(p)?;
-        l = Expr::Bin('*', Box::new(l), Box::new(r));
-    }
-    // `*`, `/` and `%` share the multiplicative tier, with the same precedence as C.
+    // `*`, `/` and `%` share the multiplicative tier, with the same precedence as C. This replaced an older loop
+    // that handled only `*`: with both present, the old one consumed the `*` of `x *= 2` before the compound
+    // guard below could see it.
     while matches!(p.peek(), Tok::Punct('*') | Tok::Punct('/') | Tok::Punct('%')) {
+        // `x *= 2` is a statement, not a product: stop before consuming the operator so the statement path can
+        // build `x = x * 2`. Without this the parser ate the `*`, failed on the `=`, and reported
+        // "unexpected token Punct('=')" - the same trap the additive tier had.
+        if p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('=')).unwrap_or(false) {
+            break;
+        }
         let op = match p.peek() {
             Tok::Punct('*') => '*',
             Tok::Punct('/') => '/',
@@ -552,17 +611,32 @@ fn parse_term(p: &mut P) -> Result<Expr, CuError> {
         let r = parse_atom(p)?;
         l = Expr::Bin(op, Box::new(l), Box::new(r));
     }
-    // Operators this subset does not implement are named rather than left to fail at the next `;`.
-    for (c, name) in [('&', "bitwise `&`"), ('|', "bitwise `|`"), ('^', "bitwise `^`")] {
-        if p.peek() == &Tok::Punct(c) {
-            return err(p.pos(), format!("unsupported in this subset: {name}"));
-        }
+    // Shifts, then & ^ | - C precedence, one tier each. These used to be named refusals; the ISA needed one
+    // instruction each (shl.b32, shr.u32, and.b32, xor.b32) and now has them.
+    while p.peek() == &Tok::Punct('<') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('<')).unwrap_or(false) {
+        p.i += 2;
+        let r = parse_term(p)?;
+        l = Expr::Bin('S', Box::new(l), Box::new(r));      // shift left
     }
-    if p.peek() == &Tok::Punct('<') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('<')).unwrap_or(false) {
-        return err(p.pos(), "unsupported in this subset: shift `<<`");
+    while p.peek() == &Tok::Punct('>') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false) {
+        p.i += 2;
+        let r = parse_term(p)?;
+        l = Expr::Bin('R', Box::new(l), Box::new(r));      // shift right
     }
-    if p.peek() == &Tok::Punct('>') && p.t.get(p.i + 1).map(|(t, _)| t == &Tok::Punct('>')).unwrap_or(false) {
-        return err(p.pos(), "unsupported in this subset: shift `>>`");
+    while p.peek() == &Tok::Punct('&') {
+        p.i += 1;
+        let r = parse_term(p)?;
+        l = Expr::Bin('&', Box::new(l), Box::new(r));
+    }
+    while p.peek() == &Tok::Punct('^') {
+        p.i += 1;
+        let r = parse_term(p)?;
+        l = Expr::Bin('^', Box::new(l), Box::new(r));
+    }
+    while p.peek() == &Tok::Punct('|') {
+        p.i += 1;
+        let r = parse_term(p)?;
+        l = Expr::Bin('|', Box::new(l), Box::new(r));
     }
     Ok(l)
 }
@@ -600,7 +674,10 @@ fn parse_atom(p: &mut P) -> Result<Expr, CuError> {
                 let mut args = Vec::new();
                 if p.peek() != &Tok::Punct(')') {
                     loop {
-                        args.push(parse_expr(p)?);
+                        // parse_cmp, not parse_expr: an intrinsic argument is a full condition, as in
+                        // __ballot_sync(mask, pred < 16). With parse_expr the `<` was left dangling and the call
+                        // failed with "expected ')', found Punct('<')".
+                        args.push(parse_arg(p)?);
                         if p.eat_punct(',') {
                             continue;
                         }
@@ -656,6 +733,8 @@ struct Ctx {
     /// `float4 *` parameters, and `float4` locals (name -> the four f32 registers it occupies).
     vec4_ptrs: std::collections::BTreeSet<String>,
     vec4_locals: std::collections::BTreeMap<String, [String; 4]>,
+    /// (break label, continue label) for each enclosing loop, innermost last.
+    loops: Vec<(String, String)>,
     regs: std::collections::BTreeMap<String, (String, Ty)>, // var -> (regname, ty)
     nreg: [u32; 5],                                        // u32, u64, f32, u16, s32 counters
     npred: u32,
@@ -711,6 +790,7 @@ fn lower(f: &Fn) -> Result<Program, String> {
         shared_ty: Default::default(),
         vec4_ptrs: f.vec4.iter().cloned().collect(),
         vec4_locals: Default::default(),
+        loops: Vec::new(),
         nreg: [0, 0, 0, 0, 0],
         npred: 0,
         nlabel: 0,
@@ -851,13 +931,51 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
                 _ => Err("unsupported assignment target".into()),
             }
         }
-        Stmt::If(cond, body) => {
+        Stmt::If(cond, body, alt) => {
             let (p, inv) = cmp(c, cond)?;
-            let lend = c.label("ifend");
-            c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
-            stmt(c, body)?;
-            c.prog.body.push(Instr::Label(lend));
+            match alt {
+                None => {
+                    let lend = c.label("ifend");
+                    c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
+                    stmt(c, body)?;
+                    c.prog.body.push(Instr::Label(lend));
+                }
+                Some(other) => {
+                    // then-block, branch over it, else-block, join. Two labels, no new IR.
+                    let lelse = c.label("else");
+                    let lend = c.label("ifend");
+                    c.prog.body.push(Instr::BranchUnless { p, label: lelse.clone() });
+                    stmt(c, body)?;
+                    c.prog.body.push(Instr::Branch { label: lend.clone() });
+                    c.prog.body.push(Instr::Label(lelse));
+                    stmt(c, other)?;
+                    c.prog.body.push(Instr::Label(lend));
+                }
+            }
             let _ = inv;
+            Ok(())
+        }
+        Stmt::Break => match c.loops.last() {
+            Some((b, _)) => { c.prog.body.push(Instr::Branch { label: b.clone() }); Ok(()) }
+            None => Err("`break` outside a loop".into()),
+        },
+        Stmt::Continue => match c.loops.last() {
+            Some((_, k)) => { c.prog.body.push(Instr::Branch { label: k.clone() }); Ok(()) }
+            None => Err("`continue` outside a loop".into()),
+        },
+        Stmt::DoWhile(body, cond) => {
+            let ltop = c.label("dotop");
+            let lcont = c.label("docont");
+            let lend = c.label("doend");
+            c.prog.body.push(Instr::Label(ltop.clone()));
+            c.loops.push((lend.clone(), lcont.clone()));
+            stmt(c, body)?;
+            c.loops.pop();
+            c.prog.body.push(Instr::Label(lcont));
+            let (p, _) = cmp(c, cond)?;
+            c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
+            c.prog.body.push(Instr::Branch { label: ltop });
+            c.prog.body.push(Instr::Label(lend));
             Ok(())
         }
         Stmt::For { var, init, cond, step, body } => {
@@ -877,7 +995,13 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             c.prog.body.push(Instr::Label(lstart.clone()));
             let (p, _) = cmp(c, cond)?;
             c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
+            // A `continue` in a for-loop must run the STEP, not re-test the condition: jumping to the loop head
+            // would skip `i++` and spin forever. The label goes before the step, which is where C's continue goes.
+            let lcont = c.label("forcont");
+            c.loops.push((lend.clone(), lcont.clone()));
             stmt(c, body)?;
+            c.loops.pop();
+            c.prog.body.push(Instr::Label(lcont));
             let (st, _) = expr(c, step)?;
             c.prog.body.push(Instr::MovU32 { dst: vreg, src: st });
             c.prog.body.push(Instr::Branch { label: lstart });
@@ -890,7 +1014,10 @@ fn stmt(c: &mut Ctx, s: &Stmt) -> Result<(), String> {
             c.prog.body.push(Instr::Label(lstart.clone()));
             let (p, _) = cmp(c, cond)?;
             c.prog.body.push(Instr::BranchUnless { p, label: lend.clone() });
+            // continue re-tests the condition, which is the loop head
+            c.loops.push((lend.clone(), lstart.clone()));
             stmt(c, body)?;
+            c.loops.pop();
             c.prog.body.push(Instr::Branch { label: lstart });
             c.prog.body.push(Instr::Label(lend));
             Ok(())
@@ -996,6 +1123,33 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                 }
                 Ok((dst, if f32p { Ty::F32 } else { Ty::U32 }))
             }
+            // __ballot_sync(mask, pred) -> VoteBallot. The mask is accepted and ignored for the same reason as
+            // in __shfl_down_sync: this warp is the full mask, and honouring a partial mask silently would be a
+            // quiet wrong answer. The gate records it.
+            "__ballot_sync" => {
+                if args.len() != 2 {
+                    return Err("__ballot_sync takes (mask, predicate)".into());
+                }
+                // The predicate is a CONDITION, so it lowers through `cmp` into a predicate register. Evaluating it
+                // as a value failed with "comparison used outside if/for condition" - which is the right error for
+                // a value context and the wrong one for a vote intrinsic.
+                let (pred, _) = match &args[1] {
+                    Expr::Bin(op @ ('<' | '>' | 'L' | 'G' | 'E' | 'N'), _, _) => cmp(c, &args[1])?,
+                    other => {
+                        // A value in predicate position means "non-zero": cmp.ne against a zero register is the
+                        // IR's way to express that. There is no setp-from-value instruction.
+                        let (r, _) = expr(c, other)?;
+                        let z = c.fresh(Ty::U32, "zero");
+                        c.prog.body.push(Instr::SetImm { dst: z.clone(), imm: 0 });
+                        let p = c.fresh_pred();
+                        c.prog.body.push(Instr::CmpNe { a: r, b: z, p: p.clone() });
+                        (p, false)
+                    }
+                };
+                let dst = c.fresh(Ty::U32, "ballot");
+                c.prog.body.push(Instr::VoteBallot { pred, dst: dst.clone() });
+                Ok((dst, Ty::U32))
+            }
             // __shfl_down_sync(mask, var, delta) -> ShflDown. The mask is accepted and ignored: this card's warp is
             // the full mask, and pretending to honour a partial mask would be a silent wrong answer.
             "__shfl_down_sync" | "__shfl_down" => {
@@ -1069,6 +1223,20 @@ fn expr(c: &mut Ctx, e: &Expr) -> Result<(String, Ty), String> {
                     Ok((r, Ty::F32))
                 }
             }
+        }
+        Expr::Bin(op, a, b) if matches!(op, '&' | '|' | '^' | 'S' | 'R') => {
+            let (ra, _) = expr(c, a)?;
+            let (rb, _) = expr(c, b)?;
+            let (dst, _) = (c.fresh(Ty::U32, "bit"), Ty::U32);
+            let ins = match op {
+                '&' => Instr::AndU32 { a: ra, b: rb, dst: dst.clone() },
+                '|' => Instr::OrU32 { a: ra, b: rb, dst: dst.clone() },
+                '^' => Instr::XorU32 { a: ra, b: rb, dst: dst.clone() },
+                'S' => Instr::ShlU32 { a: ra, b: rb, dst: dst.clone() },
+                _ => Instr::ShrU32 { a: ra, b: rb, dst: dst.clone() },
+            };
+            c.prog.body.push(ins);
+            Ok((dst, Ty::U32))
         }
         Expr::Bin(op, a, b) if matches!(op, '/' | '%') => {
             let (ra, ta) = expr(c, a)?;

@@ -68,6 +68,18 @@ int main(void) {
         {"for i++",                  "for (int j = 0; j < 4; j++) { c[j] = a[j]; }", "bra"},
         {"for i += n",               "for (int j = 0; j < 4; j += 2) { c[j] = a[j]; }", "bra"},
         {"block statement",          "{ c[i] = a[i]; }",                    "st.global.f32"},
+        {"if/else",                  "if (n[i] == 0) { c[i] = a[i]; } else { c[i] = b[i]; }", "bra"},
+        {"break",                    "for (int j=0;j<4;j++){ if (j>1) { break; } c[j]=a[j]; }", "bra"},
+        {"continue",                 "for (int j=0;j<4;j++){ if (j==1) { continue; } c[j]=a[j]; }", "bra"},
+        {"do/while",                 "do { n[i] = n[i] + 1; } while (n[i] < 5);", "bra"},
+        {"shift <<",                 "n[i] = n[i] << 2;",                    "shl.b32"},
+        {"shift >>",                 "n[i] = n[i] >> 2;",                    "shr.u32"},
+        {"bitwise &",                "n[i] = n[i] & 15;",                    "and.b32"},
+        {"bitwise ^",                "n[i] = n[i] ^ 15;",                    "xor.b32"},
+        {"bitwise |",                "n[i] = n[i] | 15;",                    "or.b32"},
+        {"compound +=",              "n[i] += 5;",                           "add.s32"},
+        {"compound *=",              "n[i] *= 2;",                           "mul.lo.s32"},
+        {"__ballot_sync",            "n[i] = __ballot_sync(4294967295u, n[i] < 4);", "vote.sync.ballot"},
         {"isolated threadIdx.x",     "n[i] = threadIdx.x;",                 "%tid.x"},
         {"isolated blockIdx.x",      "n[i] = blockIdx.x;",                  "%ctaid.x"},
         {"isolated blockDim.x",      "n[i] = blockDim.x;",                  "%ntid.x"},
@@ -105,13 +117,8 @@ int main(void) {
 
     /* ---------------- REFUSED: construct -> the word its error must name ---------------- */
     struct { const char *what; const char *body; const char *names; } ref[] = {
-        {"bitwise &",       "n[i] = n[i] & 3;",                    "bitwise `&`"},
-        {"shift <<",        "n[i] = n[i] << 1;",                    "shift `<<`"},
         {"cast (float)",    "c[i] = (float)n[i];",                  "cast `(float)`"},
-        {"else",            "if (n[i] == 0) { c[i] = a[i]; } else { c[i] = b[i]; }", "`else`"},
         {"switch",          "switch (n[i]) { }",                     "`switch`"},
-        {"break",           "while (n[i] < 5) { break; }",           "`break`"},
-        {"continue",        "while (n[i] < 5) { continue; }",        "`continue`"},
         {"unknown intrinsic","__ballot_sync(4294967295u);",           "`__ballot_sync`"},
     };
     printf("  REFUSED constructs (must fail AND name the construct)\n");

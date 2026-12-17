@@ -140,6 +140,10 @@ pub enum Instr {
     CmpGtF32 { a: String, b: String, p: String },
     ShflIdx { src: String, lane: String, dst: String },  // gather an arbitrary lane
     OrU32 { a: String, b: String, dst: String },
+    XorU32 { a: String, b: String, dst: String },
+    ShlU32 { a: String, b: String, dst: String },
+    /// `vote.ballot.b32` - the lane mask of a predicate across the warp (__ballot_sync).
+    VoteBallot { pred: String, dst: String },
     Label(String),
     Ret,
     // --- v2 additions: enough control flow for a persistent kernel ---------
@@ -397,6 +401,9 @@ pub fn parse(text: &str) -> Result<Program, ParseError> {
             "cvt.f32.f16" => { need(1)?; Instr::CvtF32F16 { src: args[0].clone(), dst: dst(&rhs)? } }
             "ld.global.u32" => { need(1)?; Instr::LdGlobalU32 { ptr: args[0].clone(), dst: dst(&rhs)? } }
             "cvt.f32.u32" => { need(1)?; Instr::CvtF32U32 { src: args[0].clone(), dst: dst(&rhs)? } }
+            "xor.b32" => { need(2)?; Instr::XorU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "shl.b32" => { need(2)?; Instr::ShlU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
+            "vote.ballot" => { need(1)?; Instr::VoteBallot { pred: args[0].clone(), dst: dst(&rhs)? } }
             "or.u32" => { need(2)?; Instr::OrU32 { a: args[0].clone(), b: args[1].clone(), dst: dst(&rhs)? } }
             // dp4a a, b, acc -> dst  :  dst = acc + sum of four int8 products (PTX dp4a)
             "dp4a" => {
@@ -527,6 +534,11 @@ fn ptx_ty(t: Ty) -> &'static str {
 }
 
 /// Translate a parsed `.otx` program into PTX text.
+/// The numeric architecture from `sm_XX`, for the handful of instructions whose mnemonic depends on it.
+fn p_arch_sm(p: &Program) -> u32 {
+    p.arch.trim_start_matches("sm_").parse().unwrap_or(0)
+}
+
 pub fn to_ptx(p: &Program) -> String {
     // assign PTX register numbers per type class
     let mut counters: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -709,6 +721,19 @@ pub fn to_ptx(p: &Program) -> String {
             Instr::TidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %tid.x;\n", r(dst))),
             Instr::CtaidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ctaid.x;\n", r(dst))),
             Instr::NtidX { dst } => s.push_str(&format!("\tmov.u32\t{}, %ntid.x;\n", r(dst))),
+            Instr::XorU32 { a, b, dst } => s.push_str(&format!("\txor.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::ShlU32 { a, b, dst } => s.push_str(&format!("\tshl.b32\t{}, {}, {};\n", r(dst), r(a), r(b))),
+            Instr::VoteBallot { pred, dst } => {
+                // Volta and later require the synchronising form with an explicit member mask; the plain form is
+                // rejected with 218 INVALID_PTX. Below sm_70 the mask form does not exist. The target decides.
+                let sm = p_arch_sm(p);
+                if sm >= 70 {
+                    // `pr()` for the predicate: `r()` produced `q0` where PTX needs `%p0`, and the module was rejected.
+                    s.push_str(&format!("\tvote.sync.ballot.b32\t{}, {}, 0xffffffff;\n", r(dst), pr(pred)));
+                } else {
+                    s.push_str(&format!("\tvote.ballot.b32\t{}, {};\n", r(dst), pr(pred)));
+                }
+            }
             Instr::BarSync => s.push_str("\tbar.sync\t0;\n"),
             Instr::ZeroF32 { dst } => {
                 s.push_str(&format!("\tmov.f32\t{}, 0f00000000;\n", r(dst)));
@@ -1127,6 +1152,9 @@ pub fn to_otx(p: &Program) -> String {
             Instr::TidX { dst } => format!("tid.x -> {}", dst),
             Instr::CtaidX { dst } => format!("ctaid.x -> {}", dst),
             Instr::NtidX { dst } => format!("ntid.x -> {}", dst),
+            Instr::XorU32 { a, b, dst } => format!("xor.b32 {}, {} -> {}", a, b, dst),
+            Instr::ShlU32 { a, b, dst } => format!("shl.b32 {}, {} -> {}", a, b, dst),
+            Instr::VoteBallot { pred, dst } => format!("vote.ballot {} -> {}", pred, dst),
             Instr::BarSync => "bar.sync".to_string(),
             Instr::CmpGe { a, b, p } => format!("cmp.ge {}, {} -> {}", a, b, p),
             Instr::CmpLt { a, b, p } => format!("cmp.lt {}, {} -> {}", a, b, p),
